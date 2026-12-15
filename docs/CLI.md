@@ -509,6 +509,17 @@ A restore writes a file only when the directory it goes into is still the one re
 
 On kernels where default protection cannot refuse in the kernel itself (no `bpf` in the kernel's LSM list, the default on Debian and Ubuntu), the same service protects the sensitive locations with fanotify: a governed program cannot open SSH keys and other credential stores, or write to startup locations (shell profiles, autostart entries, cron and systemd units), security tools and package trust data. What a governed program renames, links or symlinks into such a location is moved into the store's trash, the earlier file is put back, and the program is stopped. Network data that a program you run yourself writes into a startup location (for example `curl … >> ~/.bashrc`) is reverted the same way, without stopping anything. A governed program cannot open the fixed disks or their partitions at all (removable media are left alone), so it cannot wipe a disk or read files past their permissions. `PRX_SD_B0_NO_FMOD_RET=1` in the service's environment keeps it on this fanotify path on kernels where the alternative in-kernel refusal misbehaves.
 
+## Protection Notices
+
+### `sd agent`
+
+```bash
+sd agent          # started with each desktop session
+sd agent --list   # print your recent notices
+```
+
+When default protection blocks a program, stops it, undoes a change or puts files back, the service writes a notice for the user whose program it was, in `/run/prx-sd/notices/<uid>.jsonl` (owned by root, readable by that user's group; a program cannot write one). `sd agent` runs in your desktop session, started by `/etc/xdg/autostart/prx-sd-agent.desktop`, and shows each new notice as a desktop notification with what to do next: `sudo sd trust allow <PATH>` for a program you trust, `sudo sd recover --tree <ID>` to undo what a stopped program changed. The same notice is shown at most once a minute, and the agent remembers what it has shown in `~/.local/state/prx-sd/agent.pos`. `--list` prints the last 50 notices, for a terminal without notifications. Notices of programs run as root go to root.
+
 ## Shell Hook
 
 ### `sd shell-hook <SUBCOMMAND>`

@@ -72,6 +72,7 @@ use prx_sd_trust::tuning::{COMPILED_RULE_M, RuleM};
 use super::component::{B0Component, StopKind};
 use super::linux::B0Context;
 use super::model::{self, ComponentReport, CoreRule};
+use super::notices::{self, Notice};
 use super::rule_m::{self, Windows};
 use super::setview::{self, SetsView, Snapshots, set_mounts};
 use super::versions::{self, Facts, Kind, Location, Record, Store};
@@ -270,6 +271,12 @@ impl State {
                 path = %path.map_or_default(|p| p.display().to_string()),
                 "default protection refused a governed open (group B)"
             );
+            tell(
+                pid,
+                Notice::new(notices::Kind::Refused, tree)
+                    .path(path.unwrap_or_else(|| Path::new("")))
+                    .rule(&format!("A{rule}")),
+            );
         }
         if write
             && md.size() == 0
@@ -456,13 +463,16 @@ impl State {
             }
         }
         match self.undo_into(c, path) {
-            Ok(Some((moved, restored))) => tracing::warn!(
-                tree,
-                path = %path.display(),
-                trash = %moved,
-                restored,
-                "the change into a protected location was reverted"
-            ),
+            Ok(Some((moved, restored))) => {
+                tracing::warn!(
+                    tree,
+                    path = %path.display(),
+                    trash = %moved,
+                    restored,
+                    "the change into a protected location was reverted"
+                );
+                tell(c.pid, Notice::new(notices::Kind::Reverted, tree).path(path));
+            }
             Ok(None) => {}
             Err(e) => tracing::error!(
                 tree,
@@ -586,13 +596,16 @@ impl State {
             })
         };
         match done {
-            Ok(how) => tracing::warn!(
-                pid = c.pid,
-                writer = %writer.display(),
-                path = %path.display(),
-                how,
-                "network data written into a startup location was reverted"
-            ),
+            Ok(how) => {
+                tracing::warn!(
+                    pid = c.pid,
+                    writer = %writer.display(),
+                    path = %path.display(),
+                    how,
+                    "network data written into a startup location was reverted"
+                );
+                tell(c.pid, Notice::new(notices::Kind::Reverted, 0).path(&path));
+            }
             Err(e) => tracing::error!(
                 pid = c.pid,
                 writer = %writer.display(),
@@ -879,11 +892,14 @@ impl State {
         let Some(tree) = tree else {
             if self.protects(&to_path) && self.network_derived(&file) {
                 match self.undo_into(to, &to_path) {
-                    Ok(_) => tracing::warn!(
-                        pid = to.pid,
-                        path = %to_path.display(),
-                        "a network-derived file moved into a protected location was reverted"
-                    ),
+                    Ok(_) => {
+                        tracing::warn!(
+                            pid = to.pid,
+                            path = %to_path.display(),
+                            "a network-derived file moved into a protected location was reverted"
+                        );
+                        tell(to.pid, Notice::new(notices::Kind::Reverted, 0).path(&to_path));
+                    }
                     Err(e) => tracing::error!(
                         pid = to.pid,
                         path = %to_path.display(),
@@ -958,13 +974,26 @@ impl State {
         std::thread::sleep(SETTLE);
         let never_into = |p: &Path| sets.sets_of(p).0 & NEVER_INTO != 0;
         match versions::apply(&self.stores(), tree, &never_into) {
-            Ok(done) => tracing::warn!(
-                tree,
-                restored = done.restored.len(),
-                removed = done.removed.len(),
-                failed = done.failed.len(),
-                "rule M: the tree's changes were restored"
-            ),
+            Ok(done) => {
+                tracing::warn!(
+                    tree,
+                    restored = done.restored.len(),
+                    removed = done.removed.len(),
+                    failed = done.failed.len(),
+                    "rule M: the tree's changes were restored"
+                );
+                let n = u64::try_from(done.restored.len() + done.removed.len()).unwrap_or(u64::MAX);
+                if n > 0 {
+                    let notice = Notice::new(notices::Kind::Restored, tree).count(n);
+                    let notice = match stop_program(r) {
+                        Some(p) => notice.program(&p),
+                        None => notice,
+                    };
+                    for uid in stop_uids(r) {
+                        notices::post(uid, &notice);
+                    }
+                }
+            }
             Err(e) => tracing::error!(tree, "rule M: restore failed: {e:#}"),
         }
         let mut seen = HashSet::new();
@@ -1123,6 +1152,32 @@ fn open_dir(path: &Path) -> Result<fsat::Dir> {
 }
 
 /// The effective uid of `pid` (`/proc/<pid>/status`).
+/// Posts `n` for the user of `pid`, naming its program.
+fn tell(pid: u32, n: Notice) {
+    let Some(uid) = effective_uid_of(pid) else { return };
+    let n = match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(p) => n.program(&p),
+        Err(_) => n,
+    };
+    notices::post(uid, &n);
+}
+
+/// The users of a stopped tree's members.
+pub(super) fn stop_uids(r: &StopReport<OwnedFd>) -> Vec<u32> {
+    let mut uids: Vec<u32> = r.members.iter().map(|m| m.member.uid).collect();
+    uids.sort_unstable();
+    uids.dedup();
+    uids
+}
+
+/// The program of a stopped tree: the first member's executable.
+pub(super) fn stop_program(r: &StopReport<OwnedFd>) -> Option<PathBuf> {
+    r.members
+        .iter()
+        .filter_map(|m| m.exe.as_ref())
+        .find_map(|e| std::fs::read_link(format!("/proc/self/fd/{}", e.as_raw_fd())).ok())
+}
+
 fn effective_uid_of(pid: u32) -> Option<u32> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let line = s.lines().find(|l| l.starts_with("Uid:"))?;

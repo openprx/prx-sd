@@ -26,6 +26,9 @@ pub mod events;
 pub mod linux;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod model;
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+pub mod notices;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod pkgstale;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]

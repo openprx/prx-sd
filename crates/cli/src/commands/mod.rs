@@ -1,4 +1,6 @@
 pub mod adblock;
+#[cfg(unix)]
+pub mod agent;
 pub mod b0;
 pub mod community;
 pub mod config;

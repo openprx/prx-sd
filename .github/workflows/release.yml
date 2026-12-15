@@ -149,6 +149,7 @@ jobs:
           mkdir -p "$DEB_DIR/etc/prx-sd/yara"
           mkdir -p "$DEB_DIR/usr/lib/systemd/system"
           mkdir -p "$DEB_DIR/usr/share/applications"
+          mkdir -p "$DEB_DIR/etc/xdg/autostart"
           mkdir -p "$DEB_DIR/usr/lib/libreoffice/share/registry"
 
           # Binary
@@ -158,8 +159,9 @@ jobs:
           # Systemd service
           cp packaging/systemd/prx-sd.service "$DEB_DIR/usr/lib/systemd/system/"
 
-          # Desktop entry
+          # Desktop entry, and the protection notices agent of each desktop session
           cp packaging/desktop/prx-sd.desktop "$DEB_DIR/usr/share/applications/"
+          install -m644 packaging/desktop/prx-sd-agent.desktop "$DEB_DIR/etc/xdg/autostart/prx-sd-agent.desktop"
 
           # LibreOffice macro security layer (default protection)
           install -m644 packaging/libreoffice/prx-sd.xcd "$DEB_DIR/usr/lib/libreoffice/share/registry/prx-sd.xcd"
@@ -239,6 +241,7 @@ jobs:
           # Copy binary as source
           cp binary/${{ matrix.artifact }} ~/rpmbuild/SOURCES/sd-linux-${RPM_ARCH}
           cp packaging/libreoffice/prx-sd.xcd ~/rpmbuild/SOURCES/prx-sd.xcd
+          cp packaging/desktop/prx-sd-agent.desktop ~/rpmbuild/SOURCES/prx-sd-agent.desktop
 
           cat > ~/rpmbuild/SPECS/prx-sd.spec << SPEC_EOF
           Name:           prx-sd
@@ -251,6 +254,7 @@ jobs:
           Packager:       Sylvode LLC <info@sylvode.org>
           Source0:        sd-linux-${RPM_ARCH}
           Source1:        prx-sd.xcd
+          Source2:        prx-sd-agent.desktop
           AutoReqProv:    no
           # The ebpf build links libelf and zlib dynamically (P010 L3a).
           Requires:       elfutils-libelf, zlib
@@ -262,6 +266,7 @@ jobs:
           %install
           install -Dm755 %{SOURCE0} %{buildroot}%{_bindir}/sd
           install -Dm644 %{SOURCE1} %{buildroot}%{_libdir}/libreoffice/share/registry/prx-sd.xcd
+          install -Dm644 %{SOURCE2} %{buildroot}%{_sysconfdir}/xdg/autostart/prx-sd-agent.desktop
 
           %post
           mkdir -p /etc/prx-sd/signatures /etc/prx-sd/quarantine /etc/prx-sd/audit
@@ -275,6 +280,7 @@ jobs:
           %files
           %{_bindir}/sd
           %{_libdir}/libreoffice/share/registry/prx-sd.xcd
+          %{_sysconfdir}/xdg/autostart/prx-sd-agent.desktop
           SPEC_EOF
 
           # For cross-arch (aarch64 on x86_64 runner), we need to define platform macros

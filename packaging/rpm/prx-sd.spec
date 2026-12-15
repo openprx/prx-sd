@@ -10,6 +10,7 @@ Vendor:         Sylvode LLC
 Packager:       Sylvode LLC <info@sylvode.org>
 Source0:        https://github.com/openprx/prx-sd/releases/download/v%{version}/sd-linux-%{_target_cpu}
 Source1:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/libreoffice/prx-sd.xcd
+Source2:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/desktop/prx-sd-agent.desktop
 
 # Pre-built binary — no build requirements
 AutoReqProv:    no
@@ -26,6 +27,8 @@ encrypted quarantine, and automatic threat remediation.
 install -Dm755 %{SOURCE0} %{buildroot}%{_bindir}/sd
 # LibreOffice macro security layer (default protection).
 install -Dm644 %{SOURCE1} %{buildroot}%{_libdir}/libreoffice/share/registry/prx-sd.xcd
+# The protection notices agent of each desktop session (sd agent).
+install -Dm644 %{SOURCE2} %{buildroot}%{_sysconfdir}/xdg/autostart/prx-sd-agent.desktop
 
 %post
 mkdir -p /etc/prx-sd/signatures /etc/prx-sd/quarantine /etc/prx-sd/audit
@@ -43,3 +46,4 @@ fi
 %files
 %{_bindir}/sd
 %{_libdir}/libreoffice/share/registry/prx-sd.xcd
+%{_sysconfdir}/xdg/autostart/prx-sd-agent.desktop

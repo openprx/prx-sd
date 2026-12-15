@@ -42,6 +42,7 @@ mkdir -p "$DEB_DIR/etc/prx-sd"
 mkdir -p "$DEB_DIR/etc/prx-sd/yara"
 mkdir -p "$DEB_DIR/usr/lib/systemd/system"
 mkdir -p "$DEB_DIR/usr/share/applications"
+mkdir -p "$DEB_DIR/etc/xdg/autostart"
 mkdir -p "$DEB_DIR/usr/share/doc/prx-sd"
 mkdir -p "$DEB_DIR/usr/lib/libreoffice/share/registry"
 
@@ -57,6 +58,8 @@ cp "$PROJECT_DIR/packaging/systemd/prx-sd.service" "$DEB_DIR/usr/lib/systemd/sys
 
 # Desktop entry.
 cp "$PROJECT_DIR/packaging/desktop/prx-sd.desktop" "$DEB_DIR/usr/share/applications/"
+# The protection notices agent of each desktop session (sd agent).
+install -m644 "$PROJECT_DIR/packaging/desktop/prx-sd-agent.desktop" "$DEB_DIR/etc/xdg/autostart/prx-sd-agent.desktop"
 
 # LibreOffice macro security layer (default protection).
 install -m644 "$PROJECT_DIR/packaging/libreoffice/prx-sd.xcd" "$DEB_DIR/usr/lib/libreoffice/share/registry/prx-sd.xcd"

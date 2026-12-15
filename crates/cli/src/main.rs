@@ -376,6 +376,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Show default protection's notices for you as desktop notifications
+    /// (started with your desktop session).
+    Agent {
+        /// Print your recent notices and exit.
+        #[arg(long)]
+        list: bool,
+    },
     /// Warn before a command line runs code straight from the network
     /// (`curl … | sh`); prints a snippet for the shell's start-up file.
     ShellHook {
@@ -739,6 +746,14 @@ async fn main() -> Result<()> {
             TrustAction::Revoke { path } => commands::trust::run_revoke(&data_dir, &path).await,
         },
         Commands::ShellHook { .. } => Ok(()),
+        #[cfg(unix)]
+        Commands::Agent { list: true } => commands::agent::run_list(),
+        #[cfg(unix)]
+        Commands::Agent { list: false } => tokio::task::spawn_blocking(commands::agent::run)
+            .await
+            .map_err(|e| anyhow::anyhow!("the agent stopped: {e}"))?,
+        #[cfg(not(unix))]
+        Commands::Agent { .. } => anyhow::bail!("sd agent needs Linux"),
         #[cfg(unix)]
         Commands::Recover {
             tree,

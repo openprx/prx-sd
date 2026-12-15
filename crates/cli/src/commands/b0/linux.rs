@@ -1141,7 +1141,7 @@ impl B0Component<B0Context> for StopComponent {
     }
 }
 
-/// One finished tree stop.
+/// One finished tree stop: logged, and told to the tree's users.
 fn log_stop(r: &prx_sd_realtime::stop::StopReport<std::os::fd::OwnedFd>) {
     tracing::warn!(
         tree_id = r.tree_id,
@@ -1152,6 +1152,14 @@ fn log_stop(r: &prx_sd_realtime::stop::StopReport<std::os::fd::OwnedFd>) {
         error = ?r.error,
         "governed tree stopped"
     );
+    let n = super::notices::Notice::new(super::notices::Kind::Stopped, r.tree_id).rule(r.cause.as_str());
+    let n = match super::versioning::stop_program(r) {
+        Some(p) => n.program(&p),
+        None => n,
+    };
+    for uid in super::versioning::stop_uids(r) {
+        super::notices::post(uid, &n);
+    }
 }
 
 // ── Network layer (B0-L7N) ─────────────────────────────────────────────────

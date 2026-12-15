@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PRX-SD protection notices
+Comment=Tells you what default protection blocked, stopped or put back
+Exec=sd agent
+Icon=security-high
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
