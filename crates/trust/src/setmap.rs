@@ -259,6 +259,40 @@ const KERNEL_SETS: [SetId; 8] = [
     SetId::UserFiles,
 ];
 
+/// Device classes whose character devices reach storage past every
+/// filesystem (A2, 3.3 M13).
+///
+/// SCSI generic and block SCSI generic, `NVMe` controllers and their generic
+/// namespaces, SCSI tapes and MTD flash. Block devices are recognised by
+/// type, in both tiers.
+pub const RAW_DEVICE_CLASSES: [&str; 6] = ["scsi_generic", "bsg", "nvme", "nvme-generic", "scsi_tape", "mtd"];
+
+/// The device nodes of [`RAW_DEVICE_CLASSES`] under `root`: each device of
+/// `sys/class/<class>/`, by the `DEVNAME` of its `uevent`, as
+/// `dev/<DEVNAME>`. A name that would leave `dev/` is skipped.
+pub fn raw_device_nodes(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for class in RAW_DEVICE_CLASSES {
+        let Ok(rd) = std::fs::read_dir(root.join("sys/class").join(class)) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let uevent = std::fs::read_to_string(e.path().join("uevent")).unwrap_or_default();
+            let Some(name) = uevent.lines().find_map(|l| l.strip_prefix("DEVNAME=")) else {
+                continue;
+            };
+            let name = name.trim();
+            if name.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+                continue;
+            }
+            out.push(root.join("dev").join(name));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Resolves `sets` under `root` (`/` in production; a test directory in
 /// tests). Paths in the plan are host paths (under `root`).
 pub fn resolve(sets: &ObjectSets, root: &Path, limits: Limits, extra_backups: &[PathBuf]) -> KernelPlan {
@@ -301,6 +335,13 @@ pub fn resolve(sets: &ObjectSets, root: &Path, limits: Limits, extra_backups: &[
             for p in &ps {
                 r.pattern(p, SetMask::BACKUPS, &[]);
             }
+        }
+    }
+    #[cfg(unix)]
+    for node in raw_device_nodes(root) {
+        use std::os::unix::fs::FileTypeExt as _;
+        if std::fs::symlink_metadata(&node).is_ok_and(|m| m.file_type().is_char_device()) {
+            r.member(&node, SetMask::RAW_DEVICE);
         }
     }
     r.ancestors();

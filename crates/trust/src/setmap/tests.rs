@@ -181,3 +181,39 @@ fn compiled_sets_shorten_long_prefixes_without_wildcards() {
         }
     }
 }
+
+#[test]
+fn raw_devices_are_found_by_class() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let dev = |class: &str, entry: &str, uevent: &str| {
+        let d = mkdir(r, &format!("sys/class/{class}/{entry}"));
+        std::fs::write(d.join("uevent"), uevent).unwrap();
+    };
+    dev("scsi_generic", "sg0", "MAJOR=21\nMINOR=0\nDEVNAME=sg0\n");
+    dev("bsg", "0:0:0:0", "MAJOR=246\nDEVNAME=bsg/0:0:0:0\n");
+    dev("nvme-generic", "ng0n1", "DEVNAME=ng0n1\n");
+    dev("nvme", "nvme0", "DEVNAME=nvme0\n");
+    dev("mtd", "mtd0", "DEVNAME=mtd0\n");
+    dev("mtd", "evil", "DEVNAME=../etc/shadow\n");
+    dev("mtd", "abs", "DEVNAME=/etc/shadow\n");
+    dev("scsi_tape", "none", "MAJOR=9\n");
+    dev("tty", "tty0", "DEVNAME=tty0\n");
+    let rel: Vec<String> = raw_device_nodes(r)
+        .iter()
+        .map(|p| p.strip_prefix(r).unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        rel,
+        ["dev/bsg/0:0:0:0", "dev/mtd0", "dev/ng0n1", "dev/nvme0", "dev/sg0"]
+    );
+    // Regular files in place of the nodes are not members.
+    touch(r, "dev/sg0");
+    let plan = resolve(
+        &ObjectSets::compiled(&Homes { homes: Vec::new() }),
+        r,
+        Limits::default(),
+        &[],
+    );
+    assert!(!plan.members.contains_key(&r.join("dev/sg0")));
+}

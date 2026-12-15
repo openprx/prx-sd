@@ -600,7 +600,9 @@ pub const fn set_rule(s: u32, op: u32, own_created: bool, pkgfile: bool, root: b
     if s & b::BACKUPS != 0 && (write || unlink || rename || rmdir || link) {
         return 2;
     }
-    if (blockdev || s & b::RAWDEV != 0) && write {
+    // A raw device: any open (a read bypasses the credential set; root's
+    // SG_IO writes through a read-only descriptor).
+    if (blockdev || s & b::RAWDEV != 0) && (write || op == set_op::READ) {
         return 2;
     }
     if s & b::PERSIST != 0 && (write || create || into) {

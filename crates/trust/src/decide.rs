@@ -458,7 +458,11 @@ const fn set_refusal(object: &ObjectView, op: FileOp, pkgfile: bool) -> Option<R
     if s.has(SetMask::BACKUPS) && (op.write || op.unlink || op.rename || op.rmdir || op.link) {
         out = Some(stronger(out, RefuseRule::A2));
     }
-    if (object.block_dev || s.has(SetMask::RAW_DEVICE)) && op.write {
+    // A raw device: any open, a read included. Reading a disk bypasses the
+    // credential set, and root's SG_IO or NVMe passthrough writes through a
+    // read-only descriptor.
+    let opens = !(op.create || op.unlink || op.rename || op.link || op.rmdir || op.into);
+    if (object.block_dev || s.has(SetMask::RAW_DEVICE)) && opens {
         out = Some(stronger(out, RefuseRule::A2));
     }
     // A3: persistence: write-open, create, mkdir, symlink, link into,

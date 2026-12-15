@@ -358,10 +358,11 @@ impl State {
             return Ok(None);
         }
         let md = open.file.metadata().context("fstat")?;
-        if !md.file_type().is_block_device() {
+        let path = fd_path(&open.file);
+        let raw = md.file_type().is_char_device() && self.set_bits(&md, path.as_deref()) & SetMask::RAW_DEVICE != 0;
+        if !md.file_type().is_block_device() && !raw {
             return Ok(None);
         }
-        let path = fd_path(&open.file);
         self.refused(tree, open.pid, 2, &md, path.as_deref(), false);
         Ok(Some(OpenAnswer::Deny))
     }
@@ -1028,8 +1029,9 @@ impl State {
         let Ok(md) = open.file.metadata() else {
             return Some(OpenAnswer::Allow);
         };
-        if self.enforce_sets && md.file_type().is_block_device() {
-            // A guarded disk: its own inode mark must never be ignored.
+        if self.enforce_sets && (md.file_type().is_block_device() || md.file_type().is_char_device()) {
+            // A guarded disk or raw device: its own inode mark must never be
+            // ignored.
             return match self.maps.lookup_pid(open.pid) {
                 Ok(Some(p)) if p.governed() && p.tree_id != 0 => {
                     self.note_pid(open.pid, p.tree_id);
@@ -1454,12 +1456,19 @@ impl VersioningComponent {
 
     /// Tier 2: an inode mark on each fixed disk and partition node.
     fn guard_disks(&mut self) {
+        self.guard_devices(setview::raw_disks(Path::new("/sys/block"), Path::new("/dev")));
+    }
+
+    /// Inode marks on device nodes (disks, partitions, raw devices), each
+    /// once.
+    fn guard_devices(&mut self, nodes: Vec<PathBuf>) {
         let Some(perm) = &self.perm else { return };
-        for p in setview::raw_disks(Path::new("/sys/block"), Path::new("/dev")) {
+        for p in nodes {
             let Ok(md) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
-            if !md.file_type().is_block_device() || self.disks.contains(&(p.clone(), md.ino())) {
+            let device = md.file_type().is_block_device() || md.file_type().is_char_device();
+            if !device || self.disks.contains(&(p.clone(), md.ino())) {
                 continue;
             }
             match perm.mark_inode(&p) {
@@ -1490,6 +1499,13 @@ impl VersioningComponent {
         *st.sets.write() = Some(Arc::new(view));
         st.protect_dirty.store(true, Ordering::Release);
         self.set_plan = Some(Arc::clone(plan));
+        let raw: Vec<PathBuf> = plan
+            .members
+            .iter()
+            .filter(|(_, bits)| *bits & SetMask::RAW_DEVICE != 0)
+            .map(|(p, _)| p.clone())
+            .collect();
+        self.guard_devices(raw);
     }
 }
 

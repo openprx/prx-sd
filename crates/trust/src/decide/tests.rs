@@ -138,6 +138,10 @@ fn rows() -> Vec<Row> {
         block_dev: true,
         ..NONE
     };
+    let raw = ObjectView {
+        sets: SetMask(SetMask::RAW_DEVICE),
+        ..NONE
+    };
     let backup_cmd = ObjectView {
         is_command: Some(CommandMatch::Backup),
         ..NONE
@@ -264,7 +268,7 @@ fn rows() -> Vec<Row> {
             GovernedRoot,
             obj(SetMask::RAW_DEVICE),
             R,
-            ALLOW,
+            refuse(A2),
         ),
         row(
             "a6_anchor_ancestor_rename",
@@ -303,7 +307,8 @@ fn rows() -> Vec<Row> {
         ),
         row("a2_listed_command", Governed, backup_cmd, Access::Exec, refuse(A2)),
         row("a2_block_device_write_open", Governed, block, W, refuse(A2)),
-        row("block_device_read_open", Governed, block, R, ALLOW),
+        row("a2_block_device_read_open", Governed, block, R, refuse(A2)),
+        row("a2_raw_device_read_open_non_root", Governed, raw, R, refuse(A2)),
         // A3: persistence by object or set name; mounts.
         row("a3_write_open", Governed, PERSIST, W, refuse(A3)),
         row("a3_create", Governed, PERSIST, Access::Create, refuse(A3)),

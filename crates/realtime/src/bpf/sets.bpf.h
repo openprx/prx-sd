@@ -359,7 +359,8 @@ static __always_inline __u32 set_rule(__u32 s, __u32 op, bool own_created, bool 
         return 5;
     if ((s & SM_BACKUPS) && (write || unlink || rename || rmdir || link))
         return 2;
-    if ((blockdev || (s & SM_RAWDEV)) && write)
+    /* A raw device: any open (a read bypasses the credential set; root's SG_IO writes through a read-only fd). */
+    if ((blockdev || (s & SM_RAWDEV)) && (write || op == SOP_READ))
         return 2;
     if ((s & SM_PERSIST) && (write || create || into))
         return 3;
@@ -392,7 +393,7 @@ static __always_inline int set_check(struct task_struct *cur, struct proc_trust 
     struct obj_key k = {};
     __u32 bits = set_bits(d, &k);
     struct inode *inode = d ? BPF_CORE_READ(d, d_inode) : NULL;
-    bool blockdev = op == SOP_WRITE && inode && is_blk(inode);
+    bool blockdev = (op == SOP_WRITE || op == SOP_READ) && inode && is_blk(inode);
     if (!bits && !blockdev)
         return 0;
     bool own = false;
