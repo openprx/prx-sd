@@ -1220,8 +1220,32 @@ mod tests {
             "/home/alice/.config/filezilla/sitemanager.xml",
             "/home/alice/.local/share/remmina/group_rdp_x.remmina",
             "/etc/wireguard/wg0.conf",
+            "/home/alice/.config/Exodus/exodus.wallet/seed.seco",
+            "/home/alice/.config/atomic/Local Storage/leveldb/000005.ldb",
+            "/home/alice/.config/Ledger Live/app.json",
+            "/home/alice/Monero/wallets/main/main.keys",
+            "/home/alice/.local/share/TelegramDesktop/tdata/key_datas",
+            "/home/alice/.var/app/org.telegram.desktop/data/TelegramDesktop/tdata/D877F783D5D3EF8C/maps",
+            "/home/alice/.config/discord/Local Storage/leveldb/000003.log",
+            "/home/alice/.config/Slack/Cookies",
+            "/home/alice/.config/Signal/config.json",
+            "/home/alice/.steam/steam/config/loginusers.vdf",
+            "/home/alice/.local/share/Steam/ssfn1234567890",
+            "/home/alice/.config/Bitwarden/data.json",
+            "/home/alice/.config/1Password/1password.sqlite",
+            "/home/alice/.config/doctl/config.yaml",
+            "/home/alice/.config/yandex-browser/Default/Login Data",
         ] {
             assert!(sets.sets_of(Path::new(p)).has(SetMask::CREDENTIAL_STORES), "{p}");
+        }
+        // Their programs, caches and the rest of their data stay outside.
+        for p in [
+            "/home/alice/.local/share/TelegramDesktop/Telegram",
+            "/home/alice/.config/discord/Cache/Cache_Data/data_0",
+            "/home/alice/.config/Signal/attachments.noindex/00/x",
+            "/home/alice/.steam/steam/steamapps/common/game/game.bin",
+        ] {
+            assert!(!sets.sets_of(Path::new(p)).has(SetMask::CREDENTIAL_STORES), "{p}");
         }
         assert!(
             sets.sets_of(Path::new(
