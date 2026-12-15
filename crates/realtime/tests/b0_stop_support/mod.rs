@@ -28,6 +28,16 @@ use std::time::{Duration, Instant};
 /// The longest one tree-stop root test may run.
 pub const WATCHDOG_BOUND: Duration = Duration::from_secs(60);
 
+/// The bound in force: an hour while `PRX_SD_BPF_SWEEP` loads every
+/// program of a refused object alone (the sweep of a failed load).
+pub fn watchdog_bound() -> Duration {
+    if std::env::var_os("PRX_SD_BPF_SWEEP").is_some() {
+        Duration::from_secs(3600)
+    } else {
+        WATCHDOG_BOUND
+    }
+}
+
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 
 /// Field 22 of `/proc/<pid>/stat`: the start time in clock ticks since boot.
@@ -180,7 +190,7 @@ pub struct Watchdog {
 }
 
 impl Watchdog {
-    /// Arms [`WATCHDOG_BOUND`] for the current test.
+    /// Arms [`watchdog_bound()`] for the current test.
     pub fn arm() -> Self {
         let test = std::thread::current().name().unwrap_or("a root test").to_owned();
         let (disarm, armed) = mpsc::channel::<()>();
@@ -190,7 +200,7 @@ impl Watchdog {
                 let mut seen: Vec<(u32, u64)> = Vec::new();
                 let started = Instant::now();
                 loop {
-                    let left = WATCHDOG_BOUND.saturating_sub(started.elapsed());
+                    let left = watchdog_bound().saturating_sub(started.elapsed());
                     if left.is_zero() {
                         fire(&test, &mut seen);
                     }
@@ -221,7 +231,7 @@ fn fire(test: &str, seen: &mut Vec<(u32, u64)>) -> ! {
     let _ = writeln!(
         std::io::stderr(),
         "WATCHDOG: {test} still runs after {} s; thawing and killing its processes and aborting",
-        WATCHDOG_BOUND.as_secs()
+        watchdog_bound().as_secs()
     );
     thaw_scopes();
     kill_all(seen);

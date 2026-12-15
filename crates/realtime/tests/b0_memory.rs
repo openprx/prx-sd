@@ -676,6 +676,16 @@ fn unix_addr(name: &str) -> (libc::sockaddr_un, libc::socklen_t) {
 /// The longest one test may run.
 const WATCHDOG_BOUND: Duration = Duration::from_secs(60);
 
+/// The bound in force: an hour while `PRX_SD_BPF_SWEEP` loads every
+/// program of a refused object alone (the sweep of a failed load).
+fn watchdog_bound() -> Duration {
+    if std::env::var_os("PRX_SD_BPF_SWEEP").is_some() {
+        Duration::from_secs(3600)
+    } else {
+        WATCHDOG_BOUND
+    }
+}
+
 /// Process groups of the helpers (the group id is the helper's pid), as a
 /// lock-free ring; a slot holds the group id, 0 when empty.
 const GROUP_SLOTS: usize = 256;
@@ -691,7 +701,7 @@ fn spawn_grouped(cmd: &mut Command) -> Child {
 }
 
 /// Kills every recorded helper group and ends the test process when the test
-/// overruns [`WATCHDOG_BOUND`]; dropping it disarms it.
+/// overruns [`watchdog_bound()`]; dropping it disarms it.
 struct Watchdog {
     cancel: Option<mpsc::Sender<()>>,
 }
@@ -700,7 +710,7 @@ impl Watchdog {
     fn arm() -> Self {
         let (tx, rx) = mpsc::channel::<()>();
         std::thread::spawn(move || {
-            if rx.recv_timeout(WATCHDOG_BOUND) == Err(mpsc::RecvTimeoutError::Timeout) {
+            if rx.recv_timeout(watchdog_bound()) == Err(mpsc::RecvTimeoutError::Timeout) {
                 for g in &GROUPS {
                     let pgid = g.load(Ordering::SeqCst);
                     if pgid != 0 {
@@ -708,7 +718,10 @@ impl Watchdog {
                         unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
                     }
                 }
-                eprintln!("watchdog: the test ran past {WATCHDOG_BOUND:?}; ending the test process");
+                eprintln!(
+                    "watchdog: the test ran past {:?}; ending the test process",
+                    watchdog_bound()
+                );
                 std::process::exit(101);
             }
         });

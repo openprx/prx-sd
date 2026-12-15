@@ -33,6 +33,16 @@ use std::time::{Duration, Instant};
 /// The longest a network root test may run.
 pub const WATCHDOG_BOUND: Duration = Duration::from_secs(60);
 
+/// The bound in force: an hour while `PRX_SD_BPF_SWEEP` loads every
+/// program of a refused object alone (the sweep of a failed load).
+pub fn watchdog_bound() -> Duration {
+    if std::env::var_os("PRX_SD_BPF_SWEEP").is_some() {
+        Duration::from_secs(3600)
+    } else {
+        WATCHDOG_BOUND
+    }
+}
+
 /// The first non-loopback test address.
 pub const REMOTE1: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 /// The second non-loopback test address (the fake upstream resolver).
@@ -54,7 +64,7 @@ fn kill_group(pgid: u32) {
 }
 
 /// Kills the registered process groups and aborts the test process when the
-/// test still runs after [`WATCHDOG_BOUND`]; kills them on drop too.
+/// test still runs after [`watchdog_bound()`]; kills them on drop too.
 pub struct Watchdog {
     groups: Arc<parking_lot::Mutex<Vec<u32>>>,
     done: Arc<AtomicBool>,
@@ -70,10 +80,10 @@ impl Watchdog {
         let thread = std::thread::spawn(move || {
             let start = Instant::now();
             while !d.load(Ordering::Acquire) {
-                if start.elapsed() > WATCHDOG_BOUND {
+                if start.elapsed() > watchdog_bound() {
                     eprintln!(
                         "WATCHDOG: {name} still runs after {} s; killing its processes and aborting",
-                        WATCHDOG_BOUND.as_secs()
+                        watchdog_bound().as_secs()
                     );
                     for pgid in g.lock().iter() {
                         kill_group(*pgid);

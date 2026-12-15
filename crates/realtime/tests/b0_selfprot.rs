@@ -69,6 +69,16 @@ static SEQ: AtomicU32 = AtomicU32::new(0);
 const WAIT: Duration = Duration::from_secs(5);
 /// The longest one test may run before the watchdog ends it.
 const WATCHDOG_BOUND: Duration = Duration::from_secs(90);
+
+/// The bound in force: an hour while `PRX_SD_BPF_SWEEP` loads every
+/// program of a refused object alone (the sweep of a failed load).
+fn watchdog_bound() -> Duration {
+    if std::env::var_os("PRX_SD_BPF_SWEEP").is_some() {
+        Duration::from_secs(3600)
+    } else {
+        WATCHDOG_BOUND
+    }
+}
 const EPERM: i32 = 1;
 const SEP: char = '\u{1f}';
 
@@ -341,7 +351,7 @@ impl Drop for Scope {
     }
 }
 
-/// Bounds a test: after [`WATCHDOG_BOUND`] it kills every process of the
+/// Bounds a test: after [`watchdog_bound()`] it kills every process of the
 /// scope (stopped ones too) and ends the test process.
 struct Watchdog {
     done: Arc<AtomicBool>,
@@ -354,13 +364,13 @@ impl Watchdog {
         let kill = scope.join("cgroup.kill");
         std::thread::spawn(move || {
             let start = Instant::now();
-            while start.elapsed() < WATCHDOG_BOUND {
+            while start.elapsed() < watchdog_bound() {
                 if d.load(Ordering::Acquire) {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
-            eprintln!("watchdog: test exceeded {WATCHDOG_BOUND:?}; killing the scope");
+            eprintln!("watchdog: test exceeded {:?}; killing the scope", watchdog_bound());
             // The test process itself is in the scope: this ends it too.
             let _ = fs::write(&kill, "1");
             std::process::exit(101);
