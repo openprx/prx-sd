@@ -369,6 +369,9 @@ pub async fn run_allow(
         bail!("no terminal to confirm on: pass --fingerprint with 16 or more leading characters of the SHA-256");
     }
     let path = absolute(path)?;
+    if path.is_dir() {
+        return run_allow_folder(data_dir, &path, reason, uid, fingerprint).await;
+    }
     let e = sdk(data_dir)?.trust_explain(&path).await?;
     print_explanation(&path, &e);
     let dir = store_dir(data_dir);
@@ -442,6 +445,232 @@ pub async fn run_allow(
     Ok(())
 }
 
+/// Most code files one folder grant covers.
+#[cfg_attr(not(unix), allow(dead_code))]
+const FOLDER_MAX: usize = 50_000;
+
+/// Directories never allowed as a whole: pseudo and temporary filesystems.
+const FOLDER_REFUSED: [&str; 6] = ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp"];
+
+/// Why `dir` may not be allowed as one application folder, if it may not:
+/// a top-level directory, a pseudo or temporary filesystem, a home, or a
+/// directory of a home many programs share.
+fn folder_refusal(dir: &Path, homes: &[PathBuf]) -> Option<&'static str> {
+    if dir
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count()
+        < 2
+    {
+        return Some("a top-level directory is not one application");
+    }
+    if FOLDER_REFUSED.iter().any(|r| dir.starts_with(r)) {
+        return Some("a pseudo or temporary filesystem holds no application");
+    }
+    for home in homes {
+        if dir == home {
+            return Some("a home is not one application");
+        }
+        if let Ok(rel) = dir.strip_prefix(home)
+            && prx_sd_trust::selfupdate::SHARED_DIRS
+                .iter()
+                .any(|s| rel == Path::new(s))
+        {
+            return Some("this directory is shared by many programs");
+        }
+    }
+    None
+}
+
+/// One code file of a folder being allowed, as shown.
+#[cfg_attr(not(unix), allow(dead_code))]
+struct FolderFile {
+    path: PathBuf,
+    id: prx_sd_trust::IdentityKey,
+    sha: [u8; 32],
+    bits: u16,
+    size: u64,
+}
+
+/// The code files of `dir` not yet trusted for `uid`, with their identity
+/// and digest; files on other filesystems or without trust are left out.
+#[cfg(unix)]
+fn folder_files(store: &TrustStore, dir: &Path, uid: u32) -> Result<(Vec<FolderFile>, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let table = store.fs_table()?;
+    let index = TrustIndex::new(store, ActiveAllowlist::default());
+    let dev = prx_sd_realtime::taint::dev_major_minor(std::fs::symlink_metadata(dir)?.dev());
+    let sets = effective_sets();
+    let mut out = Vec::new();
+    let mut trusted = 0u64;
+    let mut failed: Option<anyhow::Error> = None;
+    crate::commands::b0::images::code_files(dir, dev, &sets, |file, path, bits| {
+        if failed.is_some() {
+            return;
+        }
+        if out.len() >= FOLDER_MAX {
+            failed = Some(anyhow::anyhow!(
+                "more than {FOLDER_MAX} program files: allow a smaller folder"
+            ));
+            return;
+        }
+        let Ok(id) = table.identity(file) else { return };
+        if index.classify(&id, uid).is_ok_and(|c| c.class.is_trusted()) {
+            trusted += 1;
+            return;
+        }
+        match sha256_of(file) {
+            Ok(sha) => out.push(FolderFile {
+                path: path.to_path_buf(),
+                id,
+                sha,
+                bits,
+                size: file.metadata().map_or(0, |m| m.len()),
+            }),
+            Err(e) => failed = Some(e.context(prx_sd_tui::terminal_safe_path(path))),
+        }
+    });
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((out, trusted))
+}
+
+#[cfg(not(unix))]
+fn folder_files(_store: &TrustStore, _dir: &Path, _uid: u32) -> Result<(Vec<FolderFile>, u64)> {
+    bail!("allowing a folder needs Linux")
+}
+
+/// The fingerprint of a folder grant: SHA-256 over one line per file,
+/// `<sha256> <path relative to the folder>`, in path order.
+fn folder_fingerprint(dir: &Path, files: &[FolderFile]) -> String {
+    let mut list = Vec::new();
+    for f in files {
+        let rel = f.path.strip_prefix(dir).unwrap_or(&f.path);
+        list.extend_from_slice(hex(&f.sha).as_bytes());
+        list.push(b' ');
+        list.extend_from_slice(rel.as_os_str().as_encoded_bytes());
+        list.push(b'\n');
+    }
+    hex(&prx_sd_trust::Sha256::digest(&list).0)
+}
+
+/// `sd trust allow <folder>` (root): every program file in one application
+/// folder at once (a hand-installed browser or IDE), confirmed by the
+/// fingerprint of the whole list; each grant is bound to its file as
+/// shown. The application's own updates inside the folder keep the trust
+/// ([`prx_sd_trust::selfupdate`]).
+async fn run_allow_folder(
+    data_dir: &Path,
+    dir: &Path,
+    reason: Option<String>,
+    uid: u32,
+    fingerprint: Option<String>,
+) -> Result<()> {
+    let homes: Vec<PathBuf> = Homes::system().homes.into_iter().map(PathBuf::from).collect();
+    if let Some(why) = folder_refusal(dir, &homes) {
+        bail!(
+            "{} cannot be allowed as a whole: {why}",
+            prx_sd_tui::terminal_safe_path(dir)
+        );
+    }
+    let store_path = store_dir(data_dir);
+    if !store_path.is_dir() {
+        bail!("no trust index yet: start the protection service, or run `sd trust baseline`");
+    }
+    let shown = prx_sd_tui::terminal_safe_path(dir);
+    println!("{}", shown.bold());
+    println!("Reading the program files of the folder...");
+    let walked = dir.to_path_buf();
+    let (store, files, trusted) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let store = TrustStore::open(&store_path).context("cannot open the trust store")?;
+        let (files, trusted) = folder_files(&store, &walked, uid)?;
+        Ok((store, files, trusted))
+    })
+    .await
+    .context("allow stopped unexpectedly")??;
+    let whom = if uid == 0 {
+        "every user".to_owned()
+    } else {
+        format!("uid {uid}")
+    };
+    if files.is_empty() {
+        println!("No untrusted program files in it ({trusted} already trusted); nothing to do");
+        return Ok(());
+    }
+    let bytes: u64 = files.iter().map(|f| f.size).sum();
+    for f in files.iter().take(10) {
+        println!("  {}", prx_sd_tui::terminal_safe_path(&f.path));
+    }
+    if files.len() > 10 {
+        println!("  ... and {} more", files.len() - 10);
+    }
+    let fp = folder_fingerprint(dir, &files);
+    println!(
+        "  program files: {} ({} MiB), {trusted} already trusted",
+        files.len(),
+        bytes >> 20
+    );
+    println!("  fingerprint: {fp}");
+    println!("  grant for:   {whom}");
+    let ok = if let Some(f) = fingerprint {
+        confirms(&f, &fp, 16)
+    } else {
+        println!("Type the first 8 characters of the fingerprint to allow all of them (anything else cancels):");
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("cannot read the answer")?;
+        confirms(&line, &fp, 8)
+    };
+    if !ok {
+        bail!("the fingerprint did not match; nothing was granted");
+    }
+    let reason = reason.unwrap_or_else(|| format!("folder {shown} allowed by root with sd trust allow"));
+    let (granted, changed) = tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
+        let table = store.fs_table()?;
+        let index = TrustIndex::new(&store, ActiveAllowlist::default());
+        let (mut granted, mut changed) = (0u64, 0u64);
+        for f in &files {
+            // Bound to the file as shown: one changed since is left out.
+            let current = prx_sd_trust::fsutil::open_regular(&f.path)
+                .ok()
+                .and_then(|(file, _)| table.identity(&file).ok());
+            if current != Some(f.id) {
+                changed += 1;
+                continue;
+            }
+            if store.provenance(&f.id)?.is_none() {
+                let mut p = prx_sd_trust::provenance::Provenance::untrusted(
+                    prx_sd_trust::provenance::Origin::Unknown,
+                    prx_sd_trust::now_ms(),
+                    &f.path,
+                );
+                p.sha256 = Some(prx_sd_trust::Sha256(f.sha));
+                p.bits = f.bits;
+                store.put_provenance(f.id, &p)?;
+            }
+            match index.grant(f.id, f.id, uid, &reason, false) {
+                Ok(()) => granted += 1,
+                Err(_) => changed += 1,
+            }
+        }
+        Ok((granted, changed))
+    })
+    .await
+    .context("allow stopped unexpectedly")??;
+    println!(
+        "{shown}: {granted} program files allowed for {whom}{}. Default protection treats them as trusted within a minute, and the application's own updates inside the folder stay trusted.",
+        if changed > 0 {
+            format!(" ({changed} changed since they were read and were left out)")
+        } else {
+            String::new()
+        }
+    );
+    Ok(())
+}
+
 /// `sd trust revoke <path>`: removes the caller's grant and remembered
 /// answers for the file's identity; root removes every grant and answer.
 pub async fn run_revoke(data_dir: &Path, path: &Path) -> Result<()> {
@@ -471,6 +700,63 @@ pub async fn run_revoke(data_dir: &Path, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_homes_and_shared_directories_are_not_one_application() {
+        let homes = vec![PathBuf::from("/home/a")];
+        let refused = |d: &str| folder_refusal(Path::new(d), &homes).is_some();
+        for d in [
+            "/",
+            "/opt",
+            "/home",
+            "/home/a",
+            "/home/a/.local/share",
+            "/home/a/Downloads",
+            "/tmp/x",
+            "/proc/1",
+        ] {
+            assert!(refused(d), "{d}");
+        }
+        for d in [
+            "/opt/firefox",
+            "/home/a/firefox",
+            "/home/a/.local/share/JetBrains/Toolbox",
+            "/home/a/Downloads/app-1.0",
+        ] {
+            assert!(!refused(d), "{d}");
+        }
+    }
+
+    #[test]
+    fn folder_fingerprint_covers_names_and_contents() {
+        let file = |p: &str, b: u8| FolderFile {
+            path: PathBuf::from(p),
+            id: prx_sd_trust::IdentityKey {
+                obj: prx_sd_trust::ObjKey {
+                    fs: 1,
+                    subvol: 0,
+                    ino: 1,
+                    generation: 0,
+                },
+                ctime_ns: 0,
+                size: 0,
+            },
+            sha: [b; 32],
+            bits: 0,
+            size: 0,
+        };
+        let dir = Path::new("/opt/app");
+        let a = folder_fingerprint(dir, &[file("/opt/app/a", 1), file("/opt/app/b", 2)]);
+        assert_eq!(a.len(), 64);
+        assert_ne!(
+            a,
+            folder_fingerprint(dir, &[file("/opt/app/a", 1), file("/opt/app/c", 2)])
+        );
+        assert_ne!(
+            a,
+            folder_fingerprint(dir, &[file("/opt/app/a", 1), file("/opt/app/b", 3)])
+        );
+    }
 
     #[test]
     fn grants_by_root_go_to_the_user_who_ran_sudo() {
