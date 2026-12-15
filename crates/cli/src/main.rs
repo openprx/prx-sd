@@ -121,6 +121,10 @@ pub enum TrustAction {
         /// the file's SHA-256.
         #[arg(long)]
         fingerprint: Option<String>,
+        /// Only let it send what it read (a program that read documents is
+        /// refused the network); it stays restricted otherwise.
+        #[arg(long, conflicts_with = "all_users")]
+        send: bool,
     },
     /// Remove your grant and remembered answers for a program (root: all).
     Revoke {
@@ -735,13 +739,19 @@ async fn main() -> Result<()> {
                 user,
                 all_users,
                 fingerprint,
+                send,
             } => {
                 let target = match (all_users, user) {
                     (true, _) => commands::trust::GrantFor::Everyone,
                     (false, Some(u)) => commands::trust::GrantFor::Uid(u),
                     (false, None) => commands::trust::GrantFor::Invoker,
                 };
-                commands::trust::run_allow(&data_dir, &path, reason, target, fingerprint).await
+                let what = if send {
+                    commands::trust::Allow::Send
+                } else {
+                    commands::trust::Allow::Trust
+                };
+                commands::trust::run_allow(&data_dir, &path, reason, target, fingerprint, what).await
             }
             TrustAction::Revoke { path } => commands::trust::run_revoke(&data_dir, &path).await,
         },

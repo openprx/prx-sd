@@ -47,9 +47,8 @@ use std::fs::File;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::{FileExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -70,6 +69,7 @@ use prx_sd_trust::setmap::KernelPlan;
 use prx_sd_trust::tuning::{COMPILED_RULE_M, RuleM};
 
 use super::component::{B0Component, StopKind};
+use super::docmarks::DocMarks;
 use super::linux::B0Context;
 use super::linux::KernelWriteGen;
 use super::model::{self, ComponentReport, CoreRule};
@@ -166,6 +166,8 @@ struct State {
     held_checks: Mutex<Vec<HeldCheck>>,
     /// New code of self-updating applications in the homes.
     successors: Option<Arc<Successors>>,
+    /// Document marks for P1 (set once the network layer is up).
+    docs: OnceLock<Arc<DocMarks>>,
 }
 
 /// One check of a persistence member after a governed write was reported.
@@ -913,6 +915,13 @@ impl State {
         {
             s.on_change(&c);
         }
+        if tree.is_none()
+            && matches!(c.kind, ChangeKind::Create | ChangeKind::MovedTo)
+            && let Some(d) = self.docs.get()
+            && let Some(path) = entry_path(&c)
+        {
+            d.changed(path, c.is_dir);
+        }
         match c.kind {
             ChangeKind::Attrib => {
                 if tree.is_some()
@@ -1456,6 +1465,11 @@ fn mirror_walk(st: &State, roots: &[PathBuf]) -> usize {
             if !md.is_file() {
                 continue;
             }
+            if let Some(d) = st.docs.get()
+                && d.is_document(e.path())
+            {
+                d.mark_file(&file);
+            }
             if let Some(store) = st.store_for(md.dev(), e.path()) {
                 let facts = Facts::of(&md, 0);
                 if matches!(store.mirror(&file, &facts), Ok(true)) {
@@ -1477,6 +1491,9 @@ fn maintain_loop(st: &State, roots: &[PathBuf]) {
     protect(st);
     let n = mirror_walk(st, roots);
     tracing::info!(files = n, "versioning: files present at start mirrored");
+    if let Some(d) = st.docs.get() {
+        tracing::info!(documents = d.marked(), "documents present at start marked");
+    }
     let mut last = Instant::now();
     while st.running.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(500));
@@ -1730,6 +1747,7 @@ impl B0Component<B0Context> for VersioningComponent {
             gov_held: Mutex::new(HashMap::new()),
             held_checks: Mutex::new(Vec::new()),
             successors: Some(Arc::clone(&successors)),
+            docs: OnceLock::new(),
         });
         let perm = PermGroup::start(Arc::new(Policy(Arc::clone(&state))), COPY_WORKERS)?;
         let (notify, changes) = NotifyGroup::start()?;
@@ -1768,9 +1786,23 @@ impl B0Component<B0Context> for VersioningComponent {
         Ok(())
     }
 
-    fn ready(&mut self, _ctx: &mut B0Context) -> Result<()> {
+    fn ready(&mut self, ctx: &mut B0Context) -> Result<()> {
         self.mark_new_volumes();
         self.last_volumes = Some(Instant::now());
+        if let Some(st) = &self.state
+            && let Some(net) = &ctx.net
+        {
+            let (docs, rx) = DocMarks::new(net.maps().clone(), Arc::clone(&ctx.table), &st.homes);
+            if st.docs.set(Arc::clone(&docs)).is_ok() {
+                let s = Arc::clone(st);
+                self.threads.push(
+                    std::thread::Builder::new()
+                        .name("b0-docs".into())
+                        .spawn(move || docs.run(&rx, &s.running))
+                        .context("spawn the document thread")?,
+                );
+            }
+        }
         if let Some(st) = &self.state {
             let s = Arc::clone(st);
             let roots = self.marked.clone();

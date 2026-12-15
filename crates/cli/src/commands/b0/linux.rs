@@ -1372,13 +1372,16 @@ const RESOLVER_SOCKETS: [&str; 2] = ["/run/systemd/resolve/io.systemd.Resolve", 
 /// their ring, and the governed DNS proxy that governed port-53 traffic is
 /// redirected to.
 ///
-/// P1 refusals are prompts in the design (B0-L7, the per-user agent); until
-/// that agent exists they stay refused and are logged once per tree.
+/// P1 refusals are told to the tree's user as notices and answered by root
+/// (`sd trust allow --send`, [`super::sendprompt`]) until the agent channel
+/// exists.
 #[derive(Default)]
 struct NetComponent {
     service: Option<prx_sd_realtime::ebpf::NetService>,
     proxy: Option<Arc<prx_sd_realtime::dns_proxy::governed::GovernedDnsProxy>>,
     trees: Option<mpsc::Sender<TaintEvent>>,
+    /// Tree starts and ends for the P1 thread.
+    p1_trees: Option<mpsc::Sender<super::sendprompt::P1In>>,
     degraded: u32,
 }
 
@@ -1405,26 +1408,6 @@ fn proxy_sockets() -> Vec<prx_sd_realtime::dns_proxy::governed::ActivatedSocket>
         out.clear();
     }
     out
-}
-
-/// P1 refusals, until the per-user agent exists: logged once per tree.
-fn p1_loop(rx: &mpsc::Receiver<prx_sd_realtime::net::prompt::P1Event>) {
-    let mut seen: HashSet<u64> = HashSet::new();
-    while let Ok(ev) = rx.recv() {
-        if seen.len() > 4096 {
-            seen.clear();
-        }
-        if seen.insert(ev.tree_id) {
-            tracing::warn!(
-                tree = ev.tree_id,
-                tgid = ev.tgid,
-                uid = ev.uid,
-                channel = ?ev.channel,
-                port = ev.port,
-                "a program that read your documents tried to send data out; refused"
-            );
-        }
-    }
 }
 
 impl B0Component<B0Context> for NetComponent {
@@ -1471,10 +1454,21 @@ impl B0Component<B0Context> for NetComponent {
             }
         }
         let (p1_tx, p1_rx) = mpsc::channel();
+        let (p1_in_tx, p1_in_rx) = mpsc::channel();
+        let (store, table, flags) = (
+            Arc::clone(&ctx.store),
+            Arc::clone(&ctx.table),
+            ctx.runtime.maps().clone(),
+        );
         std::thread::Builder::new()
             .name("b0-p1".into())
-            .spawn(move || p1_loop(&p1_rx))
+            .spawn(move || super::sendprompt::run(&p1_in_rx, &store, &table, flags))
             .context("spawn the P1 thread")?;
+        let forward_tx = p1_in_tx.clone();
+        std::thread::Builder::new()
+            .name("b0-p1-fwd".into())
+            .spawn(move || super::sendprompt::forward(&p1_rx, &forward_tx))
+            .context("spawn the P1 forwarder")?;
         let (trees_tx, trees_rx) = mpsc::channel();
         let service = NetService::start(maps.clone(), p1_tx.clone(), Some(trees_rx), None)
             .context("start the network service")?;
@@ -1512,6 +1506,7 @@ impl B0Component<B0Context> for NetComponent {
         ctx.net = Some(runtime);
         self.service = Some(service);
         self.trees = Some(trees_tx);
+        self.p1_trees = Some(p1_in_tx);
         Ok(())
     }
 
@@ -1520,6 +1515,11 @@ impl B0Component<B0Context> for NetComponent {
             && let Some(tx) = &self.trees
         {
             let _ = tx.send(*event);
+        }
+        if matches!(event.kind, taint::EventKind::TreeNew | taint::EventKind::TreeEnd)
+            && let Some(tx) = &self.p1_trees
+        {
+            let _ = tx.send(super::sendprompt::P1In::Tree(*event));
         }
     }
 
@@ -1540,6 +1540,7 @@ impl B0Component<B0Context> for NetComponent {
             s.stop();
         }
         self.trees = None;
+        self.p1_trees = None;
         // The programs and maps stay pinned (design 1.11).
         drop(ctx.net.take());
     }

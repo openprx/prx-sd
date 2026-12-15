@@ -110,6 +110,7 @@ impl NoticeText {
                     "A5" => msg::notices_refused_kernel(&program),
                     "A6" => msg::notices_refused_security(&program),
                     "SVC" => msg::notices_refused_service(&program),
+                    "P1" => msg::notices_refused_send(&program),
                     _ => msg::notices_refused_other(&program),
                 };
                 let mut body = vec![self.plain(&what)];
@@ -117,9 +118,18 @@ impl NoticeText {
                     body.push(self.plain(&msg::notices_refused_object(&path)));
                 }
                 if !f.program.is_empty() {
-                    let mut command = SafeText::new("sudo sd trust allow ");
+                    let send = f.rule == "P1";
+                    let mut command = SafeText::new(if send {
+                        "sudo sd trust allow --send "
+                    } else {
+                        "sudo sd trust allow "
+                    });
                     command.append(&SafeText::shell_quoted_path(Path::new(f.program)));
-                    body.push(self.plain(&msg::notices_refused_allow(&command)));
+                    body.push(self.plain(&if send {
+                        msg::notices_refused_allow_send(&command)
+                    } else {
+                        msg::notices_refused_allow(&command)
+                    }));
                 }
                 (self.plain(&msg::notices_refused_title()), body)
             }
@@ -194,6 +204,27 @@ mod tests {
             vec!["3 files changed by /home/a/Downloads/tool were put back.".to_owned()]
         );
         assert_eq!(t.more(1).1, "One more protection notice: sd agent --list");
+    }
+
+    #[test]
+    fn a_send_refusal_offers_the_send_only_grant() {
+        let t = NoticeText::in_locale(Locale::En);
+        let send = NoticeFacts {
+            path: "",
+            ..facts(NoticeKind::Refused, "P1")
+        };
+        assert_eq!(
+            t.text(&send).1,
+            vec![
+                "/home/a/Downloads/tool read your documents and then tried to send data out.".to_owned(),
+                "To let it send what it read: sudo sd trust allow --send /home/a/Downloads/tool".to_owned(),
+            ]
+        );
+        let zh = NoticeText::in_locale(Locale::ZhCn).text(&send).1;
+        assert!(
+            zh.iter()
+                .any(|l| l.ends_with("sudo sd trust allow --send /home/a/Downloads/tool"))
+        );
     }
 
     #[test]

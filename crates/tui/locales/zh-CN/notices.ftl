@@ -7,9 +7,11 @@ notices-refused-startup = { $program } 试图让自己开机自动运行。
 notices-refused-kernel = { $program } 试图更改内核或内核设置。
 notices-refused-security = { $program } 试图更改安全工具。
 notices-refused-service = { $program } 试图与受保护的系统服务通信。
+notices-refused-send = { $program } 读取了您的文档，随后试图向外发送数据。
 notices-refused-other = { $program } 试图访问受保护的文件。
 notices-refused-object = 文件：{ $path }
 notices-refused-allow = 如果您信任此程序：{ $command }
+notices-refused-allow-send = 如果允许它发送所读取的内容：{ $command }
 
 ## Stopped
 

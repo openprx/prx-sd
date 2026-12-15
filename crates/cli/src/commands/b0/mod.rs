@@ -22,6 +22,8 @@ pub mod audit;
 pub mod cmdpat;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod component;
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+mod docmarks;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod events;
 #[cfg(unix)]
@@ -38,6 +40,8 @@ pub mod notices;
 pub mod pkgstale;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod rule_m;
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+mod sendprompt;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod sets;
 #[cfg(unix)]

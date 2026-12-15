@@ -34,6 +34,11 @@ notices-refused-security = { $program } tried to change a security tool.
 # $program (Text) the program's path, or the text of notices-unknown-program
 notices-refused-service = { $program } tried to talk to a protected system service.
 
+# Body, first line: a program that read the user's documents tried to
+# send data over the network, and the connection was refused.
+# $program (Text) the program's path, or the text of notices-unknown-program
+notices-refused-send = { $program } read your documents and then tried to send data out.
+
 # Body, first line: any other refusal.
 # $program (Text) the program's path, or the text of notices-unknown-program
 notices-refused-other = { $program } tried to access a protected file.
@@ -45,6 +50,11 @@ notices-refused-object = File: { $path }
 # Body, last line: the command that trusts the program.
 # $command (Text) the command, never translated (sudo sd trust allow PATH)
 notices-refused-allow = If you trust this program: { $command }
+
+# Body, last line of a send refusal: the command that lets this program
+# send what it read, while it stays restricted otherwise.
+# $command (Text) the command, never translated (sudo sd trust allow --send PATH)
+notices-refused-allow-send = To let it send what it read: { $command }
 
 ## Stopped
 

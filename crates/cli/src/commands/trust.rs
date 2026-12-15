@@ -348,16 +348,28 @@ fn sha256_of(file: &std::fs::File) -> Result<[u8; 32]> {
         .0)
 }
 
+/// What `sd trust allow` grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Allow {
+    /// Trust: the program is no longer governed.
+    Trust,
+    /// Only the send after a document read (`--send`, a remembered Allow
+    /// answer of the user, design 4.3); the program stays governed.
+    Send,
+}
+
 /// `sd trust allow <path>` (root, 5.4): shows the program's record and
 /// fingerprint, asks for the fingerprint back (or takes `--fingerprint`),
 /// and records a `user-allowed` grant bound to the identity that was shown
-/// (object, change time, size): a file changed in between is refused.
+/// (object, change time, size): a file changed in between is refused. With
+/// `--send` it records the user's Allow answer for sending instead.
 pub async fn run_allow(
     data_dir: &Path,
     path: &Path,
     reason: Option<String>,
     target: GrantFor,
     fingerprint: Option<String>,
+    what: Allow,
 ) -> Result<()> {
     if !is_root(data_dir)? {
         bail!(
@@ -370,7 +382,13 @@ pub async fn run_allow(
     }
     let path = absolute(path)?;
     if path.is_dir() {
+        if what == Allow::Send {
+            bail!("--send is given to one program, not to a folder");
+        }
         return run_allow_folder(data_dir, &path, reason, uid, fingerprint).await;
+    }
+    if what == Allow::Send && uid == 0 {
+        bail!("a permission to send is given to one user: run it through sudo, or pass --user <UID>");
     }
     let e = sdk(data_dir)?.trust_explain(&path).await?;
     print_explanation(&path, &e);
@@ -409,6 +427,9 @@ pub async fn run_allow(
     }
     println!("  sha256:      {sha_hex}");
     println!("  grant for:   {whom}");
+    if what == Allow::Send {
+        println!("  allows:      sending what it read (it stays restricted otherwise)");
+    }
     let ok = if let Some(f) = fingerprint {
         confirms(&f, &sha_hex, 16)
     } else {
@@ -436,6 +457,24 @@ pub async fn run_allow(
         );
         p.sha256 = Some(prx_sd_trust::Sha256(sha));
         store.put_provenance(id, &p)?;
+    }
+    if what == Allow::Send {
+        if current != id {
+            bail!("the file changed after it was shown; nothing was allowed");
+        }
+        let answer = prx_sd_trust::Answer {
+            trigger: prx_sd_trust::PromptTrigger::DocumentSend,
+            allow: true,
+            at_ms: prx_sd_trust::now_ms(),
+            uid,
+        };
+        if !index.remember_answer(id, answer)? {
+            bail!("the program's record is gone; nothing was allowed");
+        }
+        println!(
+            "{shown}: may send what it read, for {whom}. A run that is waiting can retry within a few seconds; it stays restricted otherwise, until its content changes."
+        );
+        return Ok(());
     }
     let reason = reason.unwrap_or_else(|| "allowed by root with sd trust allow".to_owned());
     index.grant(id, current, uid, &reason, false)?;
