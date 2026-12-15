@@ -1248,34 +1248,47 @@ async fn try_fanotify_monitor(
     use prx_sd_realtime::linux::FanotifyMonitor;
     use prx_sd_realtime::monitor::FileSystemMonitor;
 
+    use prx_sd_realtime::rule_k::{ExecRefusal, GateConfig, PostAction, RuleKGate, Scanners, post_action};
+
     let config = build_config(trust);
-    let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
+    let engine = Arc::new(ScanEngine::new(config).context("failed to initialise scan engine")?);
     super::write_yara_summary(&engine);
     super::print_hash_db_notes(&engine);
 
-    // When block_mode is enabled, set up a hash checker for pre-execution
-    // blocking. It looks up the engine's own hashes: the signature database
-    // of the directory the trust decision judged, or the built-in hashes when
-    // the gate did not open it (design 16.4); a report-only engine (untrusted
-    // data directory) never blocks (audit M1).
-    let mut monitor = if blocks_before_execution(block_mode, &engine) {
-        let sigs_db = Arc::clone(&engine.signatures);
-        let checker: prx_sd_realtime::linux::HashChecker = std::sync::Arc::new(move |hash: &[u8]| {
-            match sigs_db.sha256_lookup_raw(hash) {
-                Ok(Some(_)) => true,
-                Ok(None) => false,
-                Err(e) => {
-                    // Fail-open: DB errors allow execution to proceed.
-                    // This prevents a DB outage from blocking all file access.
-                    tracing::warn!("signature DB lookup failed, defaulting to allow: {e:#}");
-                    false
-                }
-            }
-        });
-        FanotifyMonitor::with_hash_checker(4096, checker)
-    } else {
-        FanotifyMonitor::new(4096)
+    // Rule K (B0-L10). With block_mode, every exec of another process is
+    // held for the gate, which answers within the exec budget: the hash
+    // lookup over MD5, SHA-1 and SHA-256 with their sized entries (Lead
+    // input MT-3) for a trusted or untracked program, the full local verdict
+    // for an untrusted one (B0 active). A report-only engine (untrusted data
+    // directory) never blocks (audit M1).
+    let b0_rule_k = b0.rule_k();
+    let follow = super::rule_k::KFollowUp {
+        data_dir: trust.trusted_dir().map(Path::to_path_buf),
+        max_file_size: engine.config().max_file_size,
     };
+    let gate = if blocks_before_execution(block_mode, &engine) {
+        let on_refusal = follow.clone();
+        let lookup = b0_rule_k.as_ref().map(|k| Arc::clone(&k.lookup));
+        let gate = RuleKGate::start(
+            Scanners::in_process(super::rule_k::EngineExecScanner::new(Arc::clone(&engine))),
+            lookup.as_ref(),
+            move |r: ExecRefusal<super::rule_k::ScanEvidence>| on_refusal.on_refusal(&r),
+            GateConfig::default(),
+        )
+        .context("start the rule K gate")?;
+        tracing::info!(
+            b0 = lookup.is_some(),
+            unconfined_workers = gate.unconfined(),
+            "rule K gate started"
+        );
+        Some(Arc::new(gate))
+    } else {
+        None
+    };
+    let mut monitor = FanotifyMonitor::new(4096);
+    if let Some(gate) = &gate {
+        monitor.set_rule_k(Arc::clone(gate))?;
+    }
     // Recorded before fanotify_init (P010 L0 section 4).
     if let Some(binary) = trusted_self_binary() {
         monitor.set_self_binary(binary)?;
@@ -1342,10 +1355,37 @@ async fn try_fanotify_monitor(
                 if post_scan == PostScan::None || !file_path.is_file() {
                     continue;
                 }
+                // Rule K's post path: the writer's tree, looked up now, before
+                // the scan (the writer may exit meanwhile).
+                let writer = match (&event, &b0_rule_k) {
+                    (FileEvent::CloseWrite { pid, .. }, Some(k)) => k.lookup.governed_tree(*pid).map(|t| (*pid, t)),
+                    _ => None,
+                };
                 guard.hold(SCAN_HOLD);
                 match engine.scan_file(file_path).await {
                     Ok(result) => {
                         print_fanotify_result(file_path, &result);
+                        if let (Some((pid, tree)), Some(k)) = (writer, &b0_rule_k) {
+                            let verdict = super::rule_k::verdict_of(&result);
+                            if let (PostAction::StopTreeAndQuarantine { tree_id }, prx_sd_realtime::rule_k::KVerdict::Refuse { threat, .. }) =
+                                (post_action(&verdict, Some(tree)), &verdict)
+                            {
+                                guard.with_action_lease(|| {
+                                    let queued = k.stopper.stop_tree(tree_id);
+                                    tracing::warn!(tree_id, pid, path = %file_path.display(), threat = %threat, "rule K: governed tree wrote a known-bad file; stopping it");
+                                    follow.tree_stopped(file_path, threat, pid, tree_id, queued);
+                                    let evidence = super::rule_k::ScanEvidence {
+                                        stamp: result.file_stamp,
+                                        detection_type: result
+                                            .action_basis()
+                                            .detection_type
+                                            .map_or_else(|| "Unknown".to_owned(), |d| format!("{d:?}")),
+                                    };
+                                    follow.quarantine(file_path, threat, Some(&evidence));
+                                });
+                                continue;
+                            }
+                        }
                         if post_scan == PostScan::QuarantineUnderGate {
                             guard.with_action_lease(|| response.quarantine_if_permitted(&result, file_path));
                         }
@@ -1369,6 +1409,8 @@ async fn try_fanotify_monitor(
     drop(guard);
     b0.stop(StopKind::Deliberate);
     monitor.stop().await.ok();
+    // Every exec still held is answered (allowed) as the gate stops.
+    drop(gate);
     // `post_dropped` (L0 2.5): written or started files never passed on for
     // scanning because the event channel was full.
     println!(

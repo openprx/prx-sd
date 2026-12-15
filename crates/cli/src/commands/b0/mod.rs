@@ -206,6 +206,21 @@ impl B0Service {
         None
     }
 
+    /// What rule K gets from B0 (identities, governed trees, the tree stop);
+    /// `None` when B0 is off.
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    pub fn rule_k(&self) -> Option<prx_sd_realtime::rule_k::B0RuleK> {
+        self.running.lock().as_ref().and_then(linux::Running::rule_k)
+    }
+
+    /// Without eBPF there is no B0 side of rule K.
+    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+    #[expect(clippy::unused_self, reason = "the same call as on Linux with eBPF")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub const fn rule_k(&self) -> Option<prx_sd_realtime::rule_k::B0RuleK> {
+        None
+    }
+
     /// The monitor's marks are in place: components may arm.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     pub fn monitor_ready(&self) {

@@ -18,6 +18,8 @@ pub mod realtime;
 pub mod report;
 #[cfg(target_os = "linux")]
 pub mod rootkit;
+#[cfg(unix)]
+pub mod rule_k;
 pub mod runtime;
 pub mod scan;
 pub mod scan_usb;

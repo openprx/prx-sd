@@ -180,6 +180,30 @@ impl ScanEngine {
         Ok(result)
     }
 
+    /// Scan an open regular file through the local pipeline of
+    /// [`ScanEngine::scan_file`] (hash lookup, YARA rules, heuristics; never
+    /// `VirusTotal`), reading only from `file`: rule K scans an exec held by
+    /// fanotify through its event descriptor and never opens the path (rule
+    /// S5). `display_path` is what the result names.
+    pub fn scan_open_file(&self, file: std::fs::File, display_path: &Path) -> Result<ScanResult> {
+        let start = Instant::now();
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("cannot stat {}", display_path.display()))?;
+        if !metadata.is_file() {
+            anyhow::bail!("not a regular file: {}", display_path.display());
+        }
+        let mut obj = ScanObject::from_file(file, display_path.to_path_buf())
+            .with_context(|| format!("cannot read {}", display_path.display()))?;
+        if obj.identity().size > self.config.max_file_size {
+            let mut result = self.too_large(display_path);
+            result.scan_time_ms = elapsed_ms(&start);
+            result.file_stamp = stable_stamp(&obj);
+            return Ok(result);
+        }
+        Ok(self.scan_object(&mut obj))
+    }
+
     /// The SHA-256 of the content the engines read, in hex; `None` when it
     /// could not be read.
     fn sha256_hex(&self, obj: &ScanObject) -> Option<String> {

@@ -50,14 +50,20 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use entry_support::{DedicatedFs, Watchdog, spawn_grouped};
 use prx_sd_realtime::cgroup::{CgroupLayout, DEFAULT_CGROUP_ROOT, PlacementMode, TreePlacer};
 use prx_sd_realtime::ebpf::probe;
+use prx_sd_realtime::ebpf::rule_k::TaintLookup;
 use prx_sd_realtime::ebpf::{TaintMaps, TaintOptions, TaintRuntime, TaintService};
+use prx_sd_realtime::linux::FanotifyMonitor;
+use prx_sd_realtime::monitor::FileSystemMonitor as _;
 use prx_sd_realtime::origin_capture::{OriginEvent, OriginKind, OriginReader};
+use prx_sd_realtime::rule_k::{
+    B0Lookup, ExecRefusal, ExecScanner, GateConfig, Identity, KBasis, KScan, KVerdict, RuleKGate, ScanPlan, Scanners,
+};
 use prx_sd_realtime::taint::{
     self, EventKind, ObjKey, PT_HIJACKED, PT_INTERP, PT_INTERP_PENDING, PT_NETDATA, PT_NETPIPE, PT_OPERAND_BOUND,
     PT_PKGFILE, ProcTrust, TRUST_ANY_UID, TaintEvent, Tier, TrustClass,
@@ -1405,4 +1411,159 @@ fn origin_plain_creation_not_recorded() {
         !evs.iter().any(|o| o.obj == key),
         "a trusted shell without an origin role is not recorded: {evs:?}"
     );
+}
+
+// ── B0-L10: rule K at exec (design 3.8) ─────────────────────────────────────
+
+/// Inert bytes a test appends to a copy of `true`: the stand-in scanner
+/// refuses any file that holds them.
+const K_MARKER: &[u8] = b"PRXSD-RULE-K-TEST-MARKER-0f3a";
+
+/// A scanner that refuses the marker and records the plans it ran.
+struct MarkerScanner {
+    plans: Arc<parking_lot::Mutex<Vec<ScanPlan>>>,
+}
+
+impl ExecScanner for MarkerScanner {
+    type Evidence = ();
+
+    fn scan(&self, file: &fs::File, plan: ScanPlan) -> KScan<()> {
+        self.plans.lock().push(plan);
+        let mut data = Vec::new();
+        let mut reader: &fs::File = file;
+        if let Err(e) = reader.read_to_end(&mut data) {
+            return KScan::bare(KVerdict::Failed(e.to_string()));
+        }
+        if data.windows(K_MARKER.len()).any(|w| w == K_MARKER) {
+            let basis = if plan == ScanPlan::HashOnly {
+                KBasis::HashListed
+            } else {
+                KBasis::Malicious
+            };
+            KScan::bare(KVerdict::Refuse {
+                basis,
+                threat: "Test.RuleK.Marker".into(),
+            })
+        } else {
+            KScan::bare(KVerdict::Clean)
+        }
+    }
+}
+
+/// A fanotify monitor on the test's file system with a rule K gate over
+/// the taint maps; refusals arrive on the receiver.
+struct KGate {
+    monitor: FanotifyMonitor,
+    rt: tokio::runtime::Runtime,
+    plans: Arc<parking_lot::Mutex<Vec<ScanPlan>>>,
+    refusals: mpsc::Receiver<ExecRefusal<()>>,
+}
+
+impl KGate {
+    fn start(e: &E) -> Self {
+        let plans = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (tx, refusals) = mpsc::channel();
+        let lookup: Arc<dyn B0Lookup> = Arc::new(TaintLookup::new(e.maps.clone()));
+        let gate = RuleKGate::start(
+            Scanners::in_process(MarkerScanner {
+                plans: Arc::clone(&plans),
+            }),
+            Some(&lookup),
+            move |r: ExecRefusal<()>| {
+                let _ = tx.send(r);
+            },
+            GateConfig::default(),
+        )
+        .unwrap();
+        let mut monitor = FanotifyMonitor::new(256);
+        monitor.set_rule_k(Arc::new(gate)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(monitor.start(&[e.fs.path().to_path_buf()])).unwrap();
+        Self {
+            monitor,
+            rt,
+            plans,
+            refusals,
+        }
+    }
+
+    fn refusal(&self) -> ExecRefusal<()> {
+        self.refusals.recv_timeout(WAIT).expect("a rule K refusal")
+    }
+}
+
+impl Drop for KGate {
+    fn drop(&mut self) {
+        let _ = self.rt.block_on(self.monitor.stop());
+    }
+}
+
+fn k_program(e: &E, name: &str, marked: bool) -> PathBuf {
+    let p = e.path(name);
+    let mut bytes = fs::read(which("true")).unwrap();
+    if marked {
+        bytes.extend_from_slice(K_MARKER);
+    }
+    fs::write(&p, bytes).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+const EPERM_K: i32 = 1;
+
+#[test]
+#[ignore = "root only: BPF and fanotify; run in the rootful container"]
+fn k_untrusted_marker_binary_refused_at_exec() {
+    let e = E::new();
+    let k = KGate::start(&e);
+    let bad = k_program(&e, "k-bad", true);
+    let err = Command::new(&bad).current_dir(e.fs.path()).status().unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(EPERM_K), "the exec is refused: {err}");
+    let r = k.refusal();
+    assert_eq!(r.identity, Identity::Untrusted);
+    assert_eq!(r.basis, KBasis::Malicious);
+    assert!(!r.late, "answered by the verdict, within the budget");
+    assert_eq!(r.path.as_deref(), Some(bad.as_path()));
+    assert!(
+        k.plans.lock().contains(&ScanPlan::Full),
+        "an untrusted program gets the full scan"
+    );
+}
+
+#[test]
+#[ignore = "root only: BPF and fanotify; run in the rootful container"]
+fn k_trusted_hash_listed_still_refused() {
+    let e = E::new();
+    let k = KGate::start(&e);
+    let listed = k_program(&e, "k-listed", true);
+    e.trust(&listed);
+    let err = Command::new(&listed).current_dir(e.fs.path()).status().unwrap_err();
+    assert_eq!(
+        err.raw_os_error(),
+        Some(EPERM_K),
+        "trust never overrides known-bad: {err}"
+    );
+    let r = k.refusal();
+    assert_eq!(r.identity, Identity::Trusted);
+    assert_eq!(r.basis, KBasis::HashListed);
+    assert_eq!(
+        k.plans.lock().as_slice(),
+        &[ScanPlan::HashOnly],
+        "a trusted program keeps the hash path"
+    );
+}
+
+#[test]
+#[ignore = "root only: BPF and fanotify; run in the rootful container"]
+fn k_clean_untrusted_program_runs() {
+    let e = E::new();
+    let k = KGate::start(&e);
+    let ok = k_program(&e, "k-ok", false);
+    let status = Command::new(&ok).current_dir(e.fs.path()).status().unwrap();
+    assert!(status.success());
+    assert!(k.refusals.try_recv().is_err(), "nothing refused");
+    assert_eq!(k.plans.lock().as_slice(), &[ScanPlan::Full]);
 }

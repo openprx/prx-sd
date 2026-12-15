@@ -1240,6 +1240,38 @@ impl TaintMaps {
         Ok(v.and_then(|b| read_u64(&b)).unwrap_or(0))
     }
 
+    /// Whether `file` is a trusted identity for a process of `uid`: the
+    /// userspace mirror of `file_trusted` in `taint.bpf.c` (rule K, B0-L10).
+    /// A regular file on a filesystem without `FS_NOTRUST`, present in
+    /// `trusted_inode` with the same change time, size and write generation,
+    /// at or above the floor, and for a user grant held by `uid`. The
+    /// open-writer check is left out: an exec with a writer open fails with
+    /// `ETXTBSY` anyway.
+    pub fn file_trusted(&self, file: &std::fs::File, uid: u32) -> Result<bool> {
+        let md = file.metadata().context("fstat")?;
+        if !md.is_file() {
+            return Ok(false);
+        }
+        let Some(key) = self.object_key(file)? else {
+            return Ok(false);
+        };
+        let notrust = self
+            .inner
+            .fs_table
+            .lock()
+            .by_fs(key.fs)
+            .is_none_or(|e| e.flags & taint::FS_NOTRUST != 0);
+        if notrust {
+            return Ok(false);
+        }
+        let Some(tv) = self.trusted(&key)? else {
+            return Ok(false);
+        };
+        let wgen = self.wgen_state()?;
+        let current = self.write_gen_of(&key)?;
+        Ok(tv.trusts(ctime_ns_of(&md), md.size(), uid, wgen, current))
+    }
+
     /// Reserves the object's write-generation entry and returns the
     /// generation to record for it; called before hashing (TR-7, G1). The
     /// kernel creates entries only for objects that hold a trusted entry

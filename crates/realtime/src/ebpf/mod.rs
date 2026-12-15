@@ -19,6 +19,7 @@ pub mod pin;
 pub mod pipeline;
 pub mod policy;
 pub mod probe;
+pub mod rule_k;
 pub mod state;
 pub mod stop;
 

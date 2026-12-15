@@ -182,3 +182,31 @@ fn test_eicar_not_detected_without_hash_import() {
         "EICAR should not be detected via hash when not imported"
     );
 }
+
+/// `scan_open_file` (rule K, B0-L10) scans through the descriptor alone: the
+/// path it is given is only the name in the result.
+#[test]
+fn scan_open_file_reads_the_descriptor_not_the_path() {
+    let (tmp, engine) = setup_engine_with_eicar();
+    let real = tmp.path().join("held.bin");
+    fs::write(&real, EICAR).unwrap();
+    let file = fs::File::open(&real).unwrap();
+    // The name points nowhere: the scan must not open it.
+    let shown = tmp.path().join("does-not-exist");
+    let result = engine.scan_open_file(file, &shown).unwrap();
+    assert_eq!(result.threat_level, ThreatLevel::Malicious);
+    assert_eq!(result.detection_type, Some(DetectionType::Hash));
+    assert_eq!(result.path, shown);
+    assert!(result.file_stamp.is_some(), "the stamp of the scanned descriptor");
+
+    let clean = tmp.path().join("clean.txt");
+    fs::write(&clean, b"just text").unwrap();
+    let r = engine.scan_open_file(fs::File::open(&clean).unwrap(), &clean).unwrap();
+    assert_eq!(r.threat_level, ThreatLevel::Clean);
+    assert!(
+        engine
+            .scan_open_file(fs::File::open(tmp.path()).unwrap(), tmp.path())
+            .is_err(),
+        "a directory is refused"
+    );
+}

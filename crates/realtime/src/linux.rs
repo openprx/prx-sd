@@ -1,5 +1,5 @@
 use std::ffi::CString;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
@@ -18,6 +18,7 @@ use crate::event::FileEvent;
 use crate::liveness::{SourceLiveness, SourceStamp, spawn_reader};
 use crate::monitor::FileSystemMonitor;
 use crate::own_processes::{Origin, OwnProcesses, SelfBinary, SelfMatch};
+use crate::rule_k::{ExecEvents, RuleKGate};
 
 // ── fanotify constants ──────────────────────────────────────────────────────
 
@@ -236,14 +237,20 @@ fn send_post_event(tx: &mpsc::Sender<FileEvent>, event: FileEvent, post_dropped:
     }
 }
 
+/// The rule K gate of the reader and the answer side of its held events.
+type RuleKLink = (Arc<RuleKGate>, Arc<dyn ExecEvents>);
+
 /// Process a single fanotify event of another process (the second pass).
+/// Returns true when the event descriptor was taken (an exec held for rule
+/// K): the caller must not close it.
 fn process_fanotify_event(
     fanotify_fd: i32,
     meta: &FanotifyEventMetadata,
     hash_checker: Option<&HashChecker>,
+    rule_k: Option<(&RuleKLink, &mut usize)>,
     tx: &mpsc::Sender<FileEvent>,
     post_dropped: &AtomicU64,
-) {
+) -> bool {
     let pid = meta.pid.cast_unsigned();
     let emit = emit_kind(meta.mask);
     let is_perm = is_permission(meta.mask);
@@ -252,15 +259,30 @@ fn process_fanotify_event(
         if is_perm {
             write_response(fanotify_fd, meta.fd, true);
         }
-        return;
+        return false;
     }
     let Some(path) = fd_to_path(meta.fd) else {
         // No path resolved — still need to respond to perm events.
         if is_perm {
             write_response(fanotify_fd, meta.fd, true);
         }
-        return;
+        return false;
     };
+
+    if emit == Emit::Execute
+        && let Some(((gate, events), in_batch)) = rule_k
+    {
+        // Rule K (B0-L10): the gate answers within the exec budget; the
+        // reader reads on at once and never hashes (rule S1).
+        // SAFETY: `meta.fd` is this event's descriptor, valid and owned by
+        // the event; the `File` takes it over and the caller does not close
+        // it (the return value below).
+        let file = unsafe { std::fs::File::from_raw_fd(meta.fd) };
+        gate.submit(events, file, pid, *in_batch);
+        *in_batch += 1;
+        send_post_event(tx, FileEvent::Execute { path, pid }, post_dropped);
+        return true;
+    }
 
     if emit == Emit::Execute {
         // FAN_OPEN_EXEC_PERM: pre-execution blocking path.
@@ -282,6 +304,47 @@ fn process_fanotify_event(
         // The writer's thread-group id: the ransomware detector counts per
         // process (P010 L1).
         send_post_event(tx, FileEvent::CloseWrite { path, pid }, post_dropped);
+    }
+    false
+}
+
+/// The answer side of the execs held for rule K: a duplicate of the group
+/// descriptor, so an answer never lands on a closed or reused descriptor
+/// number. [`Self::close`] drops it when the monitor stops; answers after
+/// that are skipped (the kernel allows every held event of a closed group).
+struct FanotifyEvents {
+    group: parking_lot::RwLock<Option<OwnedFd>>,
+}
+
+impl FanotifyEvents {
+    fn dup_of(fanotify_fd: i32) -> Result<Self> {
+        // SAFETY: fcntl(F_DUPFD_CLOEXEC) on a descriptor this monitor owns; the
+        // result is a new descriptor or -1.
+        let fd = unsafe { libc::fcntl(fanotify_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("duplicate the fanotify descriptor");
+        }
+        // SAFETY: `fd` was just returned by fcntl and is owned by nothing else.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(Self {
+            group: parking_lot::RwLock::new(Some(owned)),
+        })
+    }
+
+    fn close(&self) {
+        drop(self.group.write().take());
+    }
+}
+
+impl ExecEvents for FanotifyEvents {
+    fn respond(&self, event: &std::fs::File, allow: bool) {
+        if let Some(group) = self.group.read().as_ref() {
+            write_response(group.as_raw_fd(), event.as_raw_fd(), allow);
+        }
+    }
+
+    fn path(&self, event: &std::fs::File) -> Option<PathBuf> {
+        fd_to_path(event.as_raw_fd())
     }
 }
 
@@ -335,6 +398,8 @@ impl ReaderFault {
 struct ReaderContext {
     running: Arc<AtomicBool>,
     hash_checker: Option<HashChecker>,
+    /// Rule K (B0-L10): every foreign exec goes to the gate.
+    rule_k: Option<RuleKLink>,
     /// The service's thread group and the published spawner and workers.
     own: Arc<OwnProcesses>,
     /// The `sd` binary worker spawns exec, when it passed the install trust
@@ -391,6 +456,10 @@ pub struct FanotifyMonitor {
     running: Arc<AtomicBool>,
     event_loop_handle: Option<std::thread::JoinHandle<()>>,
     hash_checker: Option<HashChecker>,
+    /// Rule K (B0-L10), set before `start`.
+    rule_k: Option<Arc<RuleKGate>>,
+    /// The answer side of held execs, while running.
+    exec_events: Option<Arc<FanotifyEvents>>,
     /// Liveness of the reader thread, after `start`.
     liveness: Option<SourceLiveness>,
     /// The processes whose events the pre-pass handles (P010 L0 section 4).
@@ -414,6 +483,8 @@ impl FanotifyMonitor {
             running: Arc::new(AtomicBool::new(false)),
             event_loop_handle: None,
             hash_checker: None,
+            rule_k: None,
+            exec_events: None,
             liveness: None,
             own: Arc::new(OwnProcesses::new()),
             self_binary: None,
@@ -438,6 +509,8 @@ impl FanotifyMonitor {
             running: Arc::new(AtomicBool::new(false)),
             event_loop_handle: None,
             hash_checker: Some(checker),
+            rule_k: None,
+            exec_events: None,
             liveness: None,
             own: Arc::new(OwnProcesses::new()),
             self_binary: None,
@@ -477,6 +550,18 @@ impl FanotifyMonitor {
             anyhow::bail!("the sd binary identity is recorded before the fanotify monitor starts");
         }
         self.self_binary = Some(Arc::new(binary));
+        Ok(())
+    }
+
+    /// Hand every exec of another process to the rule K gate (B0-L10)
+    /// instead of answering it on the reader; set before `start`. The hash
+    /// checker, if any, is then unused: the gate's scan includes the full hash
+    /// lookup.
+    pub fn set_rule_k(&mut self, gate: Arc<RuleKGate>) -> Result<()> {
+        if self.running.load(Ordering::Acquire) {
+            anyhow::bail!("the rule K gate is installed before the fanotify monitor starts");
+        }
+        self.rule_k = Some(gate);
         Ok(())
     }
 
@@ -731,6 +816,7 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
 
         // At most BATCH_EVENTS events fit in buf: no reallocation here.
         batch.clear();
+        let mut held_in_batch = 0usize;
         batch.extend(events(&buf, total).map(Pending::new));
 
         run_pre_pass(fanotify_fd, &mut batch, context);
@@ -752,14 +838,17 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
             if pending.done || meta.fd < 0 {
                 continue;
             }
-            process_fanotify_event(
+            let taken = process_fanotify_event(
                 fanotify_fd,
                 &meta,
                 context.hash_checker.as_ref(),
+                context.rule_k.as_ref().map(|link| (link, &mut held_in_batch)),
                 tx,
                 &context.post_dropped,
             );
-            close_event_fd(meta.fd);
+            if !taken {
+                close_event_fd(meta.fd);
+            }
             if pending.self_modified {
                 warn_self_binary_modified();
             }
@@ -797,9 +886,19 @@ impl FileSystemMonitor for FanotifyMonitor {
             tracing::warn!("fanotify reader: test hook armed (hang)");
         }
 
+        let rule_k = match &self.rule_k {
+            Some(gate) => {
+                let events = Arc::new(FanotifyEvents::dup_of(fd)?);
+                self.exec_events = Some(Arc::clone(&events));
+                let events: Arc<dyn ExecEvents> = events;
+                Some((Arc::clone(gate), events))
+            }
+            None => None,
+        };
         let context = ReaderContext {
             running: self.running.clone(),
             hash_checker: self.hash_checker.clone(),
+            rule_k,
             own: Arc::clone(&self.own),
             self_binary: self.self_binary.clone(),
             post_dropped: Arc::clone(&self.post_dropped),
@@ -817,6 +916,11 @@ impl FileSystemMonitor for FanotifyMonitor {
 
     async fn stop(&mut self) -> Result<()> {
         self.running.store(false, Ordering::Release);
+        // The duplicate first: with every descriptor of the group closed the
+        // kernel allows the execs still held.
+        if let Some(events) = self.exec_events.take() {
+            events.close();
+        }
 
         if let Some(fd) = self.fanotify_fd.take() {
             // SAFETY: fd is a valid fanotify fd obtained from fanotify_init.
@@ -979,6 +1083,7 @@ mod tests {
         let context = ReaderContext {
             running: Arc::new(AtomicBool::new(true)),
             hash_checker: None,
+            rule_k: None,
             own,
             self_binary: None,
             post_dropped: Arc::new(AtomicU64::new(0)),
@@ -1026,9 +1131,9 @@ mod tests {
             fd,
             pid: 4321,
         };
-        process_fanotify_event(-1, &meta(OPEN_PERM), None, &tx, &dropped);
+        process_fanotify_event(-1, &meta(OPEN_PERM), None, None, &tx, &dropped);
         assert!(rx.try_recv().is_err(), "an open was passed on");
-        process_fanotify_event(-1, &meta(FAN_CLOSE_WRITE), None, &tx, &dropped);
+        process_fanotify_event(-1, &meta(FAN_CLOSE_WRITE), None, None, &tx, &dropped);
         assert!(matches!(rx.try_recv(), Ok(FileEvent::CloseWrite { pid: 4321, .. })));
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
         close_event_fd(fd);
@@ -1103,6 +1208,7 @@ mod tests {
         let context = ReaderContext {
             running: Arc::new(AtomicBool::new(true)),
             hash_checker: None,
+            rule_k: None,
             own: Arc::new(OwnProcesses::new()),
             self_binary: Some(Arc::new(binary)),
             post_dropped: Arc::new(AtomicU64::new(0)),

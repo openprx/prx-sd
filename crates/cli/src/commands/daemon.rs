@@ -307,7 +307,7 @@ async fn auto_update_signatures(trust: &Arc<DataDirTrust>) -> Result<bool> {
 /// is recorded in the audit log with a failed `Quarantined` action, so alert
 /// history shows "detected, not quarantined". Returns the add report, or the
 /// text recorded for the failure.
-fn quarantine_and_audit(
+pub(super) fn quarantine_and_audit(
     path: &Path,
     threat_name: &str,
     threat_level: &str,

@@ -109,6 +109,11 @@ pub struct B0Context {
     pub root: PathBuf,
     /// `(baseline id, kernel entries)` once the kernel trust map is filled.
     pub trust_loaded: Option<(u64, usize)>,
+    /// The tree cgroups (the stop worker freezes and kills through them).
+    pub cgroup: CgroupLayout,
+    /// What rule K gets from B0 (identities, governed trees, the tree stop),
+    /// once the stop component attached.
+    pub rule_k: Option<prx_sd_realtime::rule_k::B0RuleK>,
 }
 
 /// One registered layer.
@@ -118,6 +123,7 @@ pub type Component = Box<dyn B0Component<B0Context>>;
 pub fn registered_components() -> Vec<Component> {
     vec![
         Box::new(SetsComponent::default()),
+        Box::new(StopComponent::default()),
         Box::new(OriginComponent::default()),
         Box::new(SelfProtComponent::default()),
     ]
@@ -133,6 +139,7 @@ pub struct Running {
     cmd: mpsc::Sender<Cmd>,
     handle: Option<std::thread::JoinHandle<()>>,
     liveness: SourceLiveness,
+    rule_k: Option<prx_sd_realtime::rule_k::B0RuleK>,
 }
 
 impl Running {
@@ -142,14 +149,14 @@ impl Running {
     pub fn start(config: Config, shared: Arc<Shared>, components: Vec<Component>) -> Result<Self> {
         let (stamp, liveness) = source_liveness(false);
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<Option<prx_sd_realtime::rule_k::B0RuleK>>>();
         let handle = std::thread::Builder::new()
             .name("b0-service".into())
             .spawn(move || {
                 let _stamp = stamp;
                 match Worker::stage1(&config, shared, components) {
                     Ok(mut worker) => {
-                        let _ = ready_tx.send(Ok(()));
+                        let _ = ready_tx.send(Ok(worker.ctx.rule_k.clone()));
                         worker.run(&cmd_rx);
                     }
                     Err(e) => {
@@ -159,10 +166,11 @@ impl Running {
             })
             .context("spawn the B0 worker")?;
         match ready_rx.recv_timeout(START_WAIT) {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(rule_k)) => Ok(Self {
                 cmd: cmd_tx,
                 handle: Some(handle),
                 liveness,
+                rule_k,
             }),
             Ok(Err(e)) => {
                 let _ = handle.join();
@@ -183,6 +191,11 @@ impl Running {
     /// The monitor's marks are in place.
     pub fn monitor_ready(&self) {
         let _ = self.cmd.send(Cmd::MonitorReady);
+    }
+
+    /// What rule K gets from B0; `None` when the tree stop did not start.
+    pub fn rule_k(&self) -> Option<prx_sd_realtime::rule_k::B0RuleK> {
+        self.rule_k.clone()
     }
 
     /// Stops the worker and waits for it. The kernel state stays pinned.
@@ -571,6 +584,8 @@ impl Worker {
             data_dir: config.data_dir.clone(),
             root: config.root.clone(),
             trust_loaded: None,
+            cgroup: config.cgroup.clone(),
+            rule_k: None,
         };
         let mut registry = B0Registry::new();
         for c in components {
@@ -903,6 +918,79 @@ impl B0Component<B0Context> for SetsComponent {
             failed: false,
         }
     }
+}
+
+// ── Tree stop (B0-L4) and rule K's B0 side (B0-L10) ────────────────────────
+
+/// Loads the tree-stop refusals (tier 1), runs the stop worker, and gives
+/// rule K its B0 side: identities and governed trees from the taint maps, and
+/// the tree stop.
+#[derive(Default)]
+struct StopComponent {
+    runtime: Option<prx_sd_realtime::ebpf::stop::StopRuntime>,
+    worker: Option<prx_sd_realtime::stop::StopWorker>,
+}
+
+impl B0Component<B0Context> for StopComponent {
+    fn name(&self) -> &'static str {
+        "tree-stop"
+    }
+
+    fn attach(&mut self, ctx: &mut B0Context) -> Result<()> {
+        use prx_sd_realtime::ebpf::stop::{StopOptions, StopRuntime, spawn_stop_worker, stop_config};
+        let opts = StopOptions::from_decision(&ctx.decision);
+        let refusals = match StopRuntime::start(&ctx.runtime, &opts) {
+            Ok(rt) => {
+                let r = rt.kernel_refusals();
+                self.runtime = Some(rt);
+                r
+            }
+            Err(e) => {
+                tracing::warn!("tree-stop refusals not loaded (a stopped tree is killed without them): {e:#}");
+                prx_sd_realtime::stop::KernelRefusals::Absent
+            }
+        };
+        let (worker, handle) = spawn_stop_worker(
+            ctx.runtime.maps().clone(),
+            refusals,
+            ctx.cgroup.clone(),
+            stop_config(&ctx.decision),
+            |r: prx_sd_realtime::stop::StopReport<std::os::fd::OwnedFd>| log_stop(&r),
+        )
+        .context("start the stop worker")?;
+        self.worker = Some(worker);
+        ctx.rule_k = Some(prx_sd_realtime::rule_k::B0RuleK {
+            lookup: Arc::new(prx_sd_realtime::ebpf::rule_k::TaintLookup::new(
+                ctx.runtime.maps().clone(),
+            )),
+            stopper: Arc::new(handle),
+        });
+        Ok(())
+    }
+
+    fn report(&self) -> ComponentReport {
+        ComponentReport::default()
+    }
+
+    fn stop(&mut self, _ctx: &mut B0Context, _kind: StopKind) {
+        // The worker finishes the stops it has started; the refusals stay
+        // pinned with the rest of the kernel state.
+        drop(self.worker.take());
+        drop(self.runtime.take());
+    }
+}
+
+/// One finished tree stop.
+fn log_stop(r: &prx_sd_realtime::stop::StopReport<std::os::fd::OwnedFd>) {
+    tracing::warn!(
+        tree_id = r.tree_id,
+        cause = r.cause.as_str(),
+        phase = ?r.phase,
+        members = r.members.len(),
+        killed = r.killed,
+        error = ?r.error,
+        "governed tree stopped"
+    );
 }
 
 // ── Origin capture (B0-L6) ─────────────────────────────────────────────────
