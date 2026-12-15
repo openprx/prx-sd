@@ -13,8 +13,9 @@ StartLimitIntervalSec=0
 Type=notify
 NotifyAccess=main
 WatchdogSec=60
-# The first start compiles the full rule set before it is ready.
-TimeoutStartSec=5min
+# Ready only after the scan engine compiled the full rule set, which takes
+# minutes on a slow host; the service bounds its own other start steps.
+TimeoutStartSec=15min
 # The fanotify back end with blocking (P010 L0-D4): a host where fanotify
 # fails does not silently become detect-only. Default protection starts with
 # it (P000-D8: governed from the end of the first-run baseline).
