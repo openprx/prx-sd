@@ -41,10 +41,30 @@ const REFUSAL_SETS: u32 = {
         | b::RAWDEV
 };
 
+/// Sets whose names a governed rename, link or symlink may not take
+/// (D-A3r): the service reverts it in tier 2 and keeps a mirror link of
+/// each regular member so the replaced original can be put back.
+const INTO_SETS: u32 = {
+    use prx_sd_realtime::selfprot::set_bits as b;
+    b::CRED | b::PERSIST | b::SECTOOLS | b::ANCHORS
+};
+
+/// Names left to the package managers: their transactions rename into
+/// them, and tier 2 records rather than reverts there (X-12, 3.5).
+const MANAGER_NAMES: u32 = {
+    use prx_sd_realtime::selfprot::set_bits as b;
+    b::PKGDB | b::REPOMETA
+};
+
+/// At most this many members are mirrored for D-A3r.
+pub const PROTECTED_MAX: usize = 16_384;
+
 /// The sets as group B sees them.
 pub struct SetsView {
     /// Set bits of the resolved members, by `(dev, ino)`.
     by_obj: HashMap<(u64, u64), u32>,
+    /// Regular members whose names are reverted, with their objects.
+    protected: Vec<(PathBuf, u64, u64)>,
     /// `protected_dir` subtree bits, by directory path.
     dirs: Vec<(PathBuf, u32)>,
     sets: ObjectSets,
@@ -54,9 +74,14 @@ impl SetsView {
     /// The view of a resolved plan; members that are gone are left out.
     pub fn build(plan: &KernelPlan, sets: ObjectSets) -> Self {
         let mut by_obj = HashMap::new();
+        let mut protected = Vec::new();
         for (p, bits) in &plan.members {
             if let Ok(md) = std::fs::symlink_metadata(p) {
                 *by_obj.entry((md.dev(), md.ino())).or_insert(0) |= *bits;
+                if md.is_file() && bits & INTO_SETS != 0 && bits & MANAGER_NAMES == 0 && protected.len() < PROTECTED_MAX
+                {
+                    protected.push((p.clone(), md.dev(), md.ino()));
+                }
             }
         }
         let dirs = plan
@@ -65,7 +90,17 @@ impl SetsView {
             .filter(|(_, v)| v.subtree != 0)
             .map(|(p, v)| (p.clone(), v.subtree))
             .collect();
-        Self { by_obj, dirs, sets }
+        Self {
+            by_obj,
+            protected,
+            dirs,
+            sets,
+        }
+    }
+
+    /// The regular members to mirror, with the objects the plan found.
+    pub fn protected(&self) -> &[(PathBuf, u64, u64)] {
+        &self.protected
     }
 
     /// Refusal set bits of the object `(dev, ino)`, reached at `path` when
@@ -105,6 +140,16 @@ impl SetsView {
 pub const fn refusal(bits: u32, write: bool, pkgfile: bool, root: bool, blockdev: bool) -> u32 {
     let op = if write { set_op::WRITE } else { set_op::READ };
     set_rule(bits, op, false, pkgfile, root, blockdev)
+}
+
+/// The rule (1 to 6) that a governed rename, link or symlink into a name
+/// with set bits `bits` breaks, which tier 2 reverts; 0 when it stands.
+/// Package-manager names are left alone (recorded, not reverted).
+pub const fn into_rule(bits: u32, pkgfile: bool, root: bool) -> u32 {
+    if bits & MANAGER_NAMES != 0 || bits & INTO_SETS == 0 {
+        return 0;
+    }
+    set_rule(bits, set_op::INTO, false, pkgfile, root, false)
 }
 
 /// The filesystems holding set objects, pseudo filesystems left out, in the
@@ -230,6 +275,41 @@ mod tests {
             6
         );
         assert_eq!(refusal(0, true, false, true, false), 0);
+    }
+
+    #[test]
+    fn renames_into_protected_names_are_reverted_except_for_managers() {
+        assert_eq!(into_rule(b::PERSIST, false, false), 3);
+        assert_eq!(into_rule(b::CRED, false, false), 1);
+        assert_eq!(into_rule(b::SECTOOLS, false, false), 6);
+        assert_eq!(into_rule(b::ANCHORS, false, false), 6);
+        assert_eq!(
+            into_rule(b::ANCHORS | b::PKGDB, false, false),
+            0,
+            "dpkg renames its status"
+        );
+        assert_eq!(into_rule(b::ANCHORS | b::REPOMETA, false, false), 0);
+        assert_eq!(into_rule(b::BACKUPS, false, false), 0, "not a D-A3r set");
+        assert_eq!(into_rule(0, false, false), 0);
+    }
+
+    #[test]
+    fn regular_members_are_kept_for_the_mirror() {
+        let t = tempfile::tempdir().unwrap();
+        let rc = t.path().join("bashrc");
+        let status = t.path().join("status");
+        let dir = t.path().join("cron.d");
+        std::fs::write(&rc, b"x").unwrap();
+        std::fs::write(&status, b"x").unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let mut plan = KernelPlan::default();
+        plan.members.insert(rc.clone(), b::PERSIST);
+        plan.members.insert(status, b::ANCHORS | b::PKGDB);
+        plan.members.insert(dir, b::PERSIST);
+        plan.members.insert(t.path().join("gone"), b::PERSIST);
+        let view = SetsView::build(&plan, ObjectSets::compiled(&Homes { homes: Vec::new() }));
+        let (dev, ino) = md(&rc);
+        assert_eq!(view.protected(), [(rc, dev, ino)].as_slice());
     }
 
     #[test]

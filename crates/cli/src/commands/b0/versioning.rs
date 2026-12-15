@@ -20,6 +20,13 @@
 //! governed process created under a refused name is removed once it is
 //! known to be empty and the same object.
 //!
+//! A rename, hard link, symlink or directory a governed process puts at a
+//! protected name cannot be refused by fanotify (D-A3r): the notification
+//! side moves the new entry into the store's trash, links the replaced
+//! original back from the mirror (every regular member of those sets keeps
+//! a mirror link, refreshed when a trusted process replaces it), and stops
+//! the tree.
+//!
 //! Rule M counts destructive changes per tree (a rewrite into random content
 //! of another type, a truncation below a tenth, the deletion of a kept file,
 //! a rename to an unknown extension) and stops the tree when a window
@@ -46,6 +53,7 @@ use prx_sd_realtime::groupb::{
 };
 use prx_sd_realtime::stop::{StopCause, StopHandle, StopReport};
 use prx_sd_realtime::taint::{INTENT_TRUNC, INTENT_WRITE, PT_PKGFILE};
+use prx_sd_safefs::fsat;
 use prx_sd_sdk::{B0Tier, DegradedRow};
 use prx_sd_trust::objsets::{ObjectSets, SetMask};
 use prx_sd_trust::pattern::Homes;
@@ -125,6 +133,10 @@ struct State {
     creates: Mutex<HashMap<(u64, u64), CreateMark>>,
     /// Last refusal record per `(tree, dev, ino)` (one per second).
     refusals: Mutex<HashMap<(u64, u64, u64), Instant>>,
+    /// Protected names → the object mirrored for them (D-A3r).
+    protected: Mutex<HashMap<PathBuf, (u64, u64)>>,
+    /// A new plan's members are still to be mirrored.
+    protect_dirty: AtomicBool,
 }
 
 /// Where a governed creation stands.
@@ -311,6 +323,148 @@ impl State {
         Some(OpenAnswer::Deny)
     }
 
+    // ── D-A3r: changes into protected names ────────────────────────────────
+
+    /// The rule a governed rename, link or symlink into `path` breaks
+    /// (0: none).
+    fn rule_for_into(&self, pid: u32, path: &Path) -> u32 {
+        if !self.enforce_sets {
+            return 0;
+        }
+        let Some(view) = self.sets.read().clone() else {
+            return 0;
+        };
+        let (dev, ino) = self.protected.lock().get(path).copied().unwrap_or((0, 0));
+        let bits = view.bits(dev, ino, Some(path));
+        let flags = self.maps.lookup_pid(pid).ok().flatten().map_or(0, |p| p.flags);
+        setview::into_rule(bits, flags & PT_PKGFILE != 0, effective_uid_of(pid) == Some(0))
+    }
+
+    /// Whether `path` is a protected name (whoever changes it).
+    fn protects(&self, path: &Path) -> bool {
+        self.enforce_sets
+            && self.sets.read().as_ref().is_some_and(|v| {
+                let (dev, ino) = self.protected.lock().get(path).copied().unwrap_or((0, 0));
+                setview::into_rule(v.bits(dev, ino, Some(path)), false, false) != 0
+            })
+    }
+
+    /// Mirrors the object now at the protected name `path`.
+    fn keep_protected(&self, path: &Path, file: &File, md: &std::fs::Metadata) {
+        let Some(store) = self.store_for(md.dev(), path) else {
+            return;
+        };
+        if store.dev != md.dev() {
+            return;
+        }
+        match store.mirror(file, &Facts::of(md, 0)) {
+            Ok(_) => {
+                let mut p = self.protected.lock();
+                if p.len() < 2 * setview::PROTECTED_MAX || p.contains_key(path) {
+                    p.insert(path.to_path_buf(), (md.dev(), md.ino()));
+                }
+            }
+            Err(e) => tracing::debug!(path = %path.display(), "protected mirror: {e:#}"),
+        }
+    }
+
+    /// Mirrors every regular member of the current plan.
+    fn mirror_protected(&self) -> usize {
+        let Some(view) = self.sets.read().clone() else {
+            return 0;
+        };
+        let mut n = 0;
+        for (path, _, _) in view.protected() {
+            if let Some((file, md)) = open_path_regular(path) {
+                self.keep_protected(path, &file, &md);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// A governed change put the entry of `c` at `path`: revert it when the
+    /// name is protected. True when it was (the change is handled).
+    fn governed_into(&self, tree: u64, c: &FsChange, path: &Path, created: bool) -> bool {
+        let rule = self.rule_for_into(c.pid, path);
+        if rule == 0 {
+            return false;
+        }
+        if created && !c.is_dir {
+            // A creating open is refused and leaves an empty file with one
+            // name (removed elsewhere); anything else got there by a link.
+            let facts = path
+                .parent()
+                .zip(path.file_name())
+                .and_then(|(d, n)| open_dir(d).ok().map(|d| (d, n.to_os_string())))
+                .and_then(|(d, n)| fsat::entry_facts(&d, &n).ok().flatten());
+            if let Some(f) = facts
+                && f.kind == fsat::EntryKind::RegularFile
+                && f.nlink == 1
+                && f.stamp.size == 0
+            {
+                return false;
+            }
+        }
+        if self.stopped.lock().insert(tree) {
+            tracing::warn!(
+                tree,
+                rule = format!("A{rule}"),
+                path = %path.display(),
+                "a governed change into a protected location; stopping the tree"
+            );
+            if let Some(h) = &self.stop
+                && !h.request(tree, StopCause::Persistence)
+            {
+                tracing::error!(tree, "the stop could not be queued");
+            }
+        }
+        match self.undo_into(c, path) {
+            Ok(Some((moved, restored))) => tracing::warn!(
+                tree,
+                path = %path.display(),
+                trash = %moved,
+                restored,
+                "the change into a protected location was reverted"
+            ),
+            Ok(None) => {}
+            Err(e) => tracing::error!(
+                tree,
+                path = %path.display(),
+                "the change into a protected location was not reverted: {e:#}"
+            ),
+        }
+        true
+    }
+
+    /// Moves the entry at `path` into the trash and links the mirrored
+    /// original back; `None` when the original is in place already.
+    fn undo_into(&self, c: &FsChange, path: &Path) -> Result<Option<(String, bool)>> {
+        let name = path.file_name().context("no name")?;
+        let dir = open_dir(path.parent().context("no parent")?)?;
+        let id = dir.id();
+        if let Some(h) = &c.dir {
+            let held = File::from(h.open().context("the event's directory")?).metadata()?;
+            anyhow::ensure!((id.dev, id.ino) == (held.dev(), held.ino()), "the directory was moved");
+        }
+        let original = self.protected.lock().get(path).copied();
+        let Some(now) = fsat::entry_facts(&dir, name)? else {
+            return Ok(None);
+        };
+        if original == Some((now.stamp.dev, now.stamp.ino)) {
+            return Ok(None);
+        }
+        let store = self
+            .store_for(id.dev, path)
+            .context("no version store on this filesystem")?;
+        let moved = store.move_to_trash(&dir, name)?;
+        let restored = match original {
+            Some((d, i)) => store.relink_mirror(d, i, &dir, name)?,
+            None => false,
+        };
+        Ok(Some((moved, restored)))
+    }
+
     // ── V1: the held write-open ────────────────────────────────────────────
 
     fn version_open(&self, open: &HeldOpen) -> Result<OpenAnswer> {
@@ -403,24 +557,48 @@ impl State {
         match c.kind {
             ChangeKind::Attrib => {
                 if tree.is_some()
+                    && !c.is_dir
                     && let Some(obj) = c.obj
                 {
                     pend.attrib.insert(c.pid, (obj, Instant::now()));
                 }
             }
-            ChangeKind::Create => self.created(tree, &c),
+            ChangeKind::Create => {
+                if let Some(t) = tree
+                    && let Some(path) = entry_path(&c)
+                    && self.governed_into(t, &c, &path, true)
+                {
+                    return;
+                }
+                if !c.is_dir {
+                    self.created(tree, &c);
+                }
+            }
             ChangeKind::Delete => {
-                if let Some(tree) = tree {
+                if let Some(tree) = tree
+                    && !c.is_dir
+                {
                     let obj = c.obj.clone().or_else(|| pend.take_attrib(c.pid));
                     self.deleted(tree, &c, obj.as_ref());
                 }
             }
             ChangeKind::MovedFrom => {
-                pend.moved.insert(c.pid, (c, Instant::now()));
+                if !c.is_dir {
+                    pend.moved.insert(c.pid, (c, Instant::now()));
+                }
             }
             ChangeKind::MovedTo => {
-                let from = pend.take_moved(c.pid);
-                self.moved(tree, from.as_ref(), &c);
+                if let Some(t) = tree
+                    && let Some(path) = entry_path(&c)
+                    && self.governed_into(t, &c, &path, false)
+                {
+                    pend.take_moved(c.pid);
+                    return;
+                }
+                if !c.is_dir {
+                    let from = pend.take_moved(c.pid);
+                    self.moved(tree, from.as_ref(), &c);
+                }
             }
             ChangeKind::CloseWrite => {
                 if let Some(tree) = tree {
@@ -441,6 +619,16 @@ impl State {
                 .or_else(|| open_path_regular(&path))
         {
             self.governed_created(&path, &md);
+        }
+        if tree.is_none()
+            && self.protects(&path)
+            && let Some((file, md)) = c
+                .obj
+                .as_ref()
+                .and_then(open_regular)
+                .or_else(|| open_path_regular(&path))
+        {
+            self.keep_protected(&path, &file, &md);
         }
         if !versions::in_scope(&path, &self.homes) {
             return;
@@ -511,7 +699,9 @@ impl State {
         let to_scope = versions::in_scope(&to_path, &self.homes);
         let from_scope = from_path.as_deref().is_some_and(|p| versions::in_scope(p, &self.homes));
         let Some(tree) = tree else {
-            if to_scope && let Some(store) = self.store_for(md.dev(), &to_path) {
+            if self.protects(&to_path) {
+                self.keep_protected(&to_path, &file, &md);
+            } else if to_scope && let Some(store) = self.store_for(md.dev(), &to_path) {
                 mirror(&store, &file, &md);
             }
             return;
@@ -690,26 +880,29 @@ fn remove_if_empty(path: &Path, obj: (u64, u64)) {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return;
     };
-    let Ok(w) = prx_sd_safefs::fsat::walk(parent, prx_sd_safefs::fsat::effective_uid()) else {
+    let Ok(dir) = open_dir(parent) else {
         return;
     };
-    if !w.missing.is_empty() {
-        return;
-    }
-    let dir = w.deepest;
-    let Ok(f) = prx_sd_safefs::fsat::open_file_nofollow(&dir, name) else {
+    let Ok(f) = fsat::open_file_nofollow(&dir, name) else {
         return;
     };
     let same = f
         .metadata()
         .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == obj && m.size() == 0);
     if same {
-        match prx_sd_safefs::fsat::unlink_if_same(&dir, name, &f) {
+        match fsat::unlink_if_same(&dir, name, &f) {
             Ok(true) => tracing::info!(path = %path.display(), "refused creation removed"),
             Ok(false) => {}
             Err(e) => tracing::warn!(path = %path.display(), "refused creation not removed: {e}"),
         }
     }
+}
+
+/// The existing directory at `path`, walked with descriptors.
+fn open_dir(path: &Path) -> Result<fsat::Dir> {
+    let w = fsat::walk(path, fsat::effective_uid()).map_err(|e| anyhow::anyhow!("walk {}: {e:?}", path.display()))?;
+    anyhow::ensure!(w.missing.is_empty(), "{} does not exist", path.display());
+    Ok(w.deepest)
 }
 
 /// The effective uid of `pid` (`/proc/<pid>/status`).
@@ -827,11 +1020,19 @@ fn mirror_walk(st: &State, roots: &[PathBuf]) -> usize {
 }
 
 fn maintain_loop(st: &State, roots: &[PathBuf]) {
+    let protect = |st: &State| {
+        if st.protect_dirty.swap(false, Ordering::AcqRel) {
+            let n = st.mirror_protected();
+            tracing::info!(files = n, "protected locations mirrored");
+        }
+    };
+    protect(st);
     let n = mirror_walk(st, roots);
     tracing::info!(files = n, "versioning: files present at start mirrored");
     let mut last = Instant::now();
     while st.running.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(500));
+        protect(st);
         if last.elapsed() < MAINTAIN_EVERY {
             continue;
         }
@@ -927,6 +1128,7 @@ impl VersioningComponent {
             "tier 2: object sets answered through group B"
         );
         *st.sets.write() = Some(Arc::new(view));
+        st.protect_dirty.store(true, Ordering::Release);
         self.set_plan = Some(Arc::clone(plan));
     }
 }
@@ -961,6 +1163,8 @@ impl B0Component<B0Context> for VersioningComponent {
             sets: parking_lot::RwLock::new(None),
             creates: Mutex::new(HashMap::new()),
             refusals: Mutex::new(HashMap::new()),
+            protected: Mutex::new(HashMap::new()),
+            protect_dirty: AtomicBool::new(false),
         });
         let perm = PermGroup::start(Arc::new(Policy(Arc::clone(&state))), COPY_WORKERS)?;
         let (notify, changes) = NotifyGroup::start()?;

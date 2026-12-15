@@ -97,6 +97,9 @@ pub enum StopCause {
     RuleK,
     /// A behaviour verdict (3.8: the stop path accepts one as input).
     Behaviour,
+    /// Tier 2: a governed rename, link or symlink into a protected location,
+    /// reverted by the service (D-A3r, 3.4).
+    Persistence,
 }
 
 impl StopCause {
@@ -106,6 +109,7 @@ impl StopCause {
             Self::RuleM => "rule_m",
             Self::RuleK => "rule_k",
             Self::Behaviour => "behaviour",
+            Self::Persistence => "persistence",
         }
     }
 }

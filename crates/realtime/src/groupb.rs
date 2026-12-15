@@ -477,6 +477,8 @@ pub struct FsChange {
     pub name: Option<OsString>,
     /// The object (attribute changes, closes after writing).
     pub obj: Option<Handle>,
+    /// The entry is a directory (creations, deletions and moves only).
+    pub is_dir: bool,
 }
 
 struct Mounts {
@@ -564,7 +566,7 @@ impl NotifyGroup {
         mark(
             self.group.as_raw_fd(),
             FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
-            FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_ATTRIB | FAN_CLOSE_WRITE,
+            FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_ATTRIB | FAN_CLOSE_WRITE | FAN_ONDIR,
             AT_FDCWD,
             Some(path),
         )
@@ -650,8 +652,11 @@ fn info_records(mut body: &[u8]) -> Vec<InfoRecord> {
     out
 }
 
+/// The change a mask reports; a directory's only by name (creation,
+/// deletion, move).
 const fn kind_of(mask: u64) -> Option<ChangeKind> {
-    if mask & FAN_ONDIR != 0 {
+    let names = FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO;
+    if mask & FAN_ONDIR != 0 && mask & names == 0 {
         return None;
     }
     Some(if mask & FAN_CREATE != 0 {
@@ -706,6 +711,7 @@ fn notify_loop(
                 dir: None,
                 name: None,
                 obj: None,
+                is_dir: m.mask & FAN_ONDIR != 0,
             };
             for rec in info_records(body) {
                 let Some(mount) = mounts.find(rec.fsid) else { continue };

@@ -165,19 +165,23 @@ fn changes_carry_names_and_objects() {
     g.mark_filesystem(&s.dir).unwrap();
     let ok = Command::new("sh")
         .arg("-c")
-        .arg("echo one > a.txt && mv a.txt b.txt && rm b.txt")
+        .arg("echo one > a.txt && mv a.txt b.txt && rm b.txt && mkdir d && rmdir d")
         .current_dir(&s.dir)
         .status()
         .unwrap()
         .success();
     assert!(ok);
     let mut seen: Vec<(ChangeKind, String, bool)> = Vec::new();
+    let mut dirs: Vec<(ChangeKind, String)> = Vec::new();
     let until = Instant::now() + Duration::from_secs(3);
     while Instant::now() < until {
         let Ok(c) = rx.recv_timeout(Duration::from_millis(100)) else {
             continue;
         };
         let name = c.name.as_ref().map_or_default(|n| n.to_string_lossy().into_owned());
+        if c.is_dir {
+            dirs.push((c.kind, name.clone()));
+        }
         seen.push((c.kind, name, c.obj.is_some() || c.dir.is_some()));
     }
     let has = |k: ChangeKind, n: &str| seen.iter().any(|(kk, nn, _)| *kk == k && nn == n);
@@ -192,6 +196,12 @@ fn changes_carry_names_and_objects() {
     assert!(
         seen.iter().all(|(_, _, h)| *h),
         "every change carries a handle: {seen:?}"
+    );
+    assert!(dirs.contains(&(ChangeKind::Create, "d".to_owned())), "{dirs:?}");
+    assert!(dirs.contains(&(ChangeKind::Delete, "d".to_owned())), "{dirs:?}");
+    assert!(
+        dirs.iter().all(|(_, n)| n == "d"),
+        "only the directory is a directory: {dirs:?}"
     );
     assert_eq!(g.dropped(), 0);
     g.stop();
