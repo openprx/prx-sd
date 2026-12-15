@@ -60,7 +60,7 @@ use prx_sd_realtime::groupb::{
     self, ChangeKind, FsChange, Handle, HeldOpen, NotifyGroup, OpenAnswer, OpenPolicy, PermGroup,
 };
 use prx_sd_realtime::stop::{StopCause, StopHandle, StopReport};
-use prx_sd_realtime::taint::{INTENT_TRUNC, INTENT_WRITE, PT_PKGFILE};
+use prx_sd_realtime::taint::{EventKind, INTENT_TRUNC, INTENT_WRITE, PT_PKGFILE, TaintEvent};
 use prx_sd_realtime::taint_entry::OM_NET_DERIVED;
 use prx_sd_safefs::fsat;
 use prx_sd_sdk::{B0Tier, DegradedRow};
@@ -157,6 +157,9 @@ struct State {
     snapshots: Mutex<Snapshots>,
     /// Persistence names a trusted process created, by object.
     fresh: Mutex<HashMap<(u64, u64), (PathBuf, Instant)>>,
+    /// Kept persistence members a governed process wrote through a held
+    /// descriptor since their trusted open: put back again at the close.
+    gov_held: Mutex<HashSet<(u64, u64)>>,
 }
 
 /// Where a governed creation stands.
@@ -576,7 +579,8 @@ impl State {
             return;
         }
         let Some(path) = fd_path(&file) else { return };
-        if !setview::reverts_network_writes(self.set_bits(&md, Some(&path))) || !self.network_derived(&file) {
+        let held = self.gov_held.lock().remove(&(md.dev(), md.ino()));
+        if !setview::reverts_network_writes(self.set_bits(&md, Some(&path))) || !(held || self.network_derived(&file)) {
             return;
         }
         let writer = std::fs::read_link(format!("/proc/{}/exe", c.pid)).unwrap_or_default();
@@ -613,6 +617,74 @@ impl State {
                 path = %path.display(),
                 "network data written into a startup location was not reverted: {e:#}"
             ),
+        }
+    }
+
+    /// A governed write through a descriptor the process did not open itself
+    /// (a trusted shell's `prog >> ~/.bashrc`, or one opened before the
+    /// process was governed), as the kernel reports it: tier 2 refuses only
+    /// opens. A persistence member whose content was kept at its trusted
+    /// open is put back and the writer's tree stopped; the close of the
+    /// descriptor puts it back again, after any write that landed before
+    /// the stop.
+    fn held_write(&self, ev: &TaintEvent) {
+        if !self.enforce_sets || ev.obj.ino == 0 {
+            return;
+        }
+        let candidates: Vec<(PathBuf, (u64, u64))> = self
+            .protected
+            .lock()
+            .iter()
+            .filter(|(_, (_, ino))| *ino == ev.obj.ino)
+            .map(|(p, o)| (p.clone(), *o))
+            .collect();
+        for (path, obj) in candidates {
+            let Some((file, md)) = open_path_regular(&path) else {
+                continue;
+            };
+            if (md.dev(), md.ino()) != obj || !matches!(self.maps.object_key(&file), Ok(Some(k)) if k == ev.obj) {
+                continue;
+            }
+            if !setview::reverts_network_writes(self.set_bits(&md, Some(&path))) {
+                return;
+            }
+            let Some(content) = self.snapshots.lock().get(obj).map(<[u8]>::to_vec) else {
+                tracing::warn!(
+                    tree = ev.tree_id,
+                    path = %path.display(),
+                    "a governed write through a held descriptor into a startup location; no earlier content was kept"
+                );
+                return;
+            };
+            self.gov_held.lock().insert(obj);
+            if ev.tree_id != 0 && self.stopped.lock().insert(ev.tree_id) {
+                tracing::warn!(
+                    tree = ev.tree_id,
+                    path = %path.display(),
+                    "a governed write through a held descriptor into a startup location; stopping the tree"
+                );
+                if let Some(h) = &self.stop
+                    && !h.request(ev.tree_id, StopCause::Persistence)
+                {
+                    tracing::error!(tree = ev.tree_id, "the stop could not be queued");
+                }
+            }
+            match rewrite(&file, &content) {
+                Ok(()) => {
+                    tracing::warn!(
+                        tree = ev.tree_id,
+                        path = %path.display(),
+                        "the governed write into a startup location was reverted"
+                    );
+                    tell(ev.tgid, Notice::new(notices::Kind::Reverted, ev.tree_id).path(&path));
+                }
+                Err(e) => tracing::error!(
+                    tree = ev.tree_id,
+                    path = %path.display(),
+                    "the governed write into a startup location was not reverted: {e:#}"
+                ),
+            }
+            return;
         }
     }
 
@@ -1544,6 +1616,7 @@ impl B0Component<B0Context> for VersioningComponent {
             store_full: AtomicBool::new(false),
             snapshots: Mutex::new(Snapshots::new(32 << 20)),
             fresh: Mutex::new(HashMap::new()),
+            gov_held: Mutex::new(HashSet::new()),
         });
         let perm = PermGroup::start(Arc::new(Policy(Arc::clone(&state))), COPY_WORKERS)?;
         let (notify, changes) = NotifyGroup::start()?;
@@ -1599,6 +1672,14 @@ impl B0Component<B0Context> for VersioningComponent {
             );
         }
         Ok(())
+    }
+
+    fn on_taint_event(&mut self, _ctx: &mut B0Context, event: &TaintEvent) {
+        if event.kind == EventKind::GovWritten
+            && let Some(st) = &self.state
+        {
+            st.held_write(event);
+        }
     }
 
     fn tick(&mut self, ctx: &mut B0Context) {
