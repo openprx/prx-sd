@@ -364,6 +364,12 @@ max_entries = "1"
 type = "BPF_MAP_TYPE_ARRAY"
 value = "struct sd_state"
 
+[maps.send_allow]
+key = "struct send_allow_key"
+max_entries = "4096"
+type = "BPF_MAP_TYPE_LRU_HASH"
+value = "struct send_allow_val"
+
 [maps.set_anchors]
 key = "struct obj_key"
 map_flags = "BPF_F_NO_PREALLOC"
@@ -568,6 +574,8 @@ proc_trust_fb = ["struct proc_trust t", "__u64 start_boottime"]
 prot_proc = ["__u64 start_boottime", "__u32 bits", "__u32 pad"]
 recon_ent = ["__u64 start_boottime", "__u64 tree_id", "__u32 bits", "__u32 root", "__s32 result", "__u32 done"]
 sd_state = ["__u64 heartbeat_ns", "__u64 absent_since_ns", "__u64 start_boottime", "__u32 tgid", "__u32 absent", "__u64 absences"]
+send_allow_key = ["struct obj_key obj", "__u32 uid", "__u32 pad"]
+send_allow_val = ["__s64 ctime_ns", "__u64 size"]
 set_dir_val = ["__u32 subtree", "__u32 flags"]
 set_name_key = ["struct obj_key anchor", "__u32 depth", "__u32 pad", "__u64 chain", "__u64 name"]
 sets_cfg = ["__u32 loaded", "__u32 names", "__u32 n_prefix", "__u32 n_suffix", "__u32 prefix_lens[SETS_LENS]", "__u32 suffix_lens[SETS_LENS]"]

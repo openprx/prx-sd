@@ -11,11 +11,12 @@
 //! - the first refusal of an identity posts a notice to the tree's user
 //!   naming the program and `sudo sd trust allow --send <program>`;
 //! - that command stores an Allow answer for the user in the program's
-//!   record; the broker reads it when a tree of the program starts (the
-//!   flag is set within milliseconds of the exec: a program that sends
-//!   sooner is refused once, and its retry passes), at its next refusal,
-//!   and every few seconds for the trees still listed, so a waiting
-//!   program can retry.
+//!   record; the broker reads it when a tree of the program starts, at its
+//!   next refusal, and every few seconds for the trees still listed, so a
+//!   waiting program can retry;
+//! - every Allow (stored at start, read at a tree start, applied to a
+//!   listed program) is also loaded into the kernel's `send_allow`, which
+//!   sets the flag at the exec of the program's next tree, before it runs.
 //!
 //! The program stays governed: it still cannot read secrets, install
 //! itself or change protected files; only the send after a document read is
@@ -30,7 +31,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use prx_sd_realtime::ebpf::TaintMaps;
+use prx_sd_realtime::ebpf::{NetMaps, TaintMaps};
 use prx_sd_realtime::net::prompt::{
     AnswerStore, Choice, IdentityResolver, Outcome, P1Broker, P1Event, ProgramId, Prompt, PromptId, PromptKey,
     PromptSink, TreeIdentity,
@@ -202,8 +203,47 @@ pub fn forward(p1: &Receiver<P1Event>, tx: &Sender<P1In>) {
     }
 }
 
+/// Loads one Allow into the kernel's `send_allow`.
+fn to_kernel(net: &NetMaps, table: &FsTable, id: IdentityKey, uid: u32) {
+    let Some(k) = table.kernel_key(id.obj) else {
+        return;
+    };
+    let key = taint::ObjKey {
+        fs: k.fs,
+        subvol: k.subvol,
+        ino: k.ino,
+        generation: k.generation,
+    };
+    if let Err(e) = net.allow_program_send(&key, uid, id.ctime_ns, id.size) {
+        tracing::debug!("send permission not loaded into the kernel: {e:#}");
+    }
+}
+
+/// Every stored Allow, loaded into the kernel at start.
+fn preload(net: &NetMaps, store: &TrustStore, table: &FsTable) {
+    let mut n = 0u64;
+    let r = store.for_each_provenance(|id, p| {
+        for a in &p.answers {
+            if a.trigger == PromptTrigger::DocumentSend
+                && a.allow
+                && p.answer_for(PromptTrigger::DocumentSend, a.uid)
+                    .is_some_and(|last| last.allow)
+            {
+                to_kernel(net, table, id, a.uid);
+                n += 1;
+            }
+        }
+    });
+    match r {
+        Ok(()) if n > 0 => tracing::info!(programs = n, "programs allowed to send loaded"),
+        Ok(()) => {}
+        Err(e) => tracing::warn!("programs allowed to send not loaded: {e:#}"),
+    }
+}
+
 /// The P1 thread. Returns when every sender of `rx` is gone.
-pub fn run(rx: &Receiver<P1In>, store: &Arc<TrustStore>, table: &FsTable, flags: TaintMaps) {
+pub fn run(rx: &Receiver<P1In>, store: &Arc<TrustStore>, table: &FsTable, flags: TaintMaps, net: &NetMaps) {
+    preload(net, store, table);
     let paths: Paths = Rc::new(RefCell::new(HashMap::new()));
     let mut broker = P1Broker::new(
         NoticeSink {
@@ -220,7 +260,7 @@ pub fn run(rx: &Receiver<P1In>, store: &Arc<TrustStore>, table: &FsTable, flags:
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(P1In::Refused(ev)) => refused(&mut broker, ev, &mut logged),
-            Ok(P1In::Tree(ev)) => tree_event(&mut broker, &ev, store, table, &paths),
+            Ok(P1In::Tree(ev)) => tree_event(&mut broker, &ev, store, table, &paths, net),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -228,7 +268,7 @@ pub fn run(rx: &Receiver<P1In>, store: &Arc<TrustStore>, table: &FsTable, flags:
             checked = Instant::now();
             let now = now_ms();
             broker.tick(now);
-            answered(&mut broker, now);
+            answered(&mut broker, now, table, net);
         }
     }
 }
@@ -239,7 +279,7 @@ fn now_ms() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
 }
 
-fn tree_event(broker: &mut Broker, ev: &TaintEvent, store: &TrustStore, table: &FsTable, paths: &Paths) {
+fn tree_event(broker: &mut Broker, ev: &TaintEvent, store: &TrustStore, table: &FsTable, paths: &Paths, net: &NetMaps) {
     match ev.kind {
         EventKind::TreeNew => {
             let Some((id, path)) = identify_root(store, table, ev) else {
@@ -253,7 +293,12 @@ fn tree_event(broker: &mut Broker, ev: &TaintEvent, store: &TrustStore, table: &
                 p.insert(identity, path);
             }
             match broker.on_tree_start(ev.tree_id, id) {
-                Ok(true) => tracing::info!(tree = ev.tree_id, "a program allowed to send started"),
+                Ok(true) => {
+                    tracing::info!(tree = ev.tree_id, "a program allowed to send started");
+                    if let PromptKey::Program { identity, uid } = id.key {
+                        to_kernel(net, table, identity_key(identity), uid);
+                    }
+                }
                 Ok(false) => {}
                 Err(e) => tracing::warn!(tree = ev.tree_id, "send permission not applied: {e:#}"),
             }
@@ -309,13 +354,17 @@ fn refused(broker: &mut Broker, ev: P1Event, logged: &mut HashSet<u64>) {
 }
 
 /// Listed programs root has allowed since (`sd trust allow --send`).
-fn answered(broker: &mut Broker, now: u64) {
-    let allowed: Vec<(PromptId, u32)> = broker
+fn answered(broker: &mut Broker, now: u64, table: &FsTable, net: &NetMaps) {
+    let allowed: Vec<(PromptId, PromptKey)> = broker
         .entries()
         .filter(|p| broker.answers.remembered(&p.key) == Some(true))
-        .map(|p| (p.id, p.key.uid()))
+        .map(|p| (p.id, p.key))
         .collect();
-    for (id, uid) in allowed {
+    for (id, key) in allowed {
+        let uid = key.uid();
+        if let PromptKey::Program { identity, .. } = key {
+            to_kernel(net, table, identity_key(identity), uid);
+        }
         match broker.on_answer(id, Choice::Allow, uid, now) {
             Ok(_) => tracing::info!(prompt = id.0, uid, "a program was allowed to send what it read"),
             Err(e) => tracing::warn!(prompt = id.0, "send permission not applied: {e:#}"),

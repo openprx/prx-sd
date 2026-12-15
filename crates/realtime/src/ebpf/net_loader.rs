@@ -239,7 +239,7 @@ enum Attach {
 /// document read, the caller tags of connect and send, the cgroup decision,
 /// the egress backstop and the walk; every other program is added one at a
 /// time when the whole set does not load, and a missing one is reported.
-const PROGS: [(&str, Attach, bool); 36] = [
+const PROGS: [(&str, Attach, bool); 37] = [
     ("net_walk", Attach::None, true),
     ("net_socket_connect", Attach::Trace, true),
     ("net_socket_sendmsg", Attach::Trace, true),
@@ -266,6 +266,7 @@ const PROGS: [(&str, Attach, bool); 36] = [
     ("net_do_splice", Attach::Trace, false),
     ("net_inode_rename", Attach::Trace, false),
     ("net_inode_link", Attach::Trace, false),
+    ("net_exec_send_allow", Attach::Trace, false),
     ("net_sock_create", Attach::Cgroup, false),
     ("net_sockops", Attach::Cgroup, false),
     ("net_t1_socket_create_lsm", Attach::Trace, false),
@@ -307,8 +308,9 @@ fn attach_flags(attached: &BTreeSet<&'static str>) -> u32 {
 }
 
 /// This unit's own maps, pinned beside them.
-const OWN_MAPS: [&str; 15] = [
+const OWN_MAPS: [&str; 16] = [
     "doc_inode",
+    "send_allow",
     "sk_tag",
     "sk_dns",
     "dns_client",
@@ -375,6 +377,7 @@ fn load_net(plan: &NetPlan, skip: &BTreeSet<&'static str>) -> Result<NetSkel<'st
         }
         let own = [
             ("doc_inode", &mut m.doc_inode),
+            ("send_allow", &mut m.send_allow),
             ("sk_tag", &mut m.sk_tag),
             ("sk_dns", &mut m.sk_dns),
             ("dns_client", &mut m.dns_client),
@@ -465,6 +468,7 @@ pub struct NetMaps {
 
 struct NetMapsInner {
     doc_inode: MapHandle,
+    send_allow: MapHandle,
     sk_tag: MapHandle,
     dns_client: MapHandle,
     conn_peer: MapHandle,
@@ -528,6 +532,26 @@ impl NetMaps {
             .doc_inode
             .update(&k, &v, MapFlags::ANY)
             .context("write doc_inode")
+    }
+
+    /// Remembers that `uid` allowed the program `key` (kernel key) with
+    /// this change time and size to send what it read: a tree it starts
+    /// gets the Allow at its exec (design 4.3, M20).
+    pub fn allow_program_send(&self, key: &ObjKey, uid: u32, ctime_ns: i64, size: u64) -> Result<()> {
+        let mut k = [0u8; ObjKey::KERNEL_SIZE + 8];
+        let (obj, rest) = k.split_at_mut(ObjKey::KERNEL_SIZE);
+        obj.copy_from_slice(&key.to_kernel_bytes());
+        if let Some(u) = rest.get_mut(..4) {
+            u.copy_from_slice(&uid.to_ne_bytes());
+        }
+        let mut v = [0u8; 16];
+        let (c, s) = v.split_at_mut(8);
+        c.copy_from_slice(&ctime_ns.to_ne_bytes());
+        s.copy_from_slice(&size.to_ne_bytes());
+        self.inner
+            .send_allow
+            .update(&k, &v, MapFlags::ANY)
+            .context("write send_allow")
     }
 
     /// The `doc_inode` mark of `key`.
@@ -877,6 +901,7 @@ impl NetRuntime {
         let maps = NetMaps {
             inner: Arc::new(NetMapsInner {
                 doc_inode: handle(&skel.maps.doc_inode, "doc_inode")?,
+                send_allow: handle(&skel.maps.send_allow, "send_allow")?,
                 sk_tag: handle(&skel.maps.sk_tag, "sk_tag")?,
                 dns_client: handle(&skel.maps.dns_client, "dns_client")?,
                 conn_peer: handle(&skel.maps.conn_peer, "conn_peer")?,

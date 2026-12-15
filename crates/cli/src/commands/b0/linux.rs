@@ -1458,14 +1458,15 @@ impl B0Component<B0Context> for NetComponent {
         }
         let (p1_tx, p1_rx) = mpsc::channel();
         let (p1_in_tx, p1_in_rx) = mpsc::channel();
-        let (store, table, flags) = (
+        let (store, table, flags, net) = (
             Arc::clone(&ctx.store),
             Arc::clone(&ctx.table),
             ctx.runtime.maps().clone(),
+            maps.clone(),
         );
         std::thread::Builder::new()
             .name("b0-p1".into())
-            .spawn(move || super::sendprompt::run(&p1_in_rx, &store, &table, flags))
+            .spawn(move || super::sendprompt::run(&p1_in_rx, &store, &table, flags, &net))
             .context("spawn the P1 thread")?;
         let forward_tx = p1_in_tx.clone();
         std::thread::Builder::new()

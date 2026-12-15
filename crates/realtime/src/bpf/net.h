@@ -21,6 +21,21 @@
 
 #include "taint.h"
 
+/* ── Send permission by program: send_allow (design 4.3, M20) ─────────── */
+
+/* Key: the program's object and the uid whose answer it is. */
+struct send_allow_key {
+    struct obj_key obj;
+    __u32 uid;
+    __u32 pad;
+};
+
+/* Value: the identity the user allowed. */
+struct send_allow_val {
+    __s64 ctime_ns;
+    __u64 size;
+};
+
 /* ── Document marks: value of doc_inode[obj_key] (design 4.3, 4.5) ────── */
 
 #define DOC_DOC      (1u << 0) /* a document (X-7, S9) */

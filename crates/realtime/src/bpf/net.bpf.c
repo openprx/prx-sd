@@ -184,6 +184,20 @@ struct {
     __type(value, __u32);
 } doc_inode SEC(".maps");
 
+/*
+ * Programs a user allowed to send what they read (design 4.3, M20), by
+ * object and uid, with the identity allowed: filled by the service from the
+ * stored answers and read at the exec of a tree's root, so the Allow is in
+ * the tree before the program runs. An evicted entry falls back to the
+ * service setting the flag after the exec.
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct send_allow_key);
+    __type(value, struct send_allow_val);
+} send_allow SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_SK_STORAGE);
     __uint(map_flags, BPF_F_NO_PREALLOC);
@@ -2130,6 +2144,66 @@ static __always_inline void derive_failed(struct task_struct *cur, struct proc_t
         return;
     }
     kill_closed(cur, p->tree_id, NCNT_DOC_FULL);
+}
+
+/* The flags of a tree root that make it something other than an untrusted program of its own. */
+#define SEND_NOT_A_PROGRAM \
+    (PT_HIJACKED | PT_INTERP | PT_NETPIPE | PT_PENDING_HASH | PT_INTERP_PENDING | PT_EXEC_MEMONLY)
+
+static __always_inline __u64 mix64(__u64 x)
+{
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+/* The id the taint programs give a tree that `t` starts (tree_id_of there). */
+static __always_inline __u64 own_tree_id(struct task_struct *t)
+{
+    struct taint_cfg *c = tcfg();
+    __u64 boot = c ? c->boot_id : 0;
+    __u64 tgid = (__u64)BPF_CORE_READ(t, tgid);
+    __u64 start = BPF_CORE_READ(t, start_boottime);
+    __u64 id = mix64(mix64(tgid ^ boot) ^ start);
+    return id ? id : 1;
+}
+
+/*
+ * A remembered Allow at the exec of a tree's root (4.3, M20). It runs after
+ * the taint programs of the same tracepoint, which set the root's flags and
+ * start its tree, and before the program's first instruction, so a program
+ * the user allowed that reads a document and sends at once is not refused.
+ * Only the root of a tree it started itself, untrusted by its own image.
+ */
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(net_exec_send_allow, struct task_struct *t, pid_t old_pid, struct linux_binprm *bprm)
+{
+    if (!active_for(t))
+        return 0;
+    struct proc_trust *p = gov_of(t);
+    if (!p || !(p->flags & PT_UNTRUSTED) || (p->flags & SEND_NOT_A_PROGRAM))
+        return 0;
+    if (p->tree_id != own_tree_id(t))
+        return 0;
+    struct file *file = BPF_CORE_READ(bprm, file);
+    struct inode *inode = file ? BPF_CORE_READ(file, f_inode) : NULL;
+    if (!inode || (BPF_CORE_READ(inode, i_mode) & S_IFMT) != S_IFREG)
+        return 0;
+    if (BPF_CORE_READ(inode, i_writecount.counter) > 0)
+        return 0;
+    struct send_allow_key k = {};
+    __u32 fs_flags = 0;
+    if (!obj_key_of(inode, &k.obj, &fs_flags) || (fs_flags & FS_NOTRUST))
+        return 0;
+    k.uid = task_uid(t);
+    struct send_allow_val *v = bpf_map_lookup_elem(&send_allow, &k);
+    if (!v || v->ctime_ns != inode_ctime_ns(inode) || v->size != (__u64)BPF_CORE_READ(inode, i_size))
+        return 0;
+    tree_or(p->tree_id, TS_DOC_SEND_ALLOWED);
+    return 0;
 }
 
 SEC("fentry/security_file_open")
