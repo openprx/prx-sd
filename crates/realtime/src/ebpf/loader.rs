@@ -2989,11 +2989,20 @@ pub const GOV_RECOVERED: u32 = 1;
 /// Sends again every process still held at a listed command
 /// (`PT_STOP_CMDPAT`): its first record may have been lost, or the service
 /// restarted, and nothing else would resume or kill it (design 3.3). A
-/// second decision on a process already released changes nothing.
-fn resend_held_commands(recs: &[TrustRec], observer: Option<&std::sync::mpsc::Sender<TaintEvent>>) {
-    let Some(tx) = observer else { return };
+/// second decision on a process already released changes nothing. Without
+/// an observer nobody decides, so the process is resumed.
+fn resend_held_commands(maps: &TaintMaps, recs: &[TrustRec], observer: Option<&std::sync::mpsc::Sender<TaintEvent>>) {
+    let held = recs.iter().filter(|r| r.flags & taint::PT_STOP_CMDPAT != 0);
+    let Some(tx) = observer else {
+        for r in held {
+            if let Err(e) = maps.release_command(r.tgid, true) {
+                tracing::debug!(tgid = r.tgid, "held command not resumed: {e:#}");
+            }
+        }
+        return;
+    };
     let now = boottime_ns();
-    for r in recs.iter().filter(|r| r.flags & taint::PT_STOP_CMDPAT != 0) {
+    for r in held {
         let _ = tx.send(TaintEvent {
             ts_ns: now,
             tree_id: r.tree_id,
@@ -3167,7 +3176,7 @@ fn run_taint_service(
                 tracing::warn!("lost gov_written recovery failed: {e:#}");
             }
             if let Some(r) = &recs {
-                resend_held_commands(r, observer);
+                resend_held_commands(maps, r, observer);
             }
         }
         if actions.is_empty() {
