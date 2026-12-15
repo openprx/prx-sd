@@ -150,6 +150,32 @@ struct {
     __type(value, struct fs_entry);
 } fs_index SEC(".maps");
 
+/*
+ * AppImage runtimes (ELF e_ident[8..10] "AI\x02") among the trusted files,
+ * by object; the service adds each one it trusts. Only a trusted, not
+ * governed process running one of them can mark a FUSE mount (img_sb).
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct obj_key);
+    __type(value, __u32);
+} appimage_rt SEC(".maps");
+
+/*
+ * FUSE superblocks served by a trusted AppImage runtime, by sb->s_dev: the
+ * runtime serves its own image, whose content the trust in the runtime
+ * file covers, so its files are trusted for the runtime's uid. Entries go
+ * with the superblock (taint_sb_shutdown): anonymous FUSE devices are
+ * reused.
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u32);
+    __type(value, struct img_sb_val);
+} img_sb SEC(".maps");
+
 /* fs numbers whose superblock was torn down; the service purges their entries (G4). */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -539,6 +565,11 @@ static __always_inline bool file_trusted(struct file *file, __u32 uid)
     struct inode *inode = BPF_CORE_READ(file, f_inode);
     if (!inode || !is_reg(inode))
         return false;
+    /* A file of the image a trusted AppImage runtime of this uid serves. */
+    __u32 sdev = BPF_CORE_READ(inode, i_sb, s_dev);
+    struct img_sb_val *img = bpf_map_lookup_elem(&img_sb, &sdev);
+    if (img)
+        return img->uid == uid && BPF_CORE_READ(inode, i_writecount.counter) <= 0;
     if (!obj_key_of(inode, &k, &fs_flags))
         return false;
     if (BPF_CORE_READ(inode, i_writecount.counter) > 0)
@@ -1426,9 +1457,11 @@ int BPF_PROG(taint_inode_free, struct inode *inode)
 SEC("fentry/generic_shutdown_super")
 int BPF_PROG(taint_sb_shutdown, struct super_block *sb)
 {
+    __u32 dev = BPF_CORE_READ(sb, s_dev);
+    /* Before the activity check: a reused device must never find the mark. */
+    bpf_map_delete_elem(&img_sb, &dev);
     if (!active_global())
         return 0;
-    __u32 dev = BPF_CORE_READ(sb, s_dev);
     struct fs_entry *fe = bpf_map_lookup_elem(&fs_index, &dev);
     if (!fe)
         return 0;
@@ -1436,6 +1469,62 @@ int BPF_PROG(taint_sb_shutdown, struct super_block *sb)
     bpf_map_delete_elem(&fs_index, &dev);
     __u64 now = bpf_ktime_get_boot_ns();
     bpf_map_update_elem(&fs_retired, &fs, &now, BPF_ANY);
+    return 0;
+}
+
+/* ── AppImage images (Lead decision 2026-12-15) ───────────────────────── */
+
+/*
+ * Whether `t` is a trusted, not governed process running a trusted AppImage
+ * runtime; `*uid` is then its uid.
+ */
+static __always_inline bool img_server(struct task_struct *t, __u32 *uid)
+{
+    if (!t || governed(group_flags(t)))
+        return false;
+    struct file *exe = BPF_CORE_READ(t, mm, exe_file);
+    if (!exe)
+        return false;
+    struct inode *inode = BPF_CORE_READ(exe, f_inode);
+    struct obj_key k = {};
+    if (!inode || !obj_key_of(inode, &k, NULL))
+        return false;
+    if (!bpf_map_lookup_elem(&appimage_rt, &k))
+        return false;
+    __u32 u = task_uid(t);
+    if (!file_trusted(exe, u))
+        return false;
+    *uid = u;
+    return true;
+}
+
+/*
+ * A FUSE superblock is set up. The type-2 AppImage runtime mounts its own
+ * image through fusermount3 (or itself, when it runs as root): the mounter
+ * or its parent is the server. When that is a trusted AppImage runtime,
+ * the superblock is marked for its uid (img_sb). A governed caller never
+ * marks one: running the runtime, or fusermount3, from a governed tree
+ * makes the server governed.
+ */
+SEC("fexit/vfs_get_tree")
+int BPF_PROG(img_fuse_mount, struct fs_context *fc, int ret)
+{
+    if (ret != 0 || !active_global())
+        return 0;
+    char ty[8] = {};
+    if (bpf_probe_read_kernel_str(ty, sizeof(ty), BPF_CORE_READ(fc, fs_type, name)) != 5)
+        return 0;
+    if (ty[0] != 'f' || ty[1] != 'u' || ty[2] != 's' || ty[3] != 'e')
+        return 0;
+    struct dentry *root = BPF_CORE_READ(fc, root);
+    if (!root)
+        return 0;
+    __u32 dev = BPF_CORE_READ(root, d_sb, s_dev);
+    struct task_struct *cur = bpf_get_current_task_btf();
+    struct img_sb_val v = {};
+    if (!img_server(cur, &v.uid) && !img_server(cur->real_parent, &v.uid))
+        return 0;
+    bpf_map_update_elem(&img_sb, &dev, &v, BPF_ANY);
     return 0;
 }
 

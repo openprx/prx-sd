@@ -1040,6 +1040,8 @@ struct MapsInner {
     open_intent: MapHandle,
     fs_index: MapHandle,
     fs_retired: MapHandle,
+    appimage_rt: MapHandle,
+    img_sb: MapHandle,
     wgen: MapHandle,
     wgen_state: MapHandle,
     orphan: MapHandle,
@@ -1436,6 +1438,43 @@ impl TaintMaps {
         Ok(v.and_then(|b| TrustedVal::from_kernel_bytes(&b)))
     }
 
+    /// Records a trusted file as an `AppImage` runtime (`appimage_rt`): a
+    /// FUSE mount it makes while it runs trusted and not governed is
+    /// marked, and the files of that image are trusted for its uid. The
+    /// kernel checks the runtime's trusted entry again at the mount.
+    pub fn mark_appimage_runtime(&self, key: &ObjKey) -> Result<()> {
+        self.inner
+            .appimage_rt
+            .update(&key.to_kernel_bytes(), &1u32.to_ne_bytes(), MapFlags::ANY)
+            .context("appimage_rt update")
+    }
+
+    /// The uid whose processes trust the files of the FUSE superblock
+    /// `dev` (kernel encoding), when a trusted `AppImage` runtime mounted it.
+    pub fn image_mark(&self, dev: u32) -> Result<Option<u32>> {
+        let v = self
+            .inner
+            .img_sb
+            .lookup(&dev.to_ne_bytes(), MapFlags::ANY)
+            .context("img_sb")?;
+        Ok(v.and_then(|b| b.get(..4).and_then(|u| u.try_into().ok()).map(u32::from_ne_bytes)))
+    }
+
+    /// Marks superblock `dev` as an image served for `uid` (tests only: the
+    /// kernel side of the lookup, on a file system no runtime serves).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_image_mark(&self, dev: u32, uid: Option<u32>) -> Result<()> {
+        let key = dev.to_ne_bytes();
+        let Some(uid) = uid else {
+            return delete_key(&self.inner.img_sb, &key, "img_sb");
+        };
+        let value: Vec<u8> = uid.to_ne_bytes().into_iter().chain([0; 4]).collect();
+        self.inner
+            .img_sb
+            .update(&key, &value, MapFlags::ANY)
+            .context("img_sb update")
+    }
+
     /// Removes a trusted identity.
     pub fn remove_trusted(&self, key: &ObjKey) -> Result<()> {
         delete_key(&self.inner.trusted_inode, &key.to_kernel_bytes(), "trusted_inode")
@@ -1612,6 +1651,9 @@ impl TaintMaps {
         uid: u32,
     ) -> Result<ObjKey> {
         let key = snap.key;
+        if crate::taint::is_appimage_runtime(file) {
+            self.mark_appimage_runtime(&key)?;
+        }
         self.insert_trusted(
             &key,
             &TrustedVal {
@@ -2254,6 +2296,8 @@ struct KernelFuncs {
     sb_shutdown: bool,
     /// `vfs_setxattr` and `vfs_removexattr` for origin capture (B0-L6).
     origin: bool,
+    /// `vfs_get_tree`: `AppImage` mounts are marked (`img_fuse_mount`).
+    img_fuse: bool,
     /// The memory layer's optional functions (B0-L2M).
     mem: memory::MemFuncs,
 }
@@ -2271,6 +2315,7 @@ impl KernelFuncs {
             file_free: has("security_file_free"),
             sb_shutdown: has("generic_shutdown_super"),
             origin: has("vfs_setxattr") && has("vfs_removexattr"),
+            img_fuse: has("vfs_get_tree"),
             mem: memory::MemFuncs::probe(),
         }
     }
@@ -2388,6 +2433,8 @@ fn open_taint(plan: &LoadPlan, with_syscall: bool, with_origin: bool) -> Result<
             ("open_intent", &mut m.open_intent),
             ("fs_index", &mut m.fs_index),
             ("fs_retired", &mut m.fs_retired),
+            ("appimage_rt", &mut m.appimage_rt),
+            ("img_sb", &mut m.img_sb),
             ("wgen", &mut m.wgen),
             ("wgen_state", &mut m.wgen_state),
             ("orphan", &mut m.orphan),
@@ -2430,6 +2477,8 @@ fn open_taint(plan: &LoadPlan, with_syscall: bool, with_origin: bool) -> Result<
     p.taint_fput.set_autoload(fput);
     p.taint_file_free.set_autoload(file_free);
     p.taint_sb_shutdown.set_autoload(f.sb_shutdown);
+    // The marks go with their superblock, so only with the teardown program.
+    p.img_fuse_mount.set_autoload(f.img_fuse && f.sb_shutdown);
     p.taint_ctl_syscall.set_autoload(with_syscall);
     p.origin_file_open.set_autoload(with_origin);
     p.origin_setxattr.set_autoload(with_origin);
@@ -2443,6 +2492,13 @@ fn open_taint(plan: &LoadPlan, with_syscall: bool, with_origin: bool) -> Result<
         }
     }
     Ok(open)
+}
+
+/// Whether the load may leave program `name` out when the kernel refuses
+/// it: the memory layer's programs and the `AppImage` mount mark, each of
+/// which guards one row.
+fn optional_program(name: &str) -> bool {
+    memory::optional(name) || name.starts_with("img_")
 }
 
 /// The most memory-layer programs one load leaves out before it gives up.
@@ -2470,7 +2526,7 @@ fn load_taint_variants(plan: &LoadPlan) -> Result<(TaintSkel<'static>, bool, boo
     if let Ok(skip) = std::env::var("PRX_SD_BPF_SKIP") {
         plan.refused.extend(
             skip.split(',')
-                .filter(|n| memory::optional(n))
+                .filter(|n| optional_program(n))
                 .take(REFUSED_MAX)
                 .map(str::to_owned),
         );
@@ -2509,7 +2565,7 @@ fn load_taint_variants(plan: &LoadPlan) -> Result<(TaintSkel<'static>, bool, boo
                     // layer are left out and the load tried again.
                     let drop: Vec<String> = failed
                         .into_iter()
-                        .filter(|n| memory::optional(n) && !plan.refused.contains(n))
+                        .filter(|n| optional_program(n) && !plan.refused.contains(n))
                         .collect();
                     if drop.is_empty() || plan.refused.len() + drop.len() > REFUSED_MAX {
                         break;
@@ -2604,6 +2660,7 @@ fn attach_list<'a, 'obj>(
         ("taint_file_free", &p.taint_file_free, file_free),
         ("taint_inode_free", &p.taint_inode_free, true),
         ("taint_sb_shutdown", &p.taint_sb_shutdown, f.sb_shutdown),
+        ("img_fuse_mount", &p.img_fuse_mount, f.img_fuse && f.sb_shutdown),
         (
             "taint_t1_task_alloc",
             pick(&p.taint_t1_task_alloc_lsm, &p.taint_t1_task_alloc_fmod),
@@ -2941,6 +2998,8 @@ impl TaintRuntime {
                 open_intent: handle(&skel.maps.open_intent, "open_intent")?,
                 fs_index: handle(&skel.maps.fs_index, "fs_index")?,
                 fs_retired: handle(&skel.maps.fs_retired, "fs_retired")?,
+                appimage_rt: handle(&skel.maps.appimage_rt, "appimage_rt")?,
+                img_sb: handle(&skel.maps.img_sb, "img_sb")?,
                 wgen: handle(&skel.maps.wgen, "wgen")?,
                 wgen_state: handle(&skel.maps.wgen_state, "wgen_state")?,
                 orphan: handle(&skel.maps.orphan, "orphan")?,

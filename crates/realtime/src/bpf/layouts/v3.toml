@@ -19,6 +19,12 @@ max_entries = "65536"
 type = "BPF_MAP_TYPE_HASH"
 value = "__u64"
 
+[maps.appimage_rt]
+key = "struct obj_key"
+max_entries = "4096"
+type = "BPF_MAP_TYPE_LRU_HASH"
+value = "__u32"
+
 [maps.argv_scratch]
 key = "__u32"
 max_entries = "1"
@@ -113,6 +119,12 @@ key = "__u32"
 max_entries = "4096"
 type = "BPF_MAP_TYPE_HASH"
 value = "__u64"
+
+[maps.img_sb]
+key = "__u32"
+max_entries = "1024"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct img_sb_val"
 
 [maps.gov_lost]
 key = "struct gov_lost_key"
@@ -559,6 +571,7 @@ entry_defer = ["__u64 bind", "__u64 pkg"]
 entry_proc = ["__u32 id_bits", "__u32 eflags", "__u64 lit_hash", "struct obj_key cwd", "__u64 code_obj", "__u64 sub_hash", "__u64 impl_names[IMPLICIT_NAMES_MAX]", "__u64 unused0", "__u64 unused1", "__u32 chain_len", "__u32 x_levels", "__u32 x_l1_bits", "__u32 pad"]
 entry_proc_fb = ["struct entry_proc e", "__u64 start_boottime"]
 fs_entry = ["__u32 fs", "__u32 flags", "__u32 magic", "__u32 pad"]
+img_sb_val = ["__u32 uid", "__u32 pad"]
 gov_lost_key = ["struct obj_key obj", "__u64 tree_id"]
 gov_lost_val = ["__u32 tgid", "__u32 tid"]
 implicit_row = ["__u32 flags", "__u32 count", "__u64 names[IMPLICIT_NAMES_MAX]"]

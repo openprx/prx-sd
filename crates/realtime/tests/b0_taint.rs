@@ -120,6 +120,8 @@ fn helper_entry() {
         "cgwrite_fd" => helper_cgwrite_fd(&args),
         "write_many" => helper_write_many(&args),
         "orphan_fork" => helper_orphan_fork(&args),
+        "fuse_mount" => helper_fuse_mount(&args),
+        "exec_fuse_mount" => helper_exec_fuse_mount(&args),
         other => panic!("unknown helper mode {other}"),
     }
 }
@@ -216,6 +218,71 @@ fn helper_fexecve(args: &[String]) {
     // SAFETY: valid descriptor and NULL-terminated arrays that outlive the call.
     unsafe { libc::fexecve(fd, arg_ptrs.as_ptr(), envp.as_ptr()) };
     say(&format!("EXECFAIL {}", std::io::Error::last_os_error()));
+}
+
+/// The kernel encoding of the device of the mount at `dir`, from
+/// `/proc/self/mountinfo` (a stat would wait on a FUSE daemon that never
+/// answers).
+fn mount_kdev(dir: &Path) -> u32 {
+    let want = dir.to_str().unwrap();
+    let info = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let line = info
+        .lines()
+        .rev()
+        .find(|l| l.split(' ').nth(4) == Some(want))
+        .unwrap_or_else(|| panic!("{want} not in mountinfo"));
+    let (major, minor) = line.split(' ').nth(2).unwrap().split_once(':').unwrap();
+    taint::kernel_dev(major.parse().unwrap(), minor.parse().unwrap())
+}
+
+/// `fuse_mount <dir>`: mounts a FUSE file system over `<dir>` whose daemon
+/// never answers (as the `AppImage` runtime mounts its image) and prints
+/// `MOUNTED <kdev>`, or `MOUNTED 0 <error>`; on GO aborts the connection,
+/// detaches the mount and prints `UNMOUNTED`.
+fn helper_fuse_mount(args: &[String]) {
+    let dir = PathBuf::from(&args[0]);
+    let dev = match fs::OpenOptions::new().read(true).write(true).open("/dev/fuse") {
+        Ok(f) => f,
+        Err(e) => {
+            say(&format!("MOUNTED 0 /dev/fuse: {e}"));
+            return;
+        }
+    };
+    let data = format!("fd={},rootmode=40000,user_id=0,group_id=0", dev.as_raw_fd());
+    if let Err(e) = mount_fs("prxsd-img", &dir, "fuse", Some(&data)) {
+        say(&format!("MOUNTED 0 fuse mount: {e}"));
+        return;
+    }
+    say(&format!("MOUNTED {}", mount_kdev(&dir)));
+    wait_go();
+    drop(dev);
+    let t = CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid path.
+    unsafe { libc::umount2(t.as_ptr(), libc::MNT_DETACH) };
+    say("UNMOUNTED");
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// `exec_fuse_mount <runtime> <dir>`: execs `<runtime>` (a copy of this
+/// test binary) in the `fuse_mount <dir>` mode, so the mount is made by a
+/// process whose taint came from before the exec.
+fn helper_exec_fuse_mount(args: &[String]) {
+    // SAFETY: single-threaded helper process; the environment is only read after the exec.
+    unsafe {
+        std::env::set_var("PRXSD_TAINT_HELPER", "fuse_mount");
+        std::env::set_var("PRXSD_TAINT_ARGS", &args[1]);
+    }
+    let e = execv(&[
+        args[0].clone(),
+        "--exact".into(),
+        "helper_entry".into(),
+        "--ignored".into(),
+        "--nocapture".into(),
+        "--test-threads=1".into(),
+    ]);
+    say(&format!("EXECFAIL {e}"));
 }
 
 fn drop_to(uid: u32) {
@@ -3021,6 +3088,148 @@ fn fuse_and_network_fs_never_trusted() {
         let _ = c.kill();
         let _ = c.wait();
     }
+    umount(&mnt);
+}
+
+/// A copy of this test binary carrying the `AppImage` type-2 magic at
+/// `e_ident[8..11]` (bytes the ELF loader ignores), so it runs as before.
+fn appimage_copy(h: &H, name: &str) -> PathBuf {
+    let p = h.copy_exe(&H::exe(), name);
+    let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&f, b"AI\x02", 8).unwrap();
+    drop(f);
+    assert!(taint::is_appimage_runtime(&fs::File::open(&p).unwrap()));
+    p
+}
+
+/// Waits until the mark of `dev` matches `want`; returns the last value.
+fn wait_image_mark(h: &H, dev: u32, want: Option<u32>) -> Option<u32> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let got = h.maps.image_mark(dev).unwrap();
+        if got == want || Instant::now() > deadline {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The mount of a helper in `fuse_mount` mode, or `None` (a skip; a failure
+/// with `PRXSD_TEST_REQUIRE_FUSE=1`).
+fn helper_mount(helper: &Helper) -> Option<u32> {
+    let line = helper.expect("MOUNTED ");
+    let (dev, why) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+    let dev: u32 = dev.parse().unwrap();
+    if dev == 0 {
+        assert!(
+            !std::env::var("PRXSD_TEST_REQUIRE_FUSE").is_ok_and(|v| v == "1"),
+            "{why}"
+        );
+        eprintln!("skipped: {why}");
+        return None;
+    }
+    Some(dev)
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn appimage_runtime_marks_its_fuse_mount() {
+    // Lead decision 2026-12-15: a trusted, not governed AppImage runtime
+    // marks the FUSE mount it makes for its uid; the mark goes with the
+    // superblock.
+    let h = H::new();
+    let rt = appimage_copy(&h, "app.AppImage");
+    h.trust(&rt, 0);
+    let dir = h.path("img");
+    let mut helper = h.helper(&rt, "fuse_mount", &[dir.to_str().unwrap()]);
+    let Some(dev) = helper_mount(&helper) else {
+        return;
+    };
+    assert_eq!(
+        wait_image_mark(&h, dev, Some(0)),
+        Some(0),
+        "the trusted runtime marked its mount"
+    );
+    helper.go();
+    helper.expect("UNMOUNTED");
+    drop(helper);
+    assert_eq!(
+        wait_image_mark(&h, dev, None),
+        None,
+        "the mark went with the superblock"
+    );
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn untrusted_or_governed_runtime_marks_nothing() {
+    let h = H::new();
+    // The magic alone counts for nothing: this copy is not trusted.
+    let plain = appimage_copy(&h, "plain.AppImage");
+    let dir = h.path("img1");
+    let helper = h.helper(&plain, "fuse_mount", &[dir.to_str().unwrap()]);
+    let Some(dev) = helper_mount(&helper) else {
+        return;
+    };
+    assert_eq!(
+        wait_image_mark(&h, dev, Some(0)),
+        None,
+        "an untrusted runtime marks nothing"
+    );
+    drop(helper);
+
+    // A trusted runtime that a governed process started is governed itself.
+    let rt = appimage_copy(&h, "app.AppImage");
+    h.trust(&rt, 0);
+    let ucopy = h.untrusted_exe();
+    let dir = h.path("img2");
+    let helper = h.helper(
+        &ucopy,
+        "exec_fuse_mount",
+        &[rt.to_str().unwrap(), dir.to_str().unwrap()],
+    );
+    let e = h.wait_governed(helper.pid());
+    if h.tier1() {
+        // Tier 1 refuses the governed mount outright (rule A3).
+        let line = helper.expect("MOUNTED ");
+        assert!(line.starts_with("0 fuse mount:"), "{line}");
+        return;
+    }
+    let Some(dev) = helper_mount(&helper) else {
+        return;
+    };
+    assert_ne!(e.flags & PT_UNTRUSTED, 0);
+    assert_eq!(
+        wait_image_mark(&h, dev, Some(0)),
+        None,
+        "a governed runtime marks nothing"
+    );
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn image_files_trusted_for_the_runtime_uid_only() {
+    // The kernel side of the lookup, on a tmpfs marked as an image: its
+    // files count as trusted for the marked uid and for no other.
+    let h = H::new();
+    let mnt = h.path("imgfs");
+    mount_fs("tmpfs", &mnt, "tmpfs", Some("size=16m")).unwrap();
+    h.maps.refresh_fs_table().unwrap();
+    let f = mnt.join("x");
+    fs::copy(&h.sleep, &f).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!h.kernel_trusted(&f), "control: an untrusted file");
+    let dev = kdev_of(&mnt);
+    h.maps.set_image_mark(dev, Some(0)).unwrap();
+    assert!(h.kernel_trusted(&f), "a file of the image, for the runtime's uid");
+    {
+        let _w = fs::OpenOptions::new().append(true).open(&f).unwrap();
+        assert!(!h.kernel_trusted(&f), "never while a writer has it open");
+    }
+    h.maps.set_image_mark(dev, Some(1000)).unwrap();
+    assert!(!h.kernel_trusted(&f), "another uid's image");
+    h.maps.set_image_mark(dev, None).unwrap();
+    assert!(!h.kernel_trusted(&f));
     umount(&mnt);
 }
 

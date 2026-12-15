@@ -1455,6 +1455,21 @@ pub struct VerifiedImage {
     pub mount: std::path::PathBuf,
 }
 
+/// Whether `file` is a type-2 `AppImage` runtime: an ELF file with `AI` and
+/// the type byte 2 at offsets 8 to 10 of its identification bytes (the
+/// `AppImage` specification's magic).
+#[cfg(unix)]
+pub fn is_appimage_runtime(file: &std::fs::File) -> bool {
+    use std::os::unix::fs::FileExt as _;
+    let mut head = [0u8; 11];
+    file.read_exact_at(&mut head, 0).is_ok() && appimage_magic(&head)
+}
+
+/// The `AppImage` type-2 magic in the first 11 bytes of a file.
+pub fn appimage_magic(head: &[u8]) -> bool {
+    head.get(..4) == Some(b"\x7fELF".as_slice()) && head.get(8..11) == Some(b"AI\x02".as_slice())
+}
+
 /// The image file under `/var/lib/snapd/snaps` that a snap revision mounted
 /// at `mount_point` comes from.
 ///
@@ -1924,6 +1939,17 @@ pub fn tree_id_for(tgid: u32, start_boottime_ns: u64, boot_id: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appimage_runtimes_by_their_magic() {
+        let mut head = *b"\x7fELF\x02\x01\x01\x00AI\x02";
+        assert!(appimage_magic(&head));
+        head[10] = 1;
+        assert!(!appimage_magic(&head), "type 1 runtimes are not served images");
+        assert!(!appimage_magic(b"\x7fELF\x02\x01\x01\x00\x00\x00\x00"));
+        assert!(!appimage_magic(b"#!/bin/sh\nAI\x02"));
+        assert!(!appimage_magic(b"\x7fELF"));
+    }
 
     #[test]
     fn snap_images_only_for_store_revisions() {

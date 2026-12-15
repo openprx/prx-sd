@@ -231,6 +231,12 @@ struct fs_entry {
     __u32 pad;
 };
 
+/* A FUSE superblock a trusted AppImage runtime mounted (img_sb). */
+struct img_sb_val {
+    __u32 uid; /* the runtime's uid: its processes trust the image's files */
+    __u32 pad;
+};
+
 struct open_intent_key {
     __u32 tgid;
     __u32 pad;
