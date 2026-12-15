@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 mod commands;
 mod embedded_rules;
 mod first_run;
+mod logredact;
 mod output;
 
 /// Subcommands for quarantine management.
@@ -673,12 +674,23 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
         // Logs go to stderr so that stdout carries only command output (for
-        // example `sd scan --json`).
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(false)
-            .with_writer(std::io::stderr)
-            .init();
+        // example `sd scan --json`). In the journal, without personal data.
+        if logredact::wanted() {
+            use tracing_subscriber::field::MakeExt as _;
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_ansi(false)
+                .fmt_fields(tracing_subscriber::fmt::format::debug_fn(logredact::field).delimited(" "))
+                .with_writer(std::io::stderr)
+                .init();
+        } else {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_writer(std::io::stderr)
+                .init();
+        }
     }
 
     // The shell hook runs before command lines: no data directory, no state.
