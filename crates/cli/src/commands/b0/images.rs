@@ -31,8 +31,7 @@ pub struct Walked {
 /// image's own device `dev` (major, minor) count: nothing mounted over or
 /// inside the image is walked, and no link is followed.
 pub fn code_files(mount: &Path, dev: (u32, u32), sets: &ObjectSets, mut each: impl FnMut(&File, &Path, u16)) -> Walked {
-    use std::io::Read as _;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::MetadataExt as _;
 
     let mut out = Walked::default();
     let walker = walkdir::WalkDir::new(mount).follow_links(false).same_file_system(true);
@@ -47,24 +46,41 @@ pub fn code_files(mount: &Path, dev: (u32, u32), sets: &ObjectSets, mut each: im
             continue;
         }
         out.files += 1;
-        let mut head = [0u8; 4];
-        let n = (&file).read(&mut head).unwrap_or(0);
-        let head = head.get(..n).unwrap_or_default();
-        if !prx_sd_trust::baseline::code_candidate(entry.path(), &meta, head) {
-            continue;
+        if let Some(bits) = code_bits(&file, &meta, entry.path(), sets) {
+            out.code += 1;
+            each(&file, entry.path(), bits);
         }
-        let elf_program = head.starts_with(b"\x7fELF")
-            && meta.permissions().mode() & 0o111 != 0
-            && !entry.file_name().to_string_lossy().contains(".so");
-        let needed = if elf_program {
-            prx_sd_trust::pkgdb::elf_needed(&file, NEEDED_MAX)
-        } else {
-            Vec::new()
-        };
-        out.code += 1;
-        each(&file, entry.path(), sets.identity_bits(entry.path(), &needed));
     }
     out
+}
+
+/// The open regular file at `path` (no link followed) and its identity
+/// bits, when it is a code file by the same test as [`code_files`].
+pub fn code_file(path: &Path, sets: &ObjectSets) -> Option<(File, u16)> {
+    let (file, meta) = prx_sd_trust::fsutil::open_regular(path).ok()?;
+    let bits = code_bits(&file, &meta, path, sets)?;
+    Some((file, bits))
+}
+
+fn code_bits(file: &File, meta: &std::fs::Metadata, path: &Path, sets: &ObjectSets) -> Option<u16> {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut head = [0u8; 4];
+    let n = (&*file).read(&mut head).unwrap_or(0);
+    let head = head.get(..n).unwrap_or_default();
+    if !prx_sd_trust::baseline::code_candidate(path, meta, head) {
+        return None;
+    }
+    let elf_program = head.starts_with(b"\x7fELF")
+        && meta.permissions().mode() & 0o111 != 0
+        && !path.file_name().is_some_and(|n| n.to_string_lossy().contains(".so"));
+    let needed = if elf_program {
+        prx_sd_trust::pkgdb::elf_needed(file, NEEDED_MAX)
+    } else {
+        Vec::new()
+    };
+    Some(sets.identity_bits(path, &needed))
 }
 
 #[cfg(test)]

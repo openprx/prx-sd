@@ -486,6 +486,48 @@ pub fn dpkg_packages(root: &Path, apt: &AptIndex) -> Vec<InstalledPackage> {
     out
 }
 
+/// The manager, installed version and files of the installed package `name`.
+///
+/// For a grant of the whole package (`sd trust allow --package`): dpkg
+/// (`md5sums`, else the `.list` file list), pacman and apk; `None` when no
+/// installed package has that name.
+pub fn package_files(root: &Path, name: &str) -> Option<(PkgManager, String, Vec<PathBuf>)> {
+    if let Some(found) = dpkg_package_files(root, name) {
+        return Some(found);
+    }
+    pacman_packages(root)
+        .into_iter()
+        .chain(apk_packages(root))
+        .find(|p| p.name == name)
+        .map(|p| (p.manager, p.version, p.files.into_iter().map(|(f, _)| f).collect()))
+}
+
+fn dpkg_package_files(root: &Path, name: &str) -> Option<(PkgManager, String, Vec<PathBuf>)> {
+    let dpkg = root.join("var/lib/dpkg");
+    let status = std::fs::read_to_string(dpkg.join("status")).ok()?;
+    let para = paragraphs(&status).into_iter().find(|p| {
+        p.get("Package").is_some_and(|n| n == name) && p.get("Status").is_some_and(|s| s.ends_with(" installed"))
+    })?;
+    let version = para.get("Version")?.clone();
+    let arch = para.get("Architecture").cloned().unwrap_or_default();
+    let info = dpkg.join("info");
+    for stem in [format!("{name}:{arch}"), name.to_owned()] {
+        if let Ok(text) = std::fs::read_to_string(info.join(format!("{stem}.md5sums"))) {
+            let files = text
+                .lines()
+                .filter_map(|l| l.split_once("  "))
+                .map(|(_, p)| PathBuf::from("/").join(p))
+                .collect();
+            return Some((PkgManager::Dpkg, version, files));
+        }
+        if let Ok(text) = std::fs::read_to_string(info.join(format!("{stem}.list"))) {
+            let files = text.lines().filter(|l| l.starts_with('/')).map(PathBuf::from).collect();
+            return Some((PkgManager::Dpkg, version, files));
+        }
+    }
+    Some((PkgManager::Dpkg, version, Vec::new()))
+}
+
 // ---- rpm ------------------------------------------------------------------
 
 // ---- pacman ---------------------------------------------------------------

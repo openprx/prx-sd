@@ -755,3 +755,39 @@ fn bytecode_written_by_a_governed_process_is_not_trusted() {
     assert_eq!(counts.bytecode, 0);
     assert_eq!(class(&fx, rel), TrustClass::Untrusted);
 }
+
+/// A whole installed package is found by name with its files: from
+/// `md5sums`, or from the `.list` file list when a package ships no sums.
+#[test]
+fn package_files_by_name() {
+    let mut fx = Fixture::new();
+    fx.dpkg(
+        "chromey",
+        "1.2-1",
+        &[("opt/chromey/chromey", BIN), ("opt/chromey/wrap", b"#!/bin/sh\n")],
+        None,
+    );
+    let (m, v, files) = package_files(&fx.root, "chromey").unwrap();
+    assert_eq!((m, v.as_str()), (PkgManager::Dpkg, "1.2-1"));
+    assert_eq!(
+        files,
+        [
+            PathBuf::from("/opt/chromey/chromey"),
+            PathBuf::from("/opt/chromey/wrap")
+        ]
+    );
+    assert!(package_files(&fx.root, "absent").is_none());
+    // No md5sums: the .list names every path (directories too).
+    let status = fx.root.join("var/lib/dpkg/status");
+    let mut text = std::fs::read_to_string(&status).unwrap();
+    text.push_str("Package: zoomy\nStatus: install ok installed\nArchitecture: amd64\nVersion: 6.0\n\n");
+    std::fs::write(&status, text).unwrap();
+    std::fs::write(
+        fx.root.join("var/lib/dpkg/info/zoomy.list"),
+        "/.\n/opt\n/opt/zoomy\n/opt/zoomy/zoomy\n",
+    )
+    .unwrap();
+    let (_, v, files) = package_files(&fx.root, "zoomy").unwrap();
+    assert_eq!(v, "6.0");
+    assert_eq!(files.last(), Some(&PathBuf::from("/opt/zoomy/zoomy")));
+}

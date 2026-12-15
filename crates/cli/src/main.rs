@@ -107,8 +107,17 @@ pub enum TrustAction {
     /// Trust a program you have checked (root): shows its fingerprint and
     /// binds the grant to it, for the user who ran sudo unless told otherwise.
     Allow {
-        /// The program to allow.
-        path: PathBuf,
+        /// The program, or one application folder, to allow.
+        #[arg(required_unless_present = "package")]
+        path: Option<PathBuf>,
+        /// Allow every program file of this installed package instead (one
+        /// installed from a downloaded file: a browser, an editor).
+        #[arg(long, conflicts_with_all = ["path", "send"])]
+        package: Option<String>,
+        /// Confirm a package grant without a terminal: the installed version
+        /// the grant is for (a different one is refused).
+        #[arg(long, requires = "package")]
+        package_version: Option<String>,
         /// Why it is allowed (kept with the grant).
         #[arg(long)]
         reason: Option<String>,
@@ -774,6 +783,8 @@ async fn main() -> Result<()> {
             TrustAction::List { class, limit, json } => commands::trust::run_list(&data_dir, class, limit, json).await,
             TrustAction::Allow {
                 path,
+                package,
+                package_version,
                 reason,
                 user,
                 all_users,
@@ -790,7 +801,23 @@ async fn main() -> Result<()> {
                 } else {
                     commands::trust::Allow::Trust
                 };
-                commands::trust::run_allow(&data_dir, &path, reason, target, fingerprint, what).await
+                match (package, path) {
+                    (Some(name), _) => {
+                        commands::trust::run_allow_package(
+                            &data_dir,
+                            &name,
+                            package_version,
+                            reason,
+                            target,
+                            fingerprint,
+                        )
+                        .await
+                    }
+                    (None, Some(path)) => {
+                        commands::trust::run_allow(&data_dir, &path, reason, target, fingerprint, what).await
+                    }
+                    (None, None) => Err(anyhow::anyhow!("name a program, a folder, or --package")),
+                }
             }
             TrustAction::Revoke { path } => commands::trust::run_revoke(&data_dir, &path).await,
         },

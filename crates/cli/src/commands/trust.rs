@@ -678,14 +678,59 @@ async fn run_allow_folder(
     })
     .await
     .context("allow stopped unexpectedly")??;
+    let reason = reason.unwrap_or_else(|| format!("folder {shown} allowed by root with sd trust allow"));
+    let grant = Listed {
+        what: "folder",
+        base: dir.to_path_buf(),
+        shown,
+        reason,
+        uid,
+        after: "the application's own updates inside the folder stay trusted",
+    };
+    grant_listed(store, files, trusted, &grant, Confirm::Fingerprint(fingerprint)).await
+}
+
+/// A list of program files about to be allowed as one grant.
+struct Listed {
+    /// "folder" or "package", for the messages.
+    what: &'static str,
+    /// What the fingerprint's paths are relative to.
+    base: PathBuf,
+    shown: String,
+    reason: String,
+    uid: u32,
+    /// What the closing line adds about updates.
+    after: &'static str,
+}
+
+/// How a list grant is confirmed.
+enum Confirm {
+    /// Typed back on the terminal, or `--fingerprint` (16 or more characters).
+    Fingerprint(Option<String>),
+    /// Already bound (a package grant for the installed version the caller
+    /// named, after the system's password prompt).
+    Bound,
+}
+
+/// Checks the scan results of `files`, shows the list, confirms it and
+/// grants each file still as it was read.
+async fn grant_listed(
+    store: TrustStore,
+    files: Vec<FolderFile>,
+    trusted: u64,
+    g: &Listed,
+    confirm: Confirm,
+) -> Result<()> {
+    let uid = g.uid;
     let flagged: Vec<&FolderFile> = files.iter().filter(|f| f.scan == Some(ScanOutcome::Detected)).collect();
     if !flagged.is_empty() {
         for f in flagged.iter().take(5) {
             println!("  flagged: {}", prx_sd_tui::terminal_safe_path(&f.path));
         }
         bail!(
-            "the malware scanner flags {} file(s) of this folder; nothing was granted",
-            flagged.len()
+            "the malware scanner flags {} file(s) of this {}; nothing was granted",
+            flagged.len(),
+            g.what
         );
     }
     let unscanned = files.iter().filter(|f| f.scan == Some(ScanOutcome::Incomplete)).count();
@@ -708,7 +753,7 @@ async fn run_allow_folder(
     if files.len() > 10 {
         println!("  ... and {} more", files.len() - 10);
     }
-    let fp = folder_fingerprint(dir, &files);
+    let fp = folder_fingerprint(&g.base, &files);
     println!(
         "  program files: {} ({} MiB), {trusted} already trusted",
         files.len(),
@@ -716,20 +761,22 @@ async fn run_allow_folder(
     );
     println!("  fingerprint: {fp}");
     println!("  grant for:   {whom}");
-    let ok = if let Some(f) = fingerprint {
-        confirms(&f, &fp, 16)
-    } else {
-        println!("Type the first 8 characters of the fingerprint to allow all of them (anything else cancels):");
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .context("cannot read the answer")?;
-        confirms(&line, &fp, 8)
+    let ok = match confirm {
+        Confirm::Bound => true,
+        Confirm::Fingerprint(Some(f)) => confirms(&f, &fp, 16),
+        Confirm::Fingerprint(None) => {
+            println!("Type the first 8 characters of the fingerprint to allow all of them (anything else cancels):");
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .context("cannot read the answer")?;
+            confirms(&line, &fp, 8)
+        }
     };
     if !ok {
         bail!("the fingerprint did not match; nothing was granted");
     }
-    let reason = reason.unwrap_or_else(|| format!("folder {shown} allowed by root with sd trust allow"));
+    let reason = g.reason.clone();
     let (granted, changed) = tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
         let table = store.fs_table()?;
         let index = TrustIndex::new(&store, ActiveAllowlist::default());
@@ -763,14 +810,186 @@ async fn run_allow_folder(
     .await
     .context("allow stopped unexpectedly")??;
     println!(
-        "{shown}: {granted} program files allowed for {whom}{}. Default protection treats them as trusted within a minute, and the application's own updates inside the folder stay trusted.",
+        "{}: {granted} program files allowed for {whom}{}. Default protection treats them as trusted within a minute, and {}.",
+        g.shown,
         if changed > 0 {
             format!(" ({changed} changed since they were read and were left out)")
         } else {
             String::new()
-        }
+        },
+        g.after
     );
     Ok(())
+}
+
+/// Package names of dpkg, rpm, pacman and apk: letters, digits and `+-._@`.
+fn package_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "+-._@".contains(c))
+}
+
+/// The installed version and files of rpm package `name`, from rpm itself.
+#[cfg(unix)]
+fn rpm_package_files(name: &str) -> Option<(String, Vec<PathBuf>)> {
+    let rpm = ["/usr/bin/rpm", "/bin/rpm"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())?;
+    let run = |args: &[&str]| {
+        std::process::Command::new(rpm)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let version = run(&["-q", "--qf", "%{VERSION}-%{RELEASE}", "--", name])?;
+    let files = run(&["-ql", "--", name])?
+        .lines()
+        .filter(|l| l.starts_with('/'))
+        .map(PathBuf::from)
+        .collect();
+    Some((version, files))
+}
+
+/// The code files among `paths` not yet trusted for `uid`.
+#[cfg(unix)]
+fn listed_files(
+    store: &TrustStore,
+    paths: &[PathBuf],
+    uid: u32,
+    engine: Option<&ScanEngine>,
+) -> Result<(Vec<FolderFile>, u64)> {
+    let table = store.fs_table()?;
+    let index = TrustIndex::new(store, ActiveAllowlist::default());
+    let sets = effective_sets();
+    let mut out = Vec::new();
+    let mut trusted = 0u64;
+    for path in paths {
+        let Some((file, bits)) = crate::commands::b0::images::code_file(path, &sets) else {
+            continue;
+        };
+        if out.len() >= FOLDER_MAX {
+            bail!("more than {FOLDER_MAX} program files");
+        }
+        let Ok(id) = table.identity(&file) else { continue };
+        if index.classify(&id, uid).is_ok_and(|c| c.class.is_trusted()) {
+            trusted += 1;
+            continue;
+        }
+        let sha = sha256_of(&file).with_context(|| prx_sd_tui::terminal_safe_path(path))?;
+        out.push(FolderFile {
+            path: path.clone(),
+            id,
+            sha,
+            bits,
+            size: file.metadata().map_or(0, |m| m.len()),
+            scan: engine.map(|e| scan_descriptor(e, &file, path, ALLOW_SCAN_MAX)),
+        });
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((out, trusted))
+}
+
+#[cfg(not(unix))]
+fn listed_files(
+    _store: &TrustStore,
+    _paths: &[PathBuf],
+    _uid: u32,
+    _engine: Option<&ScanEngine>,
+) -> Result<(Vec<FolderFile>, u64)> {
+    bail!("allowing a package needs Linux")
+}
+
+#[cfg(not(unix))]
+fn rpm_package_files(_name: &str) -> Option<(String, Vec<PathBuf>)> {
+    None
+}
+
+/// `sd trust allow --package <NAME>` (root): every program file of one
+/// installed package at once (a browser or an editor installed from a
+/// downloaded .deb or .rpm, whose files are never package-verified), with
+/// the same scan and binding as a folder grant. Confirmed by the list's
+/// fingerprint, or, without a terminal, by `--package-version` naming the
+/// installed version (the button of a protection notice, after the
+/// system's password prompt).
+pub async fn run_allow_package(
+    data_dir: &Path,
+    name: &str,
+    version: Option<String>,
+    reason: Option<String>,
+    target: GrantFor,
+    fingerprint: Option<String>,
+) -> Result<()> {
+    if !is_root(data_dir)? {
+        bail!("granting trust needs root: run `sudo sd trust allow --package <NAME>`");
+    }
+    if !package_name_ok(name) {
+        bail!(
+            "not a package name: {}",
+            prx_sd_tui::terminal_safe_path(Path::new(name))
+        );
+    }
+    let uid = grant_uid(target, std::env::var("SUDO_UID").ok().as_deref())?;
+    let confirm = match (&version, fingerprint) {
+        (Some(_), None) => Confirm::Bound,
+        (_, f @ Some(_)) => Confirm::Fingerprint(f),
+        (None, None) if std::io::IsTerminal::is_terminal(&std::io::stdin()) => Confirm::Fingerprint(None),
+        (None, None) => {
+            bail!("no terminal to confirm on: pass --fingerprint, or --package-version with the installed version")
+        }
+    };
+    let found = prx_sd_trust::pkgdb::package_files(Path::new("/"), name)
+        .map(|(m, v, f)| (m.as_str().to_owned(), v, f))
+        .or_else(|| rpm_package_files(name).map(|(v, f)| ("rpm".to_owned(), v, f)));
+    let Some((manager, installed, paths)) = found else {
+        bail!(
+            "no installed package is named {}",
+            prx_sd_tui::terminal_safe_path(Path::new(name))
+        );
+    };
+    if let Some(v) = &version
+        && *v != installed
+    {
+        bail!(
+            "{} is installed at version {}, not {}; nothing was granted",
+            prx_sd_tui::terminal_safe_path(Path::new(name)),
+            prx_sd_tui::terminal_safe_path(Path::new(&installed)),
+            prx_sd_tui::terminal_safe_path(Path::new(v))
+        );
+    }
+    let store_path = store_dir(data_dir);
+    if !store_path.is_dir() {
+        bail!("no trust index yet: start the protection service, or run `sd trust baseline`");
+    }
+    let shown = format!(
+        "package {} {} ({manager})",
+        prx_sd_tui::terminal_safe_path(Path::new(name)),
+        prx_sd_tui::terminal_safe_path(Path::new(&installed))
+    );
+    println!("{}", shown.bold());
+    let engine = allow_engine(data_dir).await;
+    println!("Reading the program files of the package...");
+    let (store, files, trusted) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let store = TrustStore::open(&store_path).context("cannot open the trust store")?;
+        let (files, trusted) = listed_files(&store, &paths, uid, engine.as_deref())?;
+        Ok((store, files, trusted))
+    })
+    .await
+    .context("allow stopped unexpectedly")??;
+    let reason = reason.unwrap_or_else(|| format!("{shown} allowed by root with sd trust allow --package"));
+    let grant = Listed {
+        what: "package",
+        base: PathBuf::from("/"),
+        shown,
+        reason,
+        uid,
+        after: "a new version of the package is trusted only once it comes from a signed repository or is allowed again",
+    };
+    grant_listed(store, files, trusted, &grant, confirm).await
 }
 
 /// `sd trust revoke <path>`: removes the caller's grant and remembered
@@ -899,5 +1118,17 @@ mod tests {
         assert_eq!(parse_class("package-verified"), Ok(TrustClassView::PackageVerified));
         assert_eq!(parse_class("user_allowed"), Ok(TrustClassView::UserAllowed));
         assert!(parse_class("trusted").is_err());
+    }
+
+    /// A package name reaches rpm's command line: only the characters
+    /// package names use, never an option.
+    #[test]
+    fn package_names_are_plain() {
+        for ok in ["google-chrome-stable", "code", "libstdc++6", "zoom_x86_64", "python3.12", "pkg@1"] {
+            assert!(package_name_ok(ok), "{ok}");
+        }
+        for bad in ["", "-qa", "a b", "x;rm", "a/b", "../x", "x\n"] {
+            assert!(!package_name_ok(bad), "{bad:?}");
+        }
     }
 }
