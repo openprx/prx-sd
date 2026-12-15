@@ -43,6 +43,8 @@ pub mod sets;
 #[cfg(unix)]
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod setview;
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+mod successor;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod sync;
 #[cfg(all(target_os = "linux", feature = "ebpf"))]

@@ -68,6 +68,11 @@ pub enum Origin {
         baseline_id: u32,
     },
     Unknown,
+    /// Written inside its own folder by the updater of an application
+    /// installed in a home ([`crate::selfupdate`]).
+    SelfUpdate {
+        updater_exe: Sha256,
+    },
 }
 
 /// Risky entitlements of a Developer ID signature (bit set).
@@ -202,6 +207,9 @@ pub enum TrustReason {
     /// The byte-compiled module of a verified package source, its header
     /// naming that source's time and size (audit L2E MF-9).
     PackageBytecode,
+    /// Written by a trusted application's own updater inside the
+    /// application's folder ([`crate::selfupdate`]).
+    SelfUpdate,
 }
 
 impl TrustReason {
@@ -219,6 +227,7 @@ impl TrustReason {
             Self::BaselineDetected => "detected by the baseline scan",
             Self::Revoked => "trust revoked",
             Self::PackageBytecode => "byte-compiled module of a verified package file",
+            Self::SelfUpdate => "written by the application's own updater inside its folder",
         }
     }
 }

@@ -238,7 +238,7 @@ impl Drop for Running {
 
 /// The kernel's write generations, for the baseline and the re-import.
 #[derive(Clone)]
-struct KernelWriteGen(TaintMaps);
+pub(super) struct KernelWriteGen(pub(super) TaintMaps);
 
 impl std::fmt::Debug for KernelWriteGen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

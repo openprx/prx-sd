@@ -83,6 +83,8 @@ pub enum OriginView {
         baseline_id: u32,
     },
     Unknown,
+    /// Written inside its folder by a trusted application's own updater.
+    SelfUpdate,
 }
 
 impl From<&Origin> for OriginView {
@@ -112,6 +114,7 @@ impl From<&Origin> for OriginView {
             Origin::Baseline { baseline_id } => Self::Baseline {
                 baseline_id: *baseline_id,
             },
+            Origin::SelfUpdate { .. } => Self::SelfUpdate,
             _ => Self::Unknown,
         }
     }
@@ -125,7 +128,7 @@ const fn reason_code(reason: TrustReason) -> &'static str {
         TrustReason::PackageScript => "package_script",
         TrustReason::Notarized => "notarized",
         TrustReason::SignedAllowlist => "signed_allowlist",
-        TrustReason::Learned => "learned",
+        TrustReason::Learned | TrustReason::SelfUpdate => "learned",
         TrustReason::UserAllowed => "user_allowed",
         TrustReason::Modified => "modified",
         TrustReason::BaselineDetected => "baseline_detected",

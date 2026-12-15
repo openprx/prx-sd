@@ -248,7 +248,7 @@ pub fn flatpak_deployments_in(base: &Path) -> Vec<PathBuf> {
 /// Whether every directory from `base` down to `dir` belongs to `owner` and
 /// is writable by nobody else.
 #[cfg(unix)]
-fn owned_chain(base: &Path, dir: &Path, owner: u32) -> bool {
+pub(crate) fn owned_chain(base: &Path, dir: &Path, owner: u32) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let Ok(rest) = dir.strip_prefix(base) else {
         return false;

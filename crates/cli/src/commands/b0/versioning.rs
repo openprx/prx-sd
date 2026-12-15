@@ -71,10 +71,12 @@ use prx_sd_trust::tuning::{COMPILED_RULE_M, RuleM};
 
 use super::component::{B0Component, StopKind};
 use super::linux::B0Context;
+use super::linux::KernelWriteGen;
 use super::model::{self, ComponentReport, CoreRule};
 use super::notices::{self, Notice};
 use super::rule_m::{self, Windows};
 use super::setview::{self, SetsView, Snapshots, set_mounts};
+use super::successor::Successors;
 use super::versions::{self, Facts, Kind, Location, Record, Store};
 
 /// Pool threads that take the copies.
@@ -162,6 +164,8 @@ struct State {
     gov_held: Mutex<HashMap<(u64, u64), Instant>>,
     /// Checks of reported governed writes still to run.
     held_checks: Mutex<Vec<HeldCheck>>,
+    /// New code of self-updating applications in the homes.
+    successors: Option<Arc<Successors>>,
 }
 
 /// One check of a persistence member after a governed write was reported.
@@ -789,6 +793,11 @@ impl State {
     // ── V1: the held write-open ────────────────────────────────────────────
 
     fn version_open(&self, open: &HeldOpen) -> Result<OpenAnswer> {
+        if let Some(s) = &self.successors
+            && let Ok(md) = open.file.metadata()
+        {
+            s.before_open(&md);
+        }
         let Some(tree) = self.tree_of(open.pid) else {
             self.snapshot(open);
             return Ok(OpenAnswer::Allow);
@@ -899,6 +908,11 @@ impl State {
             return;
         }
         let tree = self.tree_of(c.pid);
+        if tree.is_none()
+            && let Some(s) = &self.successors
+        {
+            s.on_change(&c);
+        }
         match c.kind {
             ChangeKind::Attrib => {
                 if tree.is_some()
@@ -1198,6 +1212,10 @@ impl State {
         }
         if !md.is_file() {
             return Some(OpenAnswer::AllowIgnore);
+        }
+        if self.successors.as_ref().is_some_and(|s| s.waiting(&md)) {
+            // New code of a self-updating application: learned first.
+            return None;
         }
         let Some(path) = fd_path(&open.file) else {
             return Some(OpenAnswer::Allow);
@@ -1677,6 +1695,15 @@ impl B0Component<B0Context> for VersioningComponent {
             .map(|h| ctx.root.join(h.trim_start_matches('/')))
             .filter(|h| h.is_dir())
             .collect();
+        let maps = ctx.runtime.maps().clone();
+        let (successors, bell) = Successors::new(
+            Arc::clone(&ctx.store),
+            Arc::clone(&ctx.table),
+            maps.clone(),
+            Arc::new(KernelWriteGen(maps)),
+            ctx.grammar.clone(),
+            &homes,
+        );
         let state = Arc::new(State {
             maps: ctx.runtime.maps().clone(),
             homes,
@@ -1702,6 +1729,7 @@ impl B0Component<B0Context> for VersioningComponent {
             fresh: Mutex::new(HashMap::new()),
             gov_held: Mutex::new(HashMap::new()),
             held_checks: Mutex::new(Vec::new()),
+            successors: Some(Arc::clone(&successors)),
         });
         let perm = PermGroup::start(Arc::new(Policy(Arc::clone(&state))), COPY_WORKERS)?;
         let (notify, changes) = NotifyGroup::start()?;
@@ -1710,6 +1738,13 @@ impl B0Component<B0Context> for VersioningComponent {
         self.state = Some(Arc::clone(&state));
         self.take_set_plan(ctx);
 
+        let s = Arc::clone(&state);
+        self.threads.push(
+            std::thread::Builder::new()
+                .name("b0-selfupdate".into())
+                .spawn(move || successors.run(&bell, &s.running))
+                .context("spawn the self-update thread")?,
+        );
         let s = Arc::clone(&state);
         self.threads.push(
             std::thread::Builder::new()
