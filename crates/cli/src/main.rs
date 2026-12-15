@@ -640,17 +640,40 @@ const PACKAGED_DATA_DIR: &str = "/etc/prx-sd";
 /// then act on the store the service uses, not on root's own.
 #[cfg(target_os = "linux")]
 fn packaged_data_dir() -> Option<PathBuf> {
+    (prx_sd_safefs::fsat::effective_uid() == 0 && packaged_dir_present()).then(|| PathBuf::from(PACKAGED_DATA_DIR))
+}
+
+/// Whether the packages installed the service's data directory (root-owned,
+/// writable by nobody else).
+#[cfg(target_os = "linux")]
+fn packaged_dir_present() -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    if prx_sd_safefs::fsat::effective_uid() != 0 {
-        return None;
-    }
-    let md = std::fs::symlink_metadata(PACKAGED_DATA_DIR).ok()?;
-    (md.is_dir() && md.uid() == 0 && md.mode() & 0o022 == 0).then(|| PathBuf::from(PACKAGED_DATA_DIR))
+    std::fs::symlink_metadata(PACKAGED_DATA_DIR).is_ok_and(|md| md.is_dir() && md.uid() == 0 && md.mode() & 0o022 == 0)
 }
 
 #[cfg(not(target_os = "linux"))]
 const fn packaged_data_dir() -> Option<PathBuf> {
     None
+}
+
+/// Refuses a trust query or change of a user other than root, without
+/// `--data-dir`, while the packaged service is installed: protection uses
+/// the service's records, which only root can read, so an answer from the
+/// user's own `~/.prx-sd` would be wrong.
+#[cfg(target_os = "linux")]
+fn service_records_only(explicit_dir: bool, command: &str) -> Result<()> {
+    if explicit_dir || prx_sd_safefs::fsat::effective_uid() == 0 || !packaged_dir_present() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "default protection keeps its trust records in {PACKAGED_DATA_DIR}, which only root can read: run `sudo sd trust {command}`"
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+#[expect(clippy::unnecessary_wraps, reason = "the Linux version refuses")]
+const fn service_records_only(_explicit_dir: bool, _command: &str) -> Result<()> {
+    Ok(())
 }
 
 /// Create the data directory and run first-time initialization if it is
@@ -713,6 +736,7 @@ async fn main() -> Result<()> {
     }
 
     let data_dir = cli.data_dir_path();
+    let explicit_dir = cli.data_dir.is_some();
     // `sd tui` prepares the data directory itself, after its terminal checks
     // and never with `--read-only`.
     if !matches!(cli.command, Commands::Tui { .. }) {
@@ -779,8 +803,14 @@ async fn main() -> Result<()> {
         Commands::Quarantine { action } => commands::quarantine::run(action, &data_dir),
         Commands::Trust { action } => match action {
             TrustAction::Baseline { json } => commands::trust::run_baseline(&data_dir, json).await,
-            TrustAction::Explain { path, json } => commands::trust::run_explain(&data_dir, &path, json).await,
-            TrustAction::List { class, limit, json } => commands::trust::run_list(&data_dir, class, limit, json).await,
+            TrustAction::Explain { path, json } => {
+                service_records_only(explicit_dir, "explain <PATH>")?;
+                commands::trust::run_explain(&data_dir, &path, json).await
+            }
+            TrustAction::List { class, limit, json } => {
+                service_records_only(explicit_dir, "list")?;
+                commands::trust::run_list(&data_dir, class, limit, json).await
+            }
             TrustAction::Allow {
                 path,
                 package,
@@ -819,7 +849,10 @@ async fn main() -> Result<()> {
                     (None, None) => Err(anyhow::anyhow!("name a program, a folder, or --package")),
                 }
             }
-            TrustAction::Revoke { path } => commands::trust::run_revoke(&data_dir, &path).await,
+            TrustAction::Revoke { path } => {
+                service_records_only(explicit_dir, "revoke <PATH>")?;
+                commands::trust::run_revoke(&data_dir, &path).await
+            }
         },
         Commands::ShellHook { .. } => Ok(()),
         #[cfg(unix)]

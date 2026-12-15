@@ -474,6 +474,8 @@ sd trust revoke <PATH>
 | `allow --package <NAME>` | Trust every program file of one installed package at once (root): a browser, editor or meeting app installed from a downloaded `.deb` or `.rpm`, whose files are never `package-verified` and so run under default protection until allowed. The package's files come from dpkg, rpm, pacman or apk; each program file is scanned and the grant is refused when the scanner flags any of them; the list is shown with one fingerprint over it, typed back (8 characters) or given with `--fingerprint` (16 or more). Without a terminal, `--package-version` with the installed version confirms it instead (the button of a protection notice uses this after the system's password prompt); another installed version is refused. Each grant is bound to its file as read: a new version of the package is trusted once it comes from a signed repository, or after it is allowed again |
 | `revoke <PATH>` | Remove your grant and remembered prompt answers for the file's identity; root removes those of every user |
 
+With the protection service installed from the packages, its trust records are in `/etc/prx-sd`, which only root can read: `explain`, `list` and `revoke` run by another user without `--data-dir` say so and name the `sudo` command, instead of answering from that user's own `~/.prx-sd`, which protection does not use.
+
 Trust classes:
 
 | Class | Meaning |
