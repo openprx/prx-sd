@@ -76,6 +76,8 @@ struct Fake {
     capture_delay: Duration,
     /// A capture that blocks this long (real time).
     capture_block: Option<(u32, Duration)>,
+    /// Members that run a script (handle: pid + 1000).
+    script_members: Vec<u32>,
     /// Real time `cgroup.kill` was written.
     kill_real: Option<Instant>,
 }
@@ -104,6 +106,7 @@ impl Fake {
             killed: Arc::new(AtomicBool::new(false)),
             capture_delay: Duration::ZERO,
             capture_block: None,
+            script_members: Vec::new(),
             kill_real: None,
         }
     }
@@ -179,6 +182,7 @@ struct FakeCapture {
     killed: Arc<AtomicBool>,
     delay: Duration,
     block: Option<(u32, Duration)>,
+    scripts: Vec<u32>,
 }
 
 impl ExeCapture for FakeCapture {
@@ -199,6 +203,9 @@ impl ExeCapture for FakeCapture {
         }
         std::thread::sleep(self.delay);
         (!self.killed.load(Ordering::SeqCst)).then_some(m.tgid)
+    }
+    fn capture_script(&mut self, m: &TreeMember) -> Option<u32> {
+        (self.scripts.contains(&m.tgid) && !self.killed.load(Ordering::SeqCst)).then_some(m.tgid + 1000)
     }
 }
 
@@ -355,6 +362,7 @@ impl StopOps for Fake {
             killed: Arc::clone(&self.killed),
             delay: self.capture_delay,
             block: self.capture_block,
+            scripts: self.script_members.clone(),
         }
     }
 
@@ -594,6 +602,23 @@ fn stop_marks_freezes_then_kills_and_always_sweeps() {
     // The executables were captured on the side.
     let exes: Vec<Option<u32>> = rep.members.iter().map(|m| m.exe).collect();
     assert_eq!(exes, [Some(10), Some(11)]);
+}
+
+/// An interpreter member's script is taken with its executable, before the
+/// kill; a member that runs no script has none.
+#[test]
+fn scripts_of_interpreter_members_are_captured_before_the_kill() {
+    let mut f = Fake::new();
+    f.add(10, 100, CG);
+    f.add(11, 200, CG);
+    f.add(12, 300, CG);
+    f.exe_names.insert(11, "/usr/bin/python3".into());
+    f.exe_names.insert(12, "/usr/bin/python3".into());
+    f.script_members = vec![11, 12];
+    let rep = run(&mut f);
+    assert!(rep.gone(), "{rep:?}");
+    let got: Vec<(Option<u32>, Option<u32>)> = rep.members.iter().map(|m| (m.exe, m.script)).collect();
+    assert_eq!(got, [(Some(10), None), (Some(11), Some(1011)), (Some(12), Some(1012))]);
 }
 
 #[test]

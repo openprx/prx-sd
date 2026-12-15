@@ -1279,11 +1279,17 @@ impl B0Component<B0Context> for StopComponent {
             }
         };
         let (reports_tx, reports_rx) = mpsc::channel();
+        // The script an interpreter member runs is captured with the
+        // executables, so a stopped script can be quarantined (rule M).
+        let scripts = ctx.grammar.clone().map(|g| -> prx_sd_realtime::stop::ScriptOf {
+            Arc::new(move |tgid| super::sendprompt::operand_file(&g, tgid))
+        });
         let (worker, handle) = spawn_stop_worker(
             ctx.runtime.maps().clone(),
             refusals,
             ctx.cgroup.clone(),
             stop_config(&ctx.decision),
+            scripts,
             move |r: prx_sd_realtime::stop::StopReport<std::os::fd::OwnedFd>| {
                 log_stop(&r);
                 let _ = reports_tx.send(r);

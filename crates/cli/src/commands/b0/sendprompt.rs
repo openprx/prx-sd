@@ -211,15 +211,7 @@ fn identify_root(store: &TrustStore, table: &FsTable, ev: &TaintEvent) -> Option
 /// For the notice only: the grant it offers is bound to what the agent
 /// reads when the user asks for it.
 fn script_of(grammar: &GrammarTable, store: &TrustStore, table: &FsTable, tgid: u32, uid: u32) -> Option<PathBuf> {
-    let exe = std::fs::read_link(format!("/proc/{tgid}/exe")).ok()?;
-    let g = grammar.grammar_for_name(exe.file_name()?.to_str()?)?;
-    let area = std::fs::read(format!("/proc/{tgid}/cmdline")).ok()?;
-    let op = PathBuf::from(OsString::from_vec(grammar.parse(g, &area).operand?));
-    let path = if op.is_absolute() {
-        op
-    } else {
-        std::fs::read_link(format!("/proc/{tgid}/cwd")).ok()?.join(op)
-    };
+    let path = operand_file(grammar, tgid)?;
     let file = File::open(&path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -229,6 +221,24 @@ fn script_of(grammar: &GrammarTable, store: &TrustStore, table: &FsTable, tgid: 
         .classify(&id, uid)
         .ok()?;
     (!class.class.is_trusted()).then_some(path)
+}
+
+/// The script file the interpreter process `tgid` runs: its operand by the
+/// interpreter's grammar, resolved against its working directory, links
+/// followed; `None` for inline code, standard input, a module, or anything
+/// that is not a regular file.
+pub(super) fn operand_file(grammar: &GrammarTable, tgid: u32) -> Option<PathBuf> {
+    let exe = std::fs::read_link(format!("/proc/{tgid}/exe")).ok()?;
+    let g = grammar.grammar_for_name(exe.file_name()?.to_str()?)?;
+    let area = std::fs::read(format!("/proc/{tgid}/cmdline")).ok()?;
+    let op = PathBuf::from(OsString::from_vec(grammar.parse(g, &area).operand?));
+    let path = if op.is_absolute() {
+        op
+    } else {
+        std::fs::read_link(format!("/proc/{tgid}/cwd")).ok()?.join(op)
+    };
+    let path = std::fs::canonicalize(path).ok()?;
+    std::fs::metadata(&path).ok()?.is_file().then_some(path)
 }
 
 /// What the P1 thread is told, in arrival order.

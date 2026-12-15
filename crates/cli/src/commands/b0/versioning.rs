@@ -1181,17 +1181,23 @@ impl State {
             Err(e) => tracing::error!(tree, "rule M: restore failed: {e:#}"),
         }
         let mut seen = HashSet::new();
-        for m in &r.members {
-            let Some(exe) = &m.exe else { continue };
-            let Ok(path) = std::fs::read_link(format!("/proc/self/fd/{}", exe.as_raw_fd())) else {
+        // Each member's executable and, for an interpreter, the script it ran.
+        let files = r.members.iter().flat_map(|m| {
+            [m.exe.as_ref(), m.script.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(move |f| (m, f))
+        });
+        for (m, file) in files {
+            let Ok(path) = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) else {
                 continue;
             };
-            let Ok(md) = std::fs::metadata(format!("/proc/self/fd/{}", exe.as_raw_fd())) else {
+            let Ok(md) = std::fs::metadata(format!("/proc/self/fd/{}", file.as_raw_fd())) else {
                 continue;
             };
             // Only programs among the user's files: an interpreter or a
             // system program the tree ran is left alone.
-            if !versions::in_scope(&path, &self.homes) || !seen.insert((md.dev(), md.ino())) {
+            if !md.is_file() || !versions::in_scope(&path, &self.homes) || !seen.insert((md.dev(), md.ino())) {
                 continue;
             }
             follow.tree_stopped(&path, "B0.RuleM.MassDestruction", m.member.tgid, tree, true);
@@ -1359,11 +1365,13 @@ pub(super) fn stop_uids(r: &StopReport<OwnedFd>) -> Vec<u32> {
     uids
 }
 
-/// The program of a stopped tree: the first member's executable.
+/// The program of a stopped tree: the first member's script when it ran
+/// one (a script the user can recognise, not its interpreter), else its
+/// executable.
 pub(super) fn stop_program(r: &StopReport<OwnedFd>) -> Option<PathBuf> {
     r.members
         .iter()
-        .filter_map(|m| m.exe.as_ref())
+        .filter_map(|m| m.script.as_ref().or(m.exe.as_ref()))
         .find_map(|e| std::fs::read_link(format!("/proc/self/fd/{}", e.as_raw_fd())).ok())
 }
 

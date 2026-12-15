@@ -614,12 +614,15 @@ impl StoppingMarker for TaintTreeSource {
 ///
 /// `layout` is the tree placer's layout (so a test scope applies to both); `refusals` is
 /// [`StopRuntime::kernel_refusals`] ([`KernelRefusals::Absent`] when the stop
-/// unit did not load). Every finished stop goes to `follow_up` (B0-L5).
+/// unit did not load). `scripts` finds the script file of an interpreter
+/// member, captured with the executables. Every finished stop goes to
+/// `follow_up` (B0-L5).
 pub fn spawn_stop_worker<F>(
     maps: TaintMaps,
     refusals: KernelRefusals,
     layout: CgroupLayout,
     cfg: StopConfig,
+    scripts: Option<crate::stop::ScriptOf>,
     follow_up: F,
 ) -> std::io::Result<(StopWorker, StopHandle)>
 where
@@ -627,7 +630,12 @@ where
 {
     let source = TaintTreeSource::new(maps, refusals);
     let marker: Arc<dyn StoppingMarker> = Arc::new(source.clone());
-    StopWorker::spawn(ProcStopOps::new(source, layout), cfg, marker, follow_up)
+    StopWorker::spawn(
+        ProcStopOps::new(source, layout).with_scripts(scripts),
+        cfg,
+        marker,
+        follow_up,
+    )
 }
 
 #[cfg(test)]

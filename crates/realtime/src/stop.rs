@@ -433,12 +433,24 @@ pub trait ExeCapture: Send + 'static {
     fn exe_name(&mut self, m: &TreeMember) -> Option<String>;
     /// A handle on the executable of the process `m` names, if it still runs.
     fn capture(&mut self, m: &TreeMember) -> Option<Self::Exe>;
+    /// A handle on the script an interpreter member runs (its operand file),
+    /// taken while the member is held like its executable; `None` when the
+    /// member runs no script or the capture cannot tell.
+    fn capture_script(&mut self, _m: &TreeMember) -> Option<Self::Exe> {
+        None
+    }
 }
+
+/// The script file of the interpreter process a thread-group id names, read
+/// from its argument area (the interpreter grammars are the caller's).
+pub type ScriptOf = Arc<dyn Fn(u32) -> Option<PathBuf> + Send + Sync>;
 
 /// What the capture thread sends.
 enum CaptureMsg<E> {
     /// A handle on a member's executable.
     Exe((u32, u64), E),
+    /// A handle on the script a member runs.
+    Script((u32, u64), E),
     /// The root and one member of each executable are done.
     FirstPassDone,
 }
@@ -460,7 +472,7 @@ fn capture_all<C: ExeCapture>(cap: &mut C, mut list: Vec<TreeMember>, tx: &mpsc:
             continue;
         };
         taken.insert(name);
-        if tx.send(CaptureMsg::Exe(m.key(), e)).is_err() {
+        if tx.send(CaptureMsg::Exe(m.key(), e)).is_err() || !send_script(cap, &m, tx) {
             return;
         }
     }
@@ -469,11 +481,17 @@ fn capture_all<C: ExeCapture>(cap: &mut C, mut list: Vec<TreeMember>, tx: &mpsc:
     }
     for m in later {
         if let Some(e) = cap.capture(&m)
-            && tx.send(CaptureMsg::Exe(m.key(), e)).is_err()
+            && (tx.send(CaptureMsg::Exe(m.key(), e)).is_err() || !send_script(cap, &m, tx))
         {
             return;
         }
     }
+}
+
+/// Captures and sends the script of `m`, if any; false when the receiver is gone.
+fn send_script<C: ExeCapture>(cap: &mut C, m: &TreeMember, tx: &mpsc::Sender<CaptureMsg<C::Exe>>) -> bool {
+    cap.capture_script(m)
+        .is_none_or(|s| tx.send(CaptureMsg::Script(m.key(), s)).is_ok())
 }
 
 /// The kernel, cgroupfs and process operations of the stop.
@@ -601,6 +619,8 @@ pub struct StoppedMember<E> {
     /// Its executable (`None` when it had exited before the capture got to
     /// it, the capture failed, or the member was first seen after the freeze).
     pub exe: Option<E>,
+    /// The script it ran, when it was an interpreter running a script file.
+    pub script: Option<E>,
 }
 
 /// Durations after `t0`.
@@ -687,7 +707,11 @@ impl<E> StopReport<E> {
     fn note(&mut self, seen: &mut HashSet<(u32, u64)>, members: &[TreeMember]) {
         for m in members {
             if seen.insert(m.key()) {
-                self.members.push(StoppedMember { member: *m, exe: None });
+                self.members.push(StoppedMember {
+                    member: *m,
+                    exe: None,
+                    script: None,
+                });
             }
         }
     }
@@ -964,6 +988,11 @@ impl<O: StopOps> Run<'_, O> {
                 Ok(CaptureMsg::Exe(key, exe)) => {
                     if let Some(slot) = self.report.members.iter_mut().find(|s| s.member.key() == key) {
                         slot.exe = Some(exe);
+                    }
+                }
+                Ok(CaptureMsg::Script(key, script)) => {
+                    if let Some(slot) = self.report.members.iter_mut().find(|s| s.member.key() == key) {
+                        slot.script = Some(script);
                     }
                 }
                 Ok(CaptureMsg::FirstPassDone) => {
@@ -1424,6 +1453,7 @@ pub trait TreeSource: Send + Sync {
 pub struct ProcStopOps<S> {
     source: S,
     layout: crate::cgroup::CgroupLayout,
+    script: Option<ScriptOf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1431,7 +1461,19 @@ impl<S: TreeSource> ProcStopOps<S> {
     /// Operations over `source`, with tree cgroups under `layout` (the
     /// placer's layout, so a test scope applies to both).
     pub const fn new(source: S, layout: crate::cgroup::CgroupLayout) -> Self {
-        Self { source, layout }
+        Self {
+            source,
+            layout,
+            script: None,
+        }
+    }
+
+    /// The capture also takes the script file of each interpreter member
+    /// `script` names.
+    #[must_use]
+    pub fn with_scripts(mut self, script: Option<ScriptOf>) -> Self {
+        self.script = script;
+        self
     }
 
     /// The source.
@@ -1488,8 +1530,23 @@ fn thread_tracer(tgid: u32, thread: u32) -> Option<u32> {
 /// taken while a pidfd holds the process and checked against its start time
 /// afterwards.
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ProcExeCapture;
+#[derive(Clone, Default)]
+pub struct ProcExeCapture {
+    script: Option<ScriptOf>,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcExeCapture {
+    /// Whether `m` still names the process that started at its start time
+    /// and has not exited, after a handle was taken.
+    fn still(m: &TreeMember, p: &prx_sd_remediation::linux::ProcessRef) -> bool {
+        let Some(ticks) = prx_sd_remediation::linux::start_ticks(m.tgid) else {
+            return false;
+        };
+        let expected = prx_sd_remediation::linux::ExpectedStart::BootNs(m.start_boottime);
+        expected.matches(ticks, prx_sd_remediation::linux::ticks_per_second()) && !p.has_exited().unwrap_or(true)
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl ExeCapture for ProcExeCapture {
@@ -1514,12 +1571,22 @@ impl ExeCapture for ProcExeCapture {
             .open(format!("/proc/{}/exe", m.tgid))
             .ok()?;
         // Still the same process after the open (the pid was not reused meanwhile).
-        let ticks = prx_sd_remediation::linux::start_ticks(m.tgid)?;
-        let expected = prx_sd_remediation::linux::ExpectedStart::BootNs(m.start_boottime);
-        if !expected.matches(ticks, prx_sd_remediation::linux::ticks_per_second()) || p.has_exited().unwrap_or(true) {
-            return None;
-        }
-        Some(std::os::fd::OwnedFd::from(f))
+        Self::still(m, &p).then(|| std::os::fd::OwnedFd::from(f))
+    }
+
+    fn capture_script(&mut self, m: &TreeMember) -> Option<Self::Exe> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let script = self.script.as_ref()?;
+        let p = open_member(m).ok()??;
+        let path = script(m.tgid)?;
+        // O_PATH without following a last-component link: a link put in the
+        // script's place yields the link, which is never quarantined.
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?;
+        Self::still(m, &p).then(|| std::os::fd::OwnedFd::from(f))
     }
 }
 
@@ -1642,7 +1709,9 @@ impl<S: TreeSource> StopOps for ProcStopOps<S> {
     }
 
     fn capturer(&self) -> ProcExeCapture {
-        ProcExeCapture
+        ProcExeCapture {
+            script: self.script.clone(),
+        }
     }
 
     fn kernel_refusals(&self) -> KernelRefusals {
