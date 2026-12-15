@@ -25,12 +25,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// The source files of the objects that pin under `v<L>/maps`.
-const SOURCES: [&str; 6] = [
+const SOURCES: [&str; 7] = [
     "taint.bpf.c",
     "entry.bpf.h",
     "memory.bpf.c",
     "selfprot.bpf.c",
     "sets.bpf.h",
+    "origin.bpf.h",
     "net.bpf.c",
 ];
 

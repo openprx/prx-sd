@@ -37,6 +37,7 @@ pub mod memory;
 pub mod monitor;
 pub mod net;
 pub mod notify_fallback;
+pub mod origin_capture;
 pub mod protected_dirs;
 pub mod ransomware;
 pub mod registry_monitor;

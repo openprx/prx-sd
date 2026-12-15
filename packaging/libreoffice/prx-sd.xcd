@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  PRX-SD default protection (B0-L6, design 3.9): LibreOffice macro security.
+
+  A share-layer configuration file, installed into
+  <libreoffice>/share/registry/ (Debian: /usr/lib/libreoffice, Fedora and
+  openSUSE: /usr/lib64/libreoffice). LibreOffice reads every .xcd file there.
+
+  - MacroSecurityLevel 3 ("very high"): only macros from trusted locations
+    run; a macro in a downloaded document never does, signed or not.
+  - SecureURL (the trusted locations) is empty and, like the level, finalized:
+    neither the user profile (registrymodifications.xcu) nor a program
+    writing it can lower the level or add a trusted location.
+
+  Copyright (c) Sylvode LLC. MIT OR Apache-2.0.
+-->
+<oor:data xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:oor="http://openoffice.org/2001/registry">
+  <dependency file="main"/>
+  <oor:component-data oor:name="Common" oor:package="org.openoffice.Office">
+    <node oor:name="Security">
+      <node oor:name="Scripting">
+        <prop oor:name="MacroSecurityLevel" oor:op="fuse" oor:finalized="true">
+          <value>3</value>
+        </prop>
+        <prop oor:name="SecureURL" oor:op="fuse" oor:finalized="true">
+          <value/>
+        </prop>
+      </node>
+    </node>
+  </oor:component-data>
+</oor:data>

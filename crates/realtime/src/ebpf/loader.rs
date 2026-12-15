@@ -1901,6 +1901,8 @@ struct KernelFuncs {
     fput: bool,
     file_free: bool,
     sb_shutdown: bool,
+    /// `vfs_setxattr` and `vfs_removexattr` for origin capture (B0-L6).
+    origin: bool,
     /// The memory layer's optional functions (B0-L2M).
     mem: memory::MemFuncs,
 }
@@ -1917,6 +1919,7 @@ impl KernelFuncs {
             fput: has("__fput"),
             file_free: has("security_file_free"),
             sb_shutdown: has("generic_shutdown_super"),
+            origin: has("vfs_setxattr") && has("vfs_removexattr"),
             mem: memory::MemFuncs::probe(),
         }
     }
@@ -1939,6 +1942,8 @@ struct LoadPlan {
     fmod: bool,
     funcs: KernelFuncs,
     entry: entry::EntryFuncs,
+    /// The origin capture programs are loaded (B0-L6); decided by the load.
+    origin: bool,
 }
 
 impl LoadPlan {
@@ -1965,7 +1970,7 @@ fn pinned_capacity(path: &Path) -> Option<u32> {
 
 /// Opens and loads the taint object per `plan`; `with_syscall` selects the
 /// `SEC("syscall")` control program.
-fn load_taint(plan: &LoadPlan, with_syscall: bool) -> Result<TaintSkel<'static>> {
+fn load_taint(plan: &LoadPlan, with_syscall: bool, with_origin: bool) -> Result<TaintSkel<'static>> {
     // The object storage must outlive the skeleton, which the runtime keeps
     // for its whole life; one small leak per load.
     // Allowed under the Box::leak ban: libbpf-rs `OpenObject` needs `'static`
@@ -2058,9 +2063,42 @@ fn load_taint(plan: &LoadPlan, with_syscall: bool) -> Result<TaintSkel<'static>>
     p.taint_file_free.set_autoload(file_free);
     p.taint_sb_shutdown.set_autoload(f.sb_shutdown);
     p.taint_ctl_syscall.set_autoload(with_syscall);
+    p.origin_file_open.set_autoload(with_origin);
+    p.origin_setxattr.set_autoload(with_origin);
+    p.origin_removexattr.set_autoload(with_origin);
     memory::set_autoload(p, plan, with_syscall);
 
     open.load().context("load taint programs")
+}
+
+/// Loads the taint object with the optional programs the kernel takes: the
+/// kfunc control program and origin capture, each dropped in turn when the
+/// load fails. Returns the skeleton and which of the two it carries.
+fn load_taint_variants(plan: &LoadPlan) -> Result<(TaintSkel<'static>, bool, bool)> {
+    let origin = plan.funcs.origin;
+    let mut tries = vec![(true, origin), (false, origin)];
+    if origin {
+        tries.extend([(true, false), (false, false)]);
+    }
+    let mut last = None;
+    for (syscall, with_origin) in tries {
+        match load_taint(plan, syscall, with_origin) {
+            Ok(s) => {
+                if !syscall {
+                    tracing::info!("syscall control program not loaded; using the task iterator");
+                }
+                if origin && !with_origin {
+                    tracing::warn!("origin capture not loaded: downloads are not told apart (degraded)");
+                }
+                return Ok((s, syscall, with_origin));
+            }
+            Err(e) => {
+                tracing::info!(syscall, origin = with_origin, "taint load variant refused: {e:#}");
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no taint load variant")))
 }
 
 /// The self-protection load that goes with a taint load (B0-L2S).
@@ -2079,7 +2117,7 @@ fn sp_plan(plan: &LoadPlan) -> super::pin::SpPlan {
 /// Loads both objects per `probe` (whose maps directory is a scratch
 /// directory) and reads back the definition of every map they pin.
 fn probe_specs(probe: &LoadPlan) -> Result<HashMap<String, crate::selfprot::MapSpec>> {
-    let taint = load_taint(probe, false)?;
+    let taint = load_taint(probe, false, false)?;
     let sp = match super::pin::load_selfprot(&sp_plan(probe)) {
         Ok(s) => Some(s),
         Err(e) => {
@@ -2173,6 +2211,11 @@ fn attach_list<'a, 'obj>(
     ];
     list.extend(memory::attach_list(skel, plan));
     list.extend(entry::attach_list(skel, plan));
+    list.extend([
+        ("origin_file_open", &p.origin_file_open, plan.origin),
+        ("origin_setxattr", &p.origin_setxattr, plan.origin),
+        ("origin_removexattr", &p.origin_removexattr, plan.origin),
+    ]);
     list
 }
 
@@ -2203,7 +2246,7 @@ pub(super) fn scope_of(dir: &Path) -> Result<(u64, u32)> {
 
 /// The loaded and attached taint programs and their pinned maps.
 pub struct TaintRuntime {
-    _skel: TaintSkel<'static>,
+    skel: TaintSkel<'static>,
     maps: TaintMaps,
     pin_dir: PathBuf,
     generation: u32,
@@ -2222,6 +2265,8 @@ pub struct TaintRuntime {
     /// Kept for the steps of [`Self::activate`] that follow the flip.
     tier: Tier,
     scoped: bool,
+    /// Origin capture is loaded (B0-L6).
+    origin: bool,
     #[cfg(feature = "test-hooks")]
     arm: super::pin::ArmAt,
 }
@@ -2366,6 +2411,7 @@ impl TaintRuntime {
             fmod: tier1 && opts.refusal == Some(Refusal::FmodRet),
             funcs,
             entry: entry::EntryFuncs::probe(),
+            origin: false,
         };
         #[cfg(feature = "test-hooks")]
         let plan = if opts.no_bpf_loop {
@@ -2413,13 +2459,12 @@ impl TaintRuntime {
         };
         let migrated_from = migration.as_ref().map(super::pin::Migration::version);
 
-        // 2. Load; without the kfunc control program where the kernel refuses it.
-        let (skel, with_syscall) = match load_taint(&plan, true) {
-            Ok(s) => (s, true),
-            Err(e) => {
-                tracing::info!("syscall control program not loaded ({e:#}); using the task iterator");
-                (load_taint(&plan, false)?, false)
-            }
+        // 2. Load; without the kfunc control program, and without origin
+        //    capture (B0-L6), where the kernel refuses them.
+        let (skel, with_syscall, with_origin) = load_taint_variants(&plan)?;
+        let plan = LoadPlan {
+            origin: with_origin,
+            ..plan
         };
         // MF-4: while programs of a running generation or another layout
         // act, a self-protection failure aborts this start before the flip:
@@ -2568,7 +2613,7 @@ impl TaintRuntime {
             (false, None) => crate::selfprot::StartKind::Fresh,
         };
         let mut rt = Self {
-            _skel: skel,
+            skel,
             maps,
             pin_dir: opts.pin_dir.clone(),
             generation: plan.my_gen,
@@ -2580,6 +2625,7 @@ impl TaintRuntime {
             newer: newer.iter().map(|(v, _)| *v).collect(),
             tier: opts.tier,
             scoped: opts.scope_cgroup.is_some(),
+            origin: plan.origin,
             #[cfg(feature = "test-hooks")]
             arm: opts.arm,
         };
@@ -2714,6 +2760,25 @@ impl TaintRuntime {
             newer: self.newer.clone(),
             drift_unrestored: false,
         }
+    }
+
+    /// Starts the reader of the origin ring (B0-L6), which sends every
+    /// record to `tx`; `None` when origin capture is not loaded.
+    pub fn origin_reader(
+        &self,
+        tx: std::sync::mpsc::Sender<crate::origin_capture::OriginEvent>,
+    ) -> Result<Option<crate::origin_capture::OriginReader>> {
+        if !self.origin {
+            return Ok(None);
+        }
+        let ring = handle(&self.skel.maps.origin_ring, "origin_ring")?;
+        let counters = handle(&self.skel.maps.origin_counters, "origin_counters")?;
+        crate::origin_capture::OriginReader::start(ring, counters, tx).map(Some)
+    }
+
+    /// Whether origin capture is loaded (B0-L6).
+    pub const fn origin_loaded(&self) -> bool {
+        self.origin
     }
 
     /// The self-protection object, when it loaded.

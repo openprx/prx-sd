@@ -57,6 +57,7 @@ use entry_support::{DedicatedFs, Watchdog, spawn_grouped};
 use prx_sd_realtime::cgroup::{CgroupLayout, DEFAULT_CGROUP_ROOT, PlacementMode, TreePlacer};
 use prx_sd_realtime::ebpf::probe;
 use prx_sd_realtime::ebpf::{TaintMaps, TaintOptions, TaintRuntime, TaintService};
+use prx_sd_realtime::origin_capture::{OriginEvent, OriginKind, OriginReader};
 use prx_sd_realtime::taint::{
     self, EventKind, ObjKey, PT_HIJACKED, PT_INTERP, PT_INTERP_PENDING, PT_NETDATA, PT_NETPIPE, PT_OPERAND_BOUND,
     PT_PKGFILE, ProcTrust, TRUST_ANY_UID, TaintEvent, Tier, TrustClass,
@@ -93,8 +94,45 @@ fn entry_helper() {
         "splice_to_fifo" => helper_splice_to_fifo(&args),
         "dgram_send" => helper_dgram_send(&args),
         "dgram_recv" => helper_dgram_recv(&args),
+        "origin_download" => helper_origin_download(&args),
+        "origin_setxattr" => helper_origin_setxattr(&args),
         other => panic!("unknown helper mode {other}"),
     }
+}
+
+/// Sets (`args[1]` non-empty) or removes `user.xdg.origin.url` on `args[0]`;
+/// returns the errno (0: done).
+fn origin_xattr(path: &str, url: &str) -> i32 {
+    let p = std::ffi::CString::new(path).unwrap();
+    let name = std::ffi::CString::new("user.xdg.origin.url").unwrap();
+    // SAFETY: NUL-terminated path and name; the value pointer and length come from one live slice.
+    let rc = unsafe {
+        if url.is_empty() {
+            libc::removexattr(p.as_ptr(), name.as_ptr())
+        } else {
+            libc::setxattr(p.as_ptr(), name.as_ptr(), url.as_ptr().cast(), url.len(), 0)
+        }
+    };
+    if rc == 0 {
+        0
+    } else {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+    }
+}
+
+/// A stand-in download: creates `args[0]`, writes it, sets its origin URL
+/// `args[1]`, and writes the errno of the attribute call to `args[2]`.
+fn helper_origin_download(args: &[String]) {
+    fs::write(&args[0], b"downloaded bytes\n").unwrap();
+    let rc = origin_xattr(&args[0], &args[1]);
+    fs::write(&args[2], rc.to_string()).unwrap();
+}
+
+/// Sets (or, with an empty `args[1]`, removes) the origin URL of `args[0]`
+/// and writes the errno to `args[2]`.
+fn helper_origin_setxattr(args: &[String]) {
+    let rc = origin_xattr(&args[0], &args[1]);
+    fs::write(&args[2], rc.to_string()).unwrap();
 }
 
 /// Moves stdin into the FIFO `args[0]` with splice(2) only (KC-16: no
@@ -413,6 +451,12 @@ impl E {
     /// Runs this test binary (trusted copy) in a helper mode.
     fn helper(&mut self, mode: &str, args: &[&str], stdin: Stdio) -> u32 {
         let exe = self.exe.clone();
+        self.helper_as(&exe, mode, args, stdin)
+    }
+
+    /// Runs `exe`, a copy of this test binary, in a helper mode.
+    fn helper_as(&mut self, exe: &Path, mode: &str, args: &[&str], stdin: Stdio) -> u32 {
+        let exe = exe.to_path_buf();
         self.spawn(
             Command::new(exe)
                 .args(["--exact", "entry_helper", "--ignored", "--test-threads=1"])
@@ -1178,4 +1222,187 @@ fn without_bpf_loop_operands_bind_by_literal_and_options_stay_pending() {
     let p4 = e.path("p4");
     e.spawn(Command::new(&bash).arg("-c").arg(e.park(&p4)));
     e.assert_not_governed(wait_pid(&p4));
+}
+
+// ── B0-L6: origin capture (design 3.9) ──────────────────────────────────────
+
+impl E {
+    /// The origin ring's records, read from now on.
+    fn origin(&self) -> (OriginReader, mpsc::Receiver<OriginEvent>) {
+        assert!(self.rt.origin_loaded(), "origin capture did not load on this kernel");
+        let (tx, rx) = mpsc::channel();
+        let reader = self.rt.origin_reader(tx).unwrap().expect("origin reader");
+        (reader, rx)
+    }
+
+    /// A trusted copy of this test binary under `name` (its identity word
+    /// carries the origin role of the name).
+    fn helper_copy(&self, name: &str) -> PathBuf {
+        let p = self.path(&format!("bin/{name}"));
+        fs::copy(&self.exe, &p).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        self.trust(&p);
+        p
+    }
+}
+
+/// Waits for the errno a helper wrote to `file`.
+fn wait_rc(file: &Path) -> i32 {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(rc) = fs::read_to_string(file).ok().and_then(|s| s.trim().parse().ok()) {
+            return rc;
+        }
+        assert!(Instant::now() < deadline, "{} never got a result", file.display());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Every origin record that arrives within `quiet` of the last one.
+fn drain_origin(rx: &mpsc::Receiver<OriginEvent>, quiet: Duration) -> Vec<OriginEvent> {
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.recv_timeout(quiet) {
+        out.push(ev);
+    }
+    out
+}
+
+const EOPNOTSUPP: i32 = 95;
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn origin_download_from_stand_in_browser() {
+    let mut e = E::new();
+    let (_reader, rx) = e.origin();
+    let firefox = e.helper_copy("firefox");
+    let target = e.path("dl.bin");
+    let rc_file = e.path("rc");
+    let url = "https://downloads.example.org/tool.bin";
+    e.helper_as(
+        &firefox,
+        "origin_download",
+        &[target.to_str().unwrap(), url, rc_file.to_str().unwrap()],
+        Stdio::null(),
+    );
+    let rc = wait_rc(&rc_file);
+    let key = e.key(&target);
+    let browser = e.key(&firefox);
+    let evs = drain_origin(&rx, Duration::from_millis(500));
+    let created = evs
+        .iter()
+        .find(|o| o.kind == OriginKind::Created && o.obj == key)
+        .unwrap_or_else(|| panic!("no creation record for the download: {evs:?}"));
+    assert_ne!(
+        created.actor.id_word & u32::from(bits::BROWSER),
+        0,
+        "the creator carries the browser role"
+    );
+    assert_eq!(created.actor.tree_id, 0, "a trusted browser is not governed");
+    assert_eq!(
+        created.actor.exe.map(|(k, _, _)| k),
+        Some(browser),
+        "the creator's identity"
+    );
+    if rc == EOPNOTSUPP {
+        println!("SKIP the attribute half: this tmpfs has no user.* attributes");
+        return;
+    }
+    assert_eq!(rc, 0, "setxattr failed");
+    let set = evs
+        .iter()
+        .find(|o| o.kind == OriginKind::XattrSet && o.obj == key)
+        .unwrap_or_else(|| panic!("no attribute record: {evs:?}"));
+    assert_eq!(set.value, url.as_bytes());
+    assert_eq!(set.actor.exe.map(|(k, _, _)| k), Some(browser), "set by the creator");
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn origin_change_by_another_program_names_its_setter() {
+    let mut e = E::new();
+    let (_reader, rx) = e.origin();
+    let target = e.file("doc.bin", "x");
+    let rc_file = e.path("rc1");
+    e.helper(
+        "origin_setxattr",
+        &[
+            target.to_str().unwrap(),
+            "https://other.example/",
+            rc_file.to_str().unwrap(),
+        ],
+        Stdio::null(),
+    );
+    let rc = wait_rc(&rc_file);
+    if rc == EOPNOTSUPP {
+        println!("SKIP: this tmpfs has no user.* attributes");
+        return;
+    }
+    assert_eq!(rc, 0);
+    let rc2 = e.path("rc2");
+    e.helper(
+        "origin_setxattr",
+        &[target.to_str().unwrap(), "", rc2.to_str().unwrap()],
+        Stdio::null(),
+    );
+    assert_eq!(wait_rc(&rc2), 0);
+    let key = e.key(&target);
+    let setter = e.key(&e.exe);
+    let evs = drain_origin(&rx, Duration::from_millis(500));
+    let set = evs
+        .iter()
+        .find(|o| o.kind == OriginKind::XattrSet && o.obj == key)
+        .unwrap_or_else(|| panic!("no attribute record: {evs:?}"));
+    assert_eq!(set.actor.exe.map(|(k, _, _)| k), Some(setter), "the setter's identity");
+    assert_eq!(set.actor.id_word & u32::from(bits::ORIGIN_ROLES), 0, "no origin role");
+    assert!(
+        evs.iter().any(|o| o.kind == OriginKind::XattrRemoved && o.obj == key),
+        "the removal is recorded: {evs:?}"
+    );
+    // A change of another attribute is not origin.
+    assert!(
+        !evs.iter().any(|o| o.kind == OriginKind::Created && o.obj == key),
+        "the test process's own creation is not recorded"
+    );
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn origin_network_pipe_creation_recorded() {
+    let mut e = E::new();
+    let (_reader, rx) = e.origin();
+    let out = e.path("from-net.txt");
+    let pidfile = e.path("p");
+    let port = serve(format!("echo x > {}\n{}", out.display(), e.park(&pidfile)));
+    let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let sh = e.sh.clone();
+    e.spawn(Command::new(&sh).stdin(Stdio::from(OwnedFd::from(s))));
+    wait_pid(&pidfile);
+    let key = e.key(&out);
+    let evs = drain_origin(&rx, Duration::from_millis(500));
+    let created = evs
+        .iter()
+        .find(|o| o.kind == OriginKind::Created && o.obj == key)
+        .unwrap_or_else(|| panic!("no creation record: {evs:?}"));
+    assert_ne!(created.actor.flags & PT_NETPIPE, 0, "the creator runs network code");
+    assert_ne!(created.actor.tree_id, 0, "and is governed");
+    assert_eq!(created.actor.exe.map(|(k, _, _)| k), Some(e.key(&sh)));
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn origin_plain_creation_not_recorded() {
+    let mut e = E::new();
+    let (_reader, rx) = e.origin();
+    let out = e.path("plain.txt");
+    let pidfile = e.path("p");
+    let cmd = format!("echo x > {}; {}", out.display(), e.park(&pidfile));
+    let sh = e.sh.clone();
+    e.spawn(Command::new(&sh).arg("-c").arg(cmd));
+    e.assert_not_governed(wait_pid(&pidfile));
+    let key = e.key(&out);
+    let evs = drain_origin(&rx, Duration::from_millis(500));
+    assert!(
+        !evs.iter().any(|o| o.obj == key),
+        "a trusted shell without an origin role is not recorded: {evs:?}"
+    );
 }

@@ -56,6 +56,22 @@ pub enum QuarantineAction {
     Migrate,
 }
 
+/// Subcommands of `sd shell-hook`.
+#[derive(Subcommand)]
+pub enum ShellHookAction {
+    /// Print the snippet for bash (add `eval "$(sd shell-hook bash)"` to ~/.bashrc).
+    Bash,
+    /// Print the snippet for zsh (add `eval "$(sd shell-hook zsh)"` to ~/.zshrc).
+    Zsh,
+    /// Check one command line and print a warning when it runs downloaded code.
+    /// Never blocks: the exit status is 0 either way.
+    Check {
+        /// The command line, after `--`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        line: Vec<String>,
+    },
+}
+
 /// Subcommands of the trust index (default protection).
 #[derive(Subcommand)]
 pub enum TrustAction {
@@ -325,6 +341,12 @@ enum Commands {
         #[command(subcommand)]
         action: TrustAction,
     },
+    /// Warn before a command line runs code straight from the network
+    /// (`curl … | sh`); prints a snippet for the shell's start-up file.
+    ShellHook {
+        #[command(subcommand)]
+        action: ShellHookAction,
+    },
     /// Check for and apply signature database updates.
     Update {
         /// Only check whether an update is available; do not download.
@@ -586,6 +608,16 @@ async fn main() -> Result<()> {
             .init();
     }
 
+    // The shell hook runs before command lines: no data directory, no state.
+    if let Commands::ShellHook { action } = &cli.command {
+        match action {
+            ShellHookAction::Bash => commands::shell_hook::run_snippet(commands::shell_hook::Shell::Bash),
+            ShellHookAction::Zsh => commands::shell_hook::run_snippet(commands::shell_hook::Shell::Zsh),
+            ShellHookAction::Check { line } => commands::shell_hook::run_check(line),
+        }
+        return Ok(());
+    }
+
     let data_dir = cli.data_dir_path();
     // `sd tui` prepares the data directory itself, after its terminal checks
     // and never with `--read-only`.
@@ -657,6 +689,7 @@ async fn main() -> Result<()> {
             TrustAction::List { class, limit, json } => commands::trust::run_list(&data_dir, class, limit, json).await,
             TrustAction::Revoke { path } => commands::trust::run_revoke(&data_dir, &path).await,
         },
+        Commands::ShellHook { .. } => Ok(()),
         Commands::Update {
             check_only,
             force,

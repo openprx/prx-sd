@@ -43,6 +43,7 @@ mkdir -p "$DEB_DIR/etc/prx-sd/yara"
 mkdir -p "$DEB_DIR/usr/lib/systemd/system"
 mkdir -p "$DEB_DIR/usr/share/applications"
 mkdir -p "$DEB_DIR/usr/share/doc/prx-sd"
+mkdir -p "$DEB_DIR/usr/lib/libreoffice/share/registry"
 
 # ─── 3. Copy files ──────────────────────────────────────────────────────────
 log "Copying files..."
@@ -56,6 +57,9 @@ cp "$PROJECT_DIR/packaging/systemd/prx-sd.service" "$DEB_DIR/usr/lib/systemd/sys
 
 # Desktop entry.
 cp "$PROJECT_DIR/packaging/desktop/prx-sd.desktop" "$DEB_DIR/usr/share/applications/"
+
+# LibreOffice macro security layer (default protection).
+install -m644 "$PROJECT_DIR/packaging/libreoffice/prx-sd.xcd" "$DEB_DIR/usr/lib/libreoffice/share/registry/prx-sd.xcd"
 
 # Built-in signatures.
 cp -r "$PROJECT_DIR/signatures-db/yara/"* "$DEB_DIR/etc/prx-sd/yara/" 2>/dev/null || true

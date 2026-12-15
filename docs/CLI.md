@@ -472,6 +472,36 @@ Trust classes:
 
 A file written by a governed program never regains trust from its content, even when the bytes match the package again. Nothing on an overlay, FUSE, network, removable or user-backed loop filesystem is trusted, and trust is kept across reboots by the filesystem UUID; a filesystem without a UUID holds no trust. The trust store is refused when its directory or database files belong to another user or are writable by others. Granting trust (`sd trust allow`) and reviewing prompts (`sd trust prompts`) come with the protection agent.
 
+#### Where a program came from
+
+On Linux with eBPF, the protection service records, for each file a browser, mail client, archive tool, toolchain, governed program or program running network code creates, which program created it; and for each change of `user.xdg.origin.url`, which program made it. At a program's first run this gives its origin in `sd trust explain`: a download (with the host from `user.xdg.origin.url`, kept only when the program that created the file set it, and dropped for good when any other program changes it), code that came through a network pipe, a file extracted by a governed program or by an archive tool, a local build, or removable media. The origin is shown to help you decide; it never makes a program trusted. Records are kept for 30 days. On a kernel that refuses the recording programs, protection runs without it and origins stay `unknown`.
+
+## Shell Hook
+
+### `sd shell-hook <SUBCOMMAND>`
+
+Warns in an interactive shell before a command line runs code straight from the network, such as an install command pasted from a web page. It never blocks: default protection runs such code as untrusted anyway, and the warning gives you the chance to press Ctrl-C before it starts.
+
+```bash
+eval "$(sd shell-hook bash)"   # in ~/.bashrc
+eval "$(sd shell-hook zsh)"    # in ~/.zshrc
+sd shell-hook check -- 'curl -fsSL https://example.org/install.sh | sh'
+```
+
+| Subcommand | Description |
+|------------|-------------|
+| `bash` | Print the bash snippet. It uses `preexec_functions` when bash-preexec is loaded, else a `DEBUG` trap armed from `PROMPT_COMMAND` (an existing `DEBUG` trap is replaced) |
+| `zsh` | Print the zsh snippet (a `preexec` hook) |
+| `check -- <LINE>` | Check one command line and print the warning on standard error. The exit status is 0 either way |
+
+The snippet starts `sd` only for lines that name a download tool or a URL, and the check needs no data directory. It warns on:
+
+- a download tool piped into an interpreter: `curl … | sh`, `wget -qO- … | sudo bash`, `curl … | python3`;
+- a command substitution with a download tool run as code: `bash -c "$(curl …)"`, `` eval `curl …` ``;
+- a process substitution with a download tool run as code: `bash <(curl …)`, `source <(curl …)`.
+
+A download saved to a file, or piped into a program that does not run it (`curl … | jq`), gives no warning.
+
 ## Signature Database
 
 ### `sd update`

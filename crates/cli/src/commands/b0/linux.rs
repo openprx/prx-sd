@@ -118,6 +118,7 @@ pub type Component = Box<dyn B0Component<B0Context>>;
 pub fn registered_components() -> Vec<Component> {
     vec![
         Box::new(SetsComponent::default()),
+        Box::new(OriginComponent::default()),
         Box::new(SelfProtComponent::default()),
     ]
 }
@@ -904,6 +905,281 @@ impl B0Component<B0Context> for SetsComponent {
     }
 }
 
+// ── Origin capture (B0-L6) ─────────────────────────────────────────────────
+
+/// How long a first exec waits before its origin is read, so the creation
+/// record of the same file, which comes on another ring, is in the journal.
+const ORIGIN_EXEC_SETTLE: Duration = Duration::from_millis(250);
+/// First execs queued for the lookup thread; more are dropped.
+const ORIGIN_EXEC_QUEUE: usize = 1024;
+/// Identities whose first exec was recorded, kept to skip repeats.
+const ORIGIN_SEEN_MAX: usize = 65_536;
+/// The creation journal is pruned this often.
+const ORIGIN_PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
+/// Feeds the creation journal from the kernel's origin ring (creations by
+/// processes worth recording, changes of `user.xdg.origin.url`) and records
+/// the origin of an untrusted executable at the first exec that starts a
+/// tree (design 3.9). Origin never grants trust: the component enforces
+/// nothing, and capture off (a kernel without the programs) only leaves
+/// downloads unlabelled.
+#[derive(Default)]
+struct OriginComponent {
+    reader: Option<prx_sd_realtime::origin_capture::OriginReader>,
+    exec_tx: Option<mpsc::SyncSender<(u32, Instant)>>,
+    dropped: u64,
+}
+
+impl B0Component<B0Context> for OriginComponent {
+    fn name(&self) -> &'static str {
+        "origin-capture"
+    }
+
+    fn attach(&mut self, ctx: &mut B0Context) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        let Some(reader) = ctx.runtime.origin_reader(tx)? else {
+            tracing::warn!("origin capture is off: this kernel refused its programs");
+            return Ok(());
+        };
+        self.reader = Some(reader);
+        let store = Arc::clone(&ctx.store);
+        let table = Arc::clone(&ctx.table);
+        std::thread::Builder::new()
+            .name("b0-origin-journal".into())
+            .spawn(move || journal_loop(&store, &table, &rx))
+            .context("spawn the origin journal")?;
+        let (exec_tx, exec_rx) = mpsc::sync_channel(ORIGIN_EXEC_QUEUE);
+        let store = Arc::clone(&ctx.store);
+        let table = Arc::clone(&ctx.table);
+        let maps = ctx.runtime.maps().clone();
+        // Its own thread: opening an executable may wait on a FUSE daemon.
+        std::thread::Builder::new()
+            .name("b0-origin-exec".into())
+            .spawn(move || exec_loop(&store, &table, &maps, &exec_rx))
+            .context("spawn the first-exec recorder")?;
+        self.exec_tx = Some(exec_tx);
+        Ok(())
+    }
+
+    fn on_taint_event(&mut self, _ctx: &mut B0Context, event: &TaintEvent) {
+        if event.kind != taint::EventKind::TreeNew {
+            return;
+        }
+        if let Some(tx) = &self.exec_tx
+            && tx.try_send((event.tgid, Instant::now())).is_err()
+        {
+            self.dropped += 1;
+            if self.dropped.is_power_of_two() {
+                tracing::warn!(dropped = self.dropped, "first execs not recorded: the queue is full");
+            }
+        }
+    }
+
+    fn report(&self) -> ComponentReport {
+        ComponentReport::default()
+    }
+
+    fn stop(&mut self, _ctx: &mut B0Context, _kind: StopKind) {
+        // The journal thread ends when the reader's sender drops; the exec
+        // thread when its sender drops (it is not joined: it may wait on a
+        // FUSE daemon).
+        self.exec_tx = None;
+        if let Some(mut r) = self.reader.take() {
+            let (full, no_key) = r.counters();
+            if full > 0 || no_key > 0 {
+                tracing::info!(ring_full = full, no_key, "origin capture counters");
+            }
+            r.stop();
+        }
+    }
+}
+
+/// The trust crate's actor of a kernel record.
+fn origin_actor(table: &FsTable, a: &prx_sd_realtime::origin_capture::OriginActor) -> prx_sd_trust::origin::Actor {
+    let exe = a.exe.and_then(|(k, ctime_ns, size)| {
+        table
+            .stored_key(kernel_form(k))
+            .map(|obj| IdentityKey { obj, ctime_ns, size })
+    });
+    prx_sd_trust::origin::Actor {
+        exe,
+        id_word: a.id_word,
+        governed: a.flags & taint::PT_GOVERNED_MASK != 0,
+        netpipe: a.flags & taint::PT_NETPIPE != 0,
+        tree_id: a.tree_id,
+        tgid: a.tgid,
+        start_boottime: a.start_boottime,
+    }
+}
+
+/// Applies one origin record to the journal.
+fn apply_origin(
+    journal: prx_sd_trust::origin::OriginJournal<'_>,
+    table: &FsTable,
+    ev: &prx_sd_realtime::origin_capture::OriginEvent,
+    now_ms: i64,
+) -> Result<()> {
+    use prx_sd_realtime::origin_capture::OriginKind;
+    let Some(obj) = table.stored_key(kernel_form(ev.obj)) else {
+        return Ok(());
+    };
+    let actor = origin_actor(table, &ev.actor);
+    match ev.kind {
+        OriginKind::Created => {
+            journal.on_created(obj, actor, now_ms)?;
+        }
+        OriginKind::XattrSet => {
+            journal.on_origin_xattr(obj, actor, Some(ev.value.clone()), now_ms)?;
+        }
+        OriginKind::XattrRemoved => {
+            journal.on_origin_xattr(obj, actor, None, now_ms)?;
+        }
+    }
+    Ok(())
+}
+
+fn journal_loop(
+    store: &TrustStore,
+    table: &FsTable,
+    rx: &mpsc::Receiver<prx_sd_realtime::origin_capture::OriginEvent>,
+) {
+    let journal = prx_sd_trust::origin::OriginJournal::new(store);
+    let mut pruned = Instant::now();
+    let mut failed = 0u64;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(ev) => {
+                if let Err(e) = apply_origin(journal, table, &ev, prx_sd_trust::now_ms()) {
+                    failed += 1;
+                    if failed.is_power_of_two() {
+                        tracing::warn!(failed, "origin record not journalled: {e:#}");
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        if pruned.elapsed() >= ORIGIN_PRUNE_EVERY {
+            pruned = Instant::now();
+            match journal.prune(prx_sd_trust::now_ms()) {
+                Ok(n) if n > 0 => tracing::debug!(pruned = n, "creation journal pruned"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("creation journal not pruned: {e:#}"),
+            }
+        }
+    }
+}
+
+fn exec_loop(store: &TrustStore, table: &FsTable, maps: &TaintMaps, rx: &mpsc::Receiver<(u32, Instant)>) {
+    let mut seen: HashSet<IdentityKey> = HashSet::new();
+    for (tgid, at) in rx {
+        if let Err(e) = first_exec(store, table, maps, &mut seen, tgid, at) {
+            tracing::debug!(tgid, "first exec origin not recorded: {e:#}");
+        }
+    }
+}
+
+/// Records the origin of the executable of `tgid`, which just started a tree.
+fn first_exec(
+    store: &TrustStore,
+    table: &FsTable,
+    maps: &TaintMaps,
+    seen: &mut HashSet<IdentityKey>,
+    tgid: u32,
+    at: Instant,
+) -> Result<()> {
+    let link = PathBuf::from(format!("/proc/{tgid}/exe"));
+    let path = std::fs::read_link(&link).context("readlink exe")?;
+    let file = File::open(&link).context("open exe")?;
+    let md = file.metadata().context("fstat exe")?;
+    let Some(k) = maps.object_key(&file)? else {
+        return Ok(());
+    };
+    let Some(obj) = table.stored_key(kernel_form(k)) else {
+        return Ok(());
+    };
+    let id = IdentityKey {
+        obj,
+        ctime_ns: md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec()),
+        size: md.size(),
+    };
+    if seen.contains(&id) {
+        return Ok(());
+    }
+    if let Some(wait) = ORIGIN_EXEC_SETTLE.checked_sub(at.elapsed()) {
+        std::thread::sleep(wait);
+    }
+    let net_derived = maps.obj_mark(&k)? & prx_sd_realtime::taint_entry::OM_NET_DERIVED != 0;
+    let media = media_of(&path, md.dev());
+    let journal = prx_sd_trust::origin::OriginJournal::new(store);
+    let origin = journal.origin_of(obj, net_derived, &media)?;
+    let recorded = journal.record_first_exec(id, &path, origin, prx_sd_trust::now_ms())?;
+    tracing::debug!(tgid, path = %path.display(), origin = ?recorded, "first exec origin");
+    if seen.len() >= ORIGIN_SEEN_MAX {
+        seen.clear();
+    }
+    seen.insert(id);
+    Ok(())
+}
+
+/// The kernel encoding (`MKDEV`) of a userspace `st_dev`.
+const fn kdev_of(dev: u64) -> u32 {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    #[expect(clippy::cast_possible_truncation, reason = "MKDEV keeps 12 major and 20 minor bits")]
+    let k = ((major << 20) | (minor & 0xf_ffff)) as u32;
+    k
+}
+
+/// The media class of the mount holding `path` (design 3.9): the mount of
+/// its device, or the longest mount point above it, removable when its
+/// block device or that device's disk says so or when udisks2 mounted it.
+fn media_of(path: &Path, dev: u64) -> prx_sd_trust::origin::Media {
+    let mounts: Vec<taint::MountRec> = std::fs::read_to_string("/proc/self/mountinfo").map_or_else(
+        |_| Vec::new(),
+        |t| t.lines().filter_map(taint::parse_mountinfo_line).collect(),
+    );
+    let kdev = kdev_of(dev);
+    let by_dev = mounts.iter().find(|m| m.kdev == kdev);
+    let mount = by_dev.or_else(|| {
+        mounts
+            .iter()
+            .filter(|m| path.starts_with(unescape(&m.mount_point)))
+            .max_by_key(|m| m.mount_point.len())
+    });
+    let mount_point = mount.map_or_else(String::new, |m| unescape(&m.mount_point).to_string_lossy().into_owned());
+    let (major, minor) = (kdev >> 20, kdev & 0xf_ffff);
+    let sys = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+    let flag = |p: PathBuf| std::fs::read_to_string(p).is_ok_and(|s| s.trim() == "1");
+    let removable = flag(sys.join("removable")) || flag(sys.join("..").join("removable"));
+    let uuid = mount.and_then(|m| fs_uuid(&m.source));
+    prx_sd_trust::origin::Media::of_mount(&mount_point, removable, uuid)
+}
+
+/// The 16-byte filesystem UUID of a block device, from `/dev/disk/by-uuid`.
+fn fs_uuid(source: &str) -> Option<[u8; 16]> {
+    let dev = std::fs::canonicalize(source).ok()?;
+    let rd = std::fs::read_dir("/dev/disk/by-uuid").ok()?;
+    let name = rd
+        .flatten()
+        .find(|e| std::fs::canonicalize(e.path()).is_ok_and(|p| p == dev))?
+        .file_name();
+    parse_uuid(name.to_str()?)
+}
+
+/// `8-4-4-4-12` hex to bytes; `None` for any other form (FAT serials).
+fn parse_uuid(s: &str) -> Option<[u8; 16]> {
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || s.len() != 36 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
 // ── Self-protection (B0-L2S) ───────────────────────────────────────────────
 
 /// Arms self-protection once the programs act, reconstructs the trees of a
@@ -1057,6 +1333,23 @@ fn copy_open_files(dir: &Path, tgid: u32) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_numbers_and_uuids_decode() {
+        // makedev(8, 17) and makedev(259, 3) in the glibc encoding.
+        assert_eq!(kdev_of(0x811), (8 << 20) | 0x11);
+        assert_eq!(kdev_of((259 << 8) | 3), (259 << 20) | 3);
+        let big_minor = (0x12u64 << 8) | 0x45 | (0x123u64 << 12) << 8;
+        assert_eq!(kdev_of(big_minor) >> 20, 0x12);
+        assert_eq!(
+            parse_uuid("0fd2e7a1-3b4c-4d5e-8f90-112233445566"),
+            Some([
+                0x0f, 0xd2, 0xe7, 0xa1, 0x3b, 0x4c, 0x4d, 0x5e, 0x8f, 0x90, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66
+            ])
+        );
+        assert_eq!(parse_uuid("1234-ABCD"), None, "a FAT serial is no UUID");
+        assert_eq!(parse_uuid("0fd2e7a13b4c4d5e8f90112233445566xxxx"), None);
+    }
 
     #[test]
     fn mount_points_are_unescaped() {

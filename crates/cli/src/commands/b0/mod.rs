@@ -223,9 +223,11 @@ impl B0Service {
     /// stay pinned (design 1.11): taint survives the restart.
     pub fn stop(&self, kind: StopKind) {
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
-        let running = self.running.lock().take();
-        if let Some(mut running) = running {
-            running.stop(kind);
+        {
+            let running = self.running.lock().take();
+            if let Some(mut running) = running {
+                running.stop(kind);
+            }
         }
         let _ = kind;
         self.shared.publish(B0Status::OFF);

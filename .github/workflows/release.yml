@@ -149,6 +149,7 @@ jobs:
           mkdir -p "$DEB_DIR/etc/prx-sd/yara"
           mkdir -p "$DEB_DIR/usr/lib/systemd/system"
           mkdir -p "$DEB_DIR/usr/share/applications"
+          mkdir -p "$DEB_DIR/usr/lib/libreoffice/share/registry"
 
           # Binary
           cp binary/${{ matrix.artifact }} "$DEB_DIR/usr/local/bin/sd"
@@ -159,6 +160,9 @@ jobs:
 
           # Desktop entry
           cp packaging/desktop/prx-sd.desktop "$DEB_DIR/usr/share/applications/"
+
+          # LibreOffice macro security layer (default protection)
+          install -m644 packaging/libreoffice/prx-sd.xcd "$DEB_DIR/usr/lib/libreoffice/share/registry/prx-sd.xcd"
 
           # Built-in signatures
           cp -r signatures-db/yara/* "$DEB_DIR/etc/prx-sd/yara/" 2>/dev/null || true
@@ -234,6 +238,7 @@ jobs:
 
           # Copy binary as source
           cp binary/${{ matrix.artifact }} ~/rpmbuild/SOURCES/sd-linux-${RPM_ARCH}
+          cp packaging/libreoffice/prx-sd.xcd ~/rpmbuild/SOURCES/prx-sd.xcd
 
           cat > ~/rpmbuild/SPECS/prx-sd.spec << SPEC_EOF
           Name:           prx-sd
@@ -245,6 +250,7 @@ jobs:
           Vendor:         Sylvode LLC
           Packager:       Sylvode LLC <info@sylvode.org>
           Source0:        sd-linux-${RPM_ARCH}
+          Source1:        prx-sd.xcd
           AutoReqProv:    no
           # The ebpf build links libelf and zlib dynamically (P010 L3a).
           Requires:       elfutils-libelf, zlib
@@ -255,6 +261,7 @@ jobs:
 
           %install
           install -Dm755 %{SOURCE0} %{buildroot}%{_bindir}/sd
+          install -Dm644 %{SOURCE1} %{buildroot}%{_libdir}/libreoffice/share/registry/prx-sd.xcd
 
           %post
           mkdir -p /etc/prx-sd/signatures /etc/prx-sd/quarantine /etc/prx-sd/audit
@@ -267,6 +274,7 @@ jobs:
 
           %files
           %{_bindir}/sd
+          %{_libdir}/libreoffice/share/registry/prx-sd.xcd
           SPEC_EOF
 
           # For cross-arch (aarch64 on x86_64 runner), we need to define platform macros

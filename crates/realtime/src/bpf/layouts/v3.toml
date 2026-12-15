@@ -265,6 +265,16 @@ max_entries = "65536"
 type = "BPF_MAP_TYPE_HASH"
 value = "__u32"
 
+[maps.origin_counters]
+key = "__u32"
+max_entries = "OC_MAX"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "__u64"
+
+[maps.origin_ring]
+max_entries = "1024 * 1024"
+type = "BPF_MAP_TYPE_RINGBUF"
+
 [maps.orphan]
 key = "__u32"
 max_entries = "16384"

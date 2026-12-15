@@ -1787,3 +1787,7 @@ int taint_calib(struct bpf_iter__task_file *ctx)
 /* ── Memory layer (B0-L2M): its own source unit in the same skeleton ─── */
 
 #include "memory.bpf.c"
+
+/* ── Origin capture (B0-L6): its own source unit in the same skeleton ── */
+
+#include "origin.bpf.h"

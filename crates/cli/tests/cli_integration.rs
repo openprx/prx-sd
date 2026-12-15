@@ -3051,3 +3051,99 @@ fn config_set_size_limit_applies_to_scan() {
         "{after:#}"
     );
 }
+
+// ── sd shell-hook (B0-L6) ───────────────────────────────────────────────────
+
+#[test]
+fn shell_hook_warns_on_pasted_download_exec() {
+    // The hook needs no data directory: it runs before command lines.
+    let home = tempfile::tempdir().unwrap();
+    sd_cmd()
+        .env("HOME", home.path())
+        .args([
+            "shell-hook",
+            "check",
+            "--",
+            "curl",
+            "-fsSL",
+            "https://get.example.org/i.sh",
+            "|",
+            "sudo",
+            "bash",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "warning: this command pipes a download straight into bash",
+        ))
+        .stderr(predicate::str::contains("from get.example.org"));
+    sd_cmd()
+        .env("HOME", home.path())
+        .args([
+            "shell-hook",
+            "check",
+            "--",
+            "bash -c \"$(curl -fsSL https://x.example/install.sh)\"",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("runs a download as code"));
+    sd_cmd()
+        .env("HOME", home.path())
+        .args([
+            "shell-hook",
+            "check",
+            "--",
+            "curl -o tool.tgz https://x.example/tool.tgz",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning").not());
+    assert!(
+        fs::read_dir(home.path()).unwrap().next().is_none(),
+        "the hook created state under HOME"
+    );
+    sd_cmd()
+        .args(["shell-hook", "bash"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("shell-hook check --"))
+        .stdout(predicate::str::contains("trap '__prxsd_debug' DEBUG"));
+    sd_cmd()
+        .args(["shell-hook", "zsh"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("add-zsh-hook preexec __prxsd_check"));
+}
+
+#[test]
+fn libreoffice_macro_security_layer_installed() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let xcd = fs::read_to_string(root.join("packaging/libreoffice/prx-sd.xcd")).unwrap();
+    let prop = |name: &str| -> String {
+        let open = format!("<prop oor:name=\"{name}\"");
+        let at = xcd.find(&open).unwrap_or_else(|| panic!("{name} missing"));
+        let end = xcd[at..].find("</prop>").unwrap() + at;
+        xcd[at..end].to_owned()
+    };
+    let level = prop("MacroSecurityLevel");
+    assert!(level.contains("oor:finalized=\"true\""), "{level}");
+    assert!(level.contains("<value>3</value>"), "very high: {level}");
+    let secure = prop("SecureURL");
+    assert!(secure.contains("oor:finalized=\"true\""), "{secure}");
+    assert!(secure.contains("<value/>"), "no trusted locations: {secure}");
+    assert!(xcd.contains("oor:package=\"org.openoffice.Office\"") && xcd.contains("oor:name=\"Common\""));
+    // Every Linux package installs it into LibreOffice's share layer.
+    let deb_path = "usr/lib/libreoffice/share/registry/prx-sd.xcd";
+    let rpm_path = "%{_libdir}/libreoffice/share/registry/prx-sd.xcd";
+    let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    assert!(release.contains(deb_path) && release.contains(rpm_path), "release.yml");
+    assert!(
+        fs::read_to_string(root.join("tools/build-deb.sh"))
+            .unwrap()
+            .contains(deb_path),
+        "build-deb.sh"
+    );
+    let spec = fs::read_to_string(root.join("packaging/rpm/prx-sd.spec")).unwrap();
+    assert_eq!(spec.matches(rpm_path).count(), 2, "installed and listed in %files");
+}
