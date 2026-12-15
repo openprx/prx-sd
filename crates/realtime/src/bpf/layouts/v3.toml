@@ -207,6 +207,12 @@ max_entries = "1"
 type = "BPF_MAP_TYPE_ARRAY"
 value = "struct mem_cfg"
 
+[maps.mem_scratch]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_PERCPU_ARRAY"
+value = "struct mem_scratch"
+
 [maps.mem_counters]
 key = "__u32"
 max_entries = "MCNT_MAX"
@@ -562,7 +568,9 @@ kctl_key = ["__u32 magic", "__u32 depth", "__u64 hash"]
 key_owner = ["__u64 tree_id"]
 mem_cfg = ["__u32 flags", "__u32 n_name_lens", "__u32 name_prefix_lens[SOCKNAME_PREFIX_LENS]", "__u32 parent_prefix_lens[SOCKNAME_PREFIX_LENS]", "__u32 n_parent_lens", "__u32 run_user_set", "struct obj_key run_user", "__u32 tmp_set", "__u32 pad", "struct obj_key tmp"]
 mem_event = ["__u64 ts_ns", "__u64 tree_id", "__u64 start", "__u64 end", "__u32 kind", "__u32 tgid", "__u32 tid", "__u32 flags", "__u32 prot", "__u32 aux", "__u32 target", "__u32 detail", "struct obj_key obj"]
+mem_scratch = ["struct name_hashes name", "struct name_hashes parent"]
 mkdir_mark = ["__u64 dentry", "__u64 tree_id", "__u64 ts_ns"]
+name_hashes = ["__u64 exact", "__u64 prefix[SOCKNAME_PREFIX_LENS]"]
 name_scratch = ["char buf[LIT_MAX * 2]"]
 net_cfg = ["__u32 generation", "__u32 flags", "__u32 proxy_ip4", "__u32 proxy_port"]
 net_event = ["__u64 ts_ns", "__u64 tree_id", "__u32 kind", "__u32 tgid", "__u32 uid", "__u32 tree_flags", "__u32 family", "__u32 proto", "__u32 port", "__u32 aux", "__u8 addr[16]", "struct obj_key obj"]

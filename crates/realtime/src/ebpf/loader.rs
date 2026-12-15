@@ -316,7 +316,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use taint_skel::{TaintSkel, TaintSkelBuilder};
+use taint_skel::{OpenTaintSkel, TaintSkel, TaintSkelBuilder};
 
 /// Root of sd's pinned BPF state (design 1.11).
 pub const PIN_ROOT: &str = "/sys/fs/bpf/prx-sd";
@@ -2322,6 +2322,20 @@ fn pinned_capacity(path: &Path) -> Option<u32> {
 /// Opens and loads the taint object per `plan`; `with_syscall` selects the
 /// `SEC("syscall")` control program.
 fn load_taint(plan: &LoadPlan, with_syscall: bool, with_origin: bool) -> Result<TaintSkel<'static>> {
+    let loaded = open_taint(plan, with_syscall, with_origin)?
+        .load()
+        .context("load taint programs");
+    #[cfg(feature = "test-hooks")]
+    if loaded.is_err() {
+        super::sweep::after_failure("taint", &super::sweep::TAINT, || {
+            open_taint(plan, with_syscall, with_origin)
+        });
+    }
+    loaded
+}
+
+/// Opens the taint object and configures it per `plan`, ready to load.
+fn open_taint(plan: &LoadPlan, with_syscall: bool, with_origin: bool) -> Result<OpenTaintSkel<'static>> {
     // The object storage must outlive the skeleton, which the runtime keeps
     // for its whole life; one small leak per load.
     // Allowed under the Box::leak ban: libbpf-rs `OpenObject` needs `'static`
@@ -2418,8 +2432,7 @@ fn load_taint(plan: &LoadPlan, with_syscall: bool, with_origin: bool) -> Result<
     p.origin_setxattr.set_autoload(with_origin);
     p.origin_removexattr.set_autoload(with_origin);
     memory::set_autoload(p, plan, with_syscall);
-
-    open.load().context("load taint programs")
+    Ok(open)
 }
 
 /// Loads the taint object with the optional programs the kernel takes: the

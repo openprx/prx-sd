@@ -121,6 +121,13 @@ struct {
     __type(value, struct mem_cfg);
 } mem_cfg SEC(".maps");
 
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct mem_scratch);
+} mem_scratch SEC(".maps");
+
 /* The tree that created a kernel key, by key address (S15); dropped at key_free. */
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -1220,11 +1227,6 @@ int BPF_PROG(mem_t1_keyperm_fmod, void *key_ref, const struct cred *cred, int ne
 
 /* ── Names: socket-objects, runtime-directory entries, command-server directories ── */
 
-struct name_hashes {
-    __u64 exact;
-    __u64 prefix[SOCKNAME_PREFIX_LENS];
-};
-
 /*
  * FNV-1a 64 of buf[0..n): the exact hash and the prefix hash at each
  * configured length (0: unused). `full` is false when buf holds only the
@@ -1396,14 +1398,18 @@ static __always_inline __u32 name_class(struct dentry *parent, const char *buf, 
     struct mem_cfg *mc = mcfg();
     if (!mc || !n)
         return SC_NONE;
-    struct name_hashes h = {};
-    hash_name(buf, n, full, mc->name_prefix_lens, mc->n_name_lens, &h);
+    __u32 zero = 0;
+    struct mem_scratch *ms = bpf_map_lookup_elem(&mem_scratch, &zero);
+    if (!ms)
+        return SC_NONE;
+    struct name_hashes *h = &ms->name;
+    hash_name(buf, n, full, mc->name_prefix_lens, mc->n_name_lens, h);
     __u32 nl = mc->n_name_lens;
 
     struct obj_key ak = {};
     struct inode *pi = BPF_CORE_READ(parent, d_inode);
     if (pi && obj_key_of(pi, &ak, NULL)) {
-        __u32 c = names_lookup(&ak, 0, 0, &h, nl);
+        __u32 c = names_lookup(&ak, 0, 0, h, nl);
         if (c)
             return c;
     }
@@ -1415,16 +1421,16 @@ static __always_inline __u32 name_class(struct dentry *parent, const char *buf, 
             bool pfull = false;
             __u32 pn = read_dname(parent, pb, &pfull);
             if (pn) {
-                struct name_hashes ph = {};
-                hash_name(pb, pn, pfull, mc->parent_prefix_lens, mc->n_parent_lens, &ph);
-                __u32 c = ph.exact ? names_lookup(&ak, 1, mix64(ph.exact), &h, nl) : SC_NONE;
+                struct name_hashes *ph = &ms->parent;
+                hash_name(pb, pn, pfull, mc->parent_prefix_lens, mc->n_parent_lens, ph);
+                __u32 c = ph->exact ? names_lookup(&ak, 1, mix64(ph->exact), h, nl) : SC_NONE;
                 if (c)
                     return c;
 #pragma unroll
                 for (int j = 0; j < SOCKNAME_PREFIX_LENS; j++) {
-                    if (j >= (int)mc->n_parent_lens || !ph.prefix[j])
+                    if (j >= (int)mc->n_parent_lens || !ph->prefix[j])
                         continue;
-                    c = names_lookup(&ak, 1, mix64(ph.prefix[j]), &h, nl);
+                    c = names_lookup(&ak, 1, mix64(ph->prefix[j]), h, nl);
                     if (c)
                         return c;
                 }
@@ -1486,7 +1492,7 @@ static __always_inline __u32 name_class(struct dentry *parent, const char *buf, 
             return SC_SET_PERSIST;
         path = mix64(path ^ ce);
     }
-    return names_lookup(&rk, (__u32)k, path, &h, nl);
+    return names_lookup(&rk, (__u32)k, path, h, nl);
 }
 
 /* The class of a new dentry (inode hooks: the parent is d_parent, no vfsmount). */
@@ -1533,11 +1539,14 @@ static __always_inline __u32 sock_object_class(struct sock *sk)
     struct mem_cfg *mc = mcfg();
     if (!mc)
         return SC_NONE;
-    struct name_hashes h = {};
-    hash_name(buf, sz, full, mc->name_prefix_lens, mc->n_name_lens, &h);
+    __u32 zero = 0;
+    struct mem_scratch *ms = bpf_map_lookup_elem(&mem_scratch, &zero);
+    if (!ms)
+        return SC_NONE;
+    hash_name(buf, sz, full, mc->name_prefix_lens, mc->n_name_lens, &ms->name);
     struct obj_key ak = {};
     ak.fs = ANCHOR_ABSTRACT;
-    return names_lookup(&ak, 0, 0, &h, mc->n_name_lens);
+    return names_lookup(&ak, 0, 0, &ms->name, mc->n_name_lens);
 }
 
 static __always_inline bool comm_is_systemd(void)

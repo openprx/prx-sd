@@ -73,6 +73,25 @@
 
 #define SOCKNAME_PREFIX_LENS 8
 
+/* The hashes of one name: exact, and the prefix hash at each configured length. */
+struct name_hashes {
+    __u64 exact;
+    __u64 prefix[SOCKNAME_PREFIX_LENS];
+};
+
+/*
+ * The name hashes of one class lookup, in the per-CPU `mem_scratch` value
+ * rather than on the stack: hash_name sets each prefix slot on a branch the
+ * verifier cannot decide, and on the stack every combination of set and
+ * unset slots was a state of its own at each of the NAME_MAX_HASHED bytes,
+ * past the instruction limit; the verifier does not track a map value's
+ * contents.
+ */
+struct mem_scratch {
+    struct name_hashes name;
+    struct name_hashes parent;
+};
+
 /* Bulk (memory) ring kinds (2.6). */
 #define MEV_WX        1 /* anonymous region that was writable gained PROT_EXEC (L1-7) */
 #define MEV_RWX       2 /* anonymous mapping with PROT_WRITE and PROT_EXEC (L1-7) */

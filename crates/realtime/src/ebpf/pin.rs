@@ -39,7 +39,7 @@ use anyhow::{Context, Result};
 use libbpf_rs::skel::{OpenSkel, Skel, SkelBuilder};
 use libbpf_rs::{MapCore, MapFlags, MapHandle};
 use parking_lot::Mutex;
-use selfprot_skel::{SelfprotSkel, SelfprotSkelBuilder};
+use selfprot_skel::{OpenSelfprotSkel, SelfprotSkel, SelfprotSkelBuilder};
 use std::collections::{HashMap, HashSet};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
@@ -455,6 +455,19 @@ pub(super) fn load_selfprot(plan: &SpPlan) -> Result<(SelfprotSkel<'static>, Vec
 /// programs of the links in `skip`. Shared maps are reused through their
 /// pins (the taint object pinned them first).
 fn load_selfprot_skip(plan: &SpPlan, skip: &[&'static str]) -> Result<SelfprotSkel<'static>> {
+    let loaded = open_selfprot(plan, skip)?
+        .load()
+        .context("load self-protection programs");
+    #[cfg(feature = "test-hooks")]
+    if loaded.is_err() {
+        super::sweep::after_failure("selfprot", &super::sweep::SELFPROT, || open_selfprot(plan, skip));
+    }
+    loaded
+}
+
+/// Opens the self-protection object and configures it per `plan`, ready to
+/// load.
+fn open_selfprot(plan: &SpPlan, skip: &[&'static str]) -> Result<OpenSelfprotSkel<'static>> {
     // Allowed under the Box::leak ban for the reason given in `loader::load_taint`:
     // libbpf-rs `OpenObject` needs 'static storage, once per loaded skeleton, no key material.
     #[allow(clippy::disallowed_methods)]
@@ -509,7 +522,7 @@ fn load_selfprot_skip(plan: &SpPlan, skip: &[&'static str]) -> Result<SelfprotSk
             .any(|p| !skip.contains(&p.link) && selected(p, plan, &has) == Some(name.as_str()));
         prog.set_autoload(load);
     }
-    open.load().context("load self-protection programs")
+    Ok(open)
 }
 
 /// Attaches every selected program of `skel` and pins its link under

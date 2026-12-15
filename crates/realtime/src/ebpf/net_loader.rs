@@ -49,7 +49,7 @@ use libbpf_rs::skel::{OpenSkel as _, Skel as _, SkelBuilder as _};
 use libbpf_rs::{MapCore as _, MapFlags, MapHandle};
 use parking_lot::Mutex;
 
-use self::net_skel::{NetSkel, NetSkelBuilder};
+use self::net_skel::{NetSkel, NetSkelBuilder, OpenNetSkel};
 use super::loader::{
     TaintMaps, check_capabilities, handle, prog_fd, run_iter, scope_of, stale_link_paths, unpin_links,
 };
@@ -329,6 +329,17 @@ const OWN_MAPS: [&str; 16] = [
 
 /// Loads the programs `plan` enables, without those in `skip`.
 fn load_net(plan: &NetPlan, skip: &BTreeSet<&'static str>) -> Result<NetSkel<'static>> {
+    let loaded = open_net(plan, skip)?.load().context("load net programs");
+    #[cfg(feature = "test-hooks")]
+    if loaded.is_err() {
+        super::sweep::after_failure("net", &super::sweep::NET, || open_net(plan, skip));
+    }
+    loaded
+}
+
+/// Opens the network object and configures it per `plan` without the
+/// programs in `skip`, ready to load.
+fn open_net(plan: &NetPlan, skip: &BTreeSet<&'static str>) -> Result<OpenNetSkel<'static>> {
     // As `load_taint`: the object storage must outlive the skeleton, which
     // the runtime keeps for its whole life; one small leak per load, no key
     // material.
@@ -404,8 +415,7 @@ fn load_net(plan: &NetPlan, skip: &BTreeSet<&'static str>) -> Result<NetSkel<'st
         let on = plan.enabled(&name) && !skip.contains(name.as_str());
         prog.set_autoload(on);
     }
-
-    open.load().context("load net programs")
+    Ok(open)
 }
 
 /// The optional programs this plan enables.

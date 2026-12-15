@@ -22,6 +22,8 @@ pub mod probe;
 pub mod rule_k;
 pub mod state;
 pub mod stop;
+#[cfg(feature = "test-hooks")]
+pub mod sweep;
 
 pub use actions::{
     AUTOMATIC_ACTION_DISABLED, ActionDispatcher, ActionExecutor, ActionResult, ActionSender, DispatcherConfig,

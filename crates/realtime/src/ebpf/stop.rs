@@ -48,7 +48,7 @@ mod stop_skel {
     include!(concat!(env!("OUT_DIR"), "/stop.skel.rs"));
 }
 
-use stop_skel::{StopSkel, StopSkelBuilder};
+use stop_skel::{OpenStopSkel, StopSkel, StopSkelBuilder};
 
 // ── ABI of bpf/stop.h ───────────────────────────────────────────────────────
 
@@ -222,6 +222,25 @@ fn open_and_load<'obj>(
     task_storage: bool,
     plan: &Plan,
 ) -> Result<StopSkel<'obj>> {
+    let loaded = open_stop(storage, maps_dir, task_storage, plan)?
+        .load()
+        .context("load stop programs");
+    #[cfg(feature = "test-hooks")]
+    if loaded.is_err() {
+        super::sweep::after_failure("stop", &super::sweep::STOP, || {
+            open_stop(super::sweep::storage(), maps_dir, task_storage, plan)
+        });
+    }
+    loaded
+}
+
+/// Opens the stop object and configures it per `plan`, ready to load.
+fn open_stop<'obj>(
+    storage: &'obj mut MaybeUninit<libbpf_rs::OpenObject>,
+    maps_dir: &Path,
+    task_storage: bool,
+    plan: &Plan,
+) -> Result<OpenStopSkel<'obj>> {
     // The shared maps must exist: libbpf would otherwise create and pin
     // empty ones, and the refusals would read nothing.
     let trust_map = if task_storage { "proc_trust" } else { "proc_trust_fb" };
@@ -307,8 +326,7 @@ fn open_and_load<'obj>(
     p.stop_ioctl_compat_lsm.set_autoload(plan.lsm_on(16));
     p.stop_ioctl_compat_fmod.set_autoload(plan.fmod_on(16));
     p.stop_kc11_trace.set_autoload(plan.trace);
-
-    open.load().context("load stop programs")
+    Ok(open)
 }
 
 /// The programs to attach: `(link name, program, enabled)`.
