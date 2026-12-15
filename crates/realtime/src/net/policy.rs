@@ -8,7 +8,9 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::abi::{PROXY_ADDR, PROXY_PORT};
-use crate::taint::{ID_FWD, TS_DOC_READ, TS_DOC_SEND_ALLOWED, TS_STOPPING};
+use crate::taint::{
+    ID_CMDSRV, ID_FWD, ID_LOCALADMIN, ID_RESOLVER, TS_DOC_READ, TS_DOC_SEND_ALLOWED, TS_STOPPING, Tier,
+};
 
 // ── Family table (4.2, 4.4, M16) ────────────────────────────────────────────
 
@@ -68,8 +70,20 @@ pub struct Caller {
 pub struct Listener {
     /// Identity bits of the listening program (`ID_FWD` for forwarders).
     pub id_bits: u32,
-    /// The governed tree that owns it, 0 when not governed.
+    /// The governed tree that owns it (for a UDP socket, its governed
+    /// user), 0 when not governed.
     pub owner_tree: u64,
+    /// Bound or listened by a root process that is not governed
+    /// (`SKT_ROOT_OWNER`).
+    pub root_daemon: bool,
+}
+
+impl Listener {
+    /// Its use counts as a send (4.2 1a): a shipped forwarder, or a root
+    /// daemon that is not governed.
+    pub const fn counts_as_send(&self) -> bool {
+        self.id_bits & ID_FWD != 0 || (self.root_daemon && self.owner_tree == 0)
+    }
 }
 
 /// One connect or unconnected send.
@@ -109,8 +123,15 @@ pub enum NetVerdict {
     RefuseDnsSquat,
     /// Refused: an IOC address.
     RefuseIoc,
-    /// Refused by P1 (4.3 order 1); `forwarder` for a loopback forwarder.
-    RefuseP1 { forwarder: bool },
+    /// Refused by P1 (4.3 order 1); `forwarder` for a loopback listener
+    /// that counts as a send (a forwarder or a root daemon). `prompt` is
+    /// false for a raced tag (S-4: refused and counted only).
+    RefuseP1 { forwarder: bool, prompt: bool },
+    /// Refused: a local resolver reached on another port than 53 (D-3).
+    RefuseResolver,
+    /// Refused: a privileged loopback control listener (a command server,
+    /// a local-admin daemon).
+    RefuseLocalAdmin,
 }
 
 impl NetVerdict {
@@ -120,7 +141,7 @@ impl NetVerdict {
 
     /// Whether the refusal raises a P1 prompt.
     pub const fn prompts(self) -> bool {
-        matches!(self, Self::RefuseP1 { .. })
+        matches!(self, Self::RefuseP1 { prompt: true, .. })
     }
 }
 
@@ -158,24 +179,40 @@ pub fn decide(caller: Option<Caller>, dest: Dest, net: &impl NetView) -> NetVerd
     if flags & TS_STOPPING != 0 {
         return NetVerdict::RefuseStopping;
     }
+    let p1 = |forwarder| NetVerdict::RefuseP1 {
+        forwarder,
+        prompt: !c.tag_race,
+    };
     let (proxy_ip, _) = net.proxy();
     let v4 = match dest.addr {
         IpAddr::V4(v4) => Some(v4),
         IpAddr::V6(v6) => v6.to_ipv4_mapped(),
     };
-    if dest.port == 53 && net.dns_redirect() && v4 != Some(proxy_ip) {
-        if !net.proxy_is_sd() {
-            return NetVerdict::RefuseDnsSquat;
+    if dest.port == 53 && v4 != Some(proxy_ip) {
+        if net.dns_redirect() {
+            if !net.proxy_is_sd() {
+                return NetVerdict::RefuseDnsSquat;
+            }
+            return NetVerdict::RedirectDns;
         }
-        return NetVerdict::RedirectDns;
+        // No proxy (D-DNS): after a document read a query is a send, loopback included (S-9).
+        if p1_refuses(flags) {
+            return p1(false);
+        }
     }
     if loopback(dest.addr) {
         let l = net.listener(dest).unwrap_or_default();
-        if l.id_bits & ID_FWD != 0 {
+        if l.id_bits & ID_RESOLVER != 0 && dest.port != 53 {
+            return NetVerdict::RefuseResolver;
+        }
+        if l.id_bits & (ID_CMDSRV | ID_LOCALADMIN) != 0 {
+            return NetVerdict::RefuseLocalAdmin;
+        }
+        if l.counts_as_send() {
             if p1_refuses(flags) {
-                return NetVerdict::RefuseP1 { forwarder: true };
+                return p1(true);
             }
-            return NetVerdict::Allow { connected: true };
+            return NetVerdict::Allow { connected: !missing };
         }
         if l.owner_tree != 0 && l.owner_tree != c.tree && !c.tag_race {
             return NetVerdict::Relay {
@@ -189,9 +226,80 @@ pub fn decide(caller: Option<Caller>, dest: Dest, net: &impl NetView) -> NetVerd
         return NetVerdict::RefuseIoc;
     }
     if p1_refuses(flags) {
-        return NetVerdict::RefuseP1 { forwarder: false };
+        return p1(false);
     }
     NetVerdict::Allow { connected: !missing }
+}
+
+// ── Degraded rows (design 1.9) ──────────────────────────────────────────────
+
+/// D-P1 (`b0_degraded` bit 7): the cgroup programs cannot check the caller
+/// (KC-6), so a socket shared with another process can race the decision.
+pub const D_P1: u32 = 1 << 7;
+/// D-NETPROG (bit 20): network programs this tier wants are not loaded or
+/// attached (S-13); with none at all P1 is unavailable.
+pub const D_NETPROG: u32 = 1 << 20;
+/// D-DNS (bit 21): governed DNS is not rewritten to the proxy; after a
+/// document read every query is refused as a send (S-9), and lists and the
+/// tunnelling rule do not apply.
+pub const D_DNS: u32 = 1 << 21;
+/// D-SOCK (bit 22): a socket outside the family table is not refused in
+/// the kernel; its governed creator is killed instead (tier 2, S-2).
+pub const D_SOCK: u32 = 1 << 22;
+/// D-UCONN (bit 23): Unix-stream connects to resolvers and forwarders are
+/// counted and prompted but not refused (tier 2, D-3 and D-2).
+pub const D_UCONN: u32 = 1 << 23;
+
+/// What the network layer's degraded rows depend on.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetStatus {
+    /// The programs are attached and their generation is current.
+    pub running: bool,
+    pub tier: Tier,
+    /// The cgroup programs check the caller (KC-6).
+    pub tgid_check: bool,
+    /// `net_cfg.flags` as set at the flip (`NCF_*`).
+    pub cfg_flags: u32,
+    /// Programs this tier wants that are not attached.
+    pub missing: Vec<&'static str>,
+}
+
+impl NetStatus {
+    /// The layer did not start: P1 is unavailable.
+    pub fn unavailable(tier: Tier) -> Self {
+        Self {
+            tier,
+            ..Self::default()
+        }
+    }
+
+    /// The `b0_degraded` bits of this layer.
+    pub const fn degraded_rows(&self) -> u32 {
+        use super::abi::{NCF_DNS_REDIRECT, NCF_T1_CREATE, NCF_T1_UCONN};
+        if matches!(self.tier, Tier::Off) {
+            return 0;
+        }
+        if !self.running {
+            return D_NETPROG | D_DNS | D_SOCK | D_UCONN;
+        }
+        let mut rows = 0;
+        if !self.tgid_check {
+            rows |= D_P1;
+        }
+        if !self.missing.is_empty() {
+            rows |= D_NETPROG;
+        }
+        if self.cfg_flags & NCF_DNS_REDIRECT == 0 {
+            rows |= D_DNS;
+        }
+        if self.cfg_flags & NCF_T1_CREATE == 0 {
+            rows |= D_SOCK;
+        }
+        if self.cfg_flags & NCF_T1_UCONN == 0 {
+            rows |= D_UCONN;
+        }
+        rows
+    }
 }
 
 /// P1 order 2 (4.3): `TS_NET_CONNECTED` already set, then a document
@@ -304,7 +412,13 @@ mod tests {
     fn document_read_then_remote_connect_is_refused_with_a_prompt() {
         let v = view();
         let r = decide(gov(1, TS_DOC_READ), dest("198.18.0.5", 443), &v);
-        assert_eq!(r, NetVerdict::RefuseP1 { forwarder: false });
+        assert_eq!(
+            r,
+            NetVerdict::RefuseP1 {
+                forwarder: false,
+                prompt: true
+            }
+        );
         assert!(r.prompts());
         let allowed = decide(gov(1, TS_DOC_READ | TS_DOC_SEND_ALLOWED), dest("198.18.0.5", 443), &v);
         assert_eq!(allowed, NetVerdict::Allow { connected: true });
@@ -324,22 +438,101 @@ mod tests {
         });
         assert_eq!(
             decide(c, dest("198.18.0.5", 443), &v),
-            NetVerdict::RefuseP1 { forwarder: false }
+            NetVerdict::RefuseP1 {
+                forwarder: false,
+                prompt: true
+            }
         );
     }
 
     #[test]
-    fn a_raced_tag_fails_closed() {
+    fn a_raced_tag_fails_closed_without_a_prompt() {
+        // S-4: refused and counted; the other process's prompt would be misleading.
         let v = view();
         let c = Some(Caller {
             tree: 1,
             tree_flags: Some(0),
             tag_race: true,
         });
+        let r = decide(c, dest("198.18.0.5", 443), &v);
         assert_eq!(
-            decide(c, dest("198.18.0.5", 443), &v),
-            NetVerdict::RefuseP1 { forwarder: false }
+            r,
+            NetVerdict::RefuseP1 {
+                forwarder: false,
+                prompt: false
+            }
         );
+        assert!(!r.prompts());
+    }
+
+    #[test]
+    fn dns_without_the_proxy_is_a_send_after_a_document_read() {
+        // S-9: the redirect is off (D-DNS): a query to any resolver, loopback included.
+        let mut v = view();
+        v.redirect = false;
+        for a in ["8.8.8.8", "127.0.0.53"] {
+            assert!(decide(gov(1, TS_DOC_READ), dest(a, 53), &v).prompts(), "{a}");
+        }
+        assert!(decide(gov(1, 0), dest("127.0.0.53", 53), &v).allowed());
+    }
+
+    #[test]
+    fn resolvers_off_port_53_and_privileged_listeners_are_refused() {
+        let mut v = view();
+        let resolver = Listener {
+            id_bits: ID_RESOLVER,
+            ..Listener::default()
+        };
+        v.listeners.insert(5353, resolver);
+        assert_eq!(
+            decide(gov(1, 0), dest("127.0.0.1", 5353), &v),
+            NetVerdict::RefuseResolver
+        );
+        for bits in [ID_CMDSRV, ID_LOCALADMIN] {
+            v.listeners.insert(
+                8384,
+                Listener {
+                    id_bits: bits,
+                    ..Listener::default()
+                },
+            );
+            assert_eq!(
+                decide(gov(1, 0), dest("127.0.0.1", 8384), &v),
+                NetVerdict::RefuseLocalAdmin
+            );
+        }
+    }
+
+    #[test]
+    fn a_root_daemon_listener_counts_as_a_send() {
+        let mut v = view();
+        let cupsd = Listener {
+            root_daemon: true,
+            ..Listener::default()
+        };
+        v.listeners.insert(631, cupsd);
+        assert_eq!(
+            decide(gov(1, TS_DOC_READ), dest("127.0.0.1", 631), &v),
+            NetVerdict::RefuseP1 {
+                forwarder: true,
+                prompt: true
+            }
+        );
+        assert_eq!(
+            decide(gov(1, 0), dest("127.0.0.1", 631), &v),
+            NetVerdict::Allow { connected: true }
+        );
+        // A root listener that is governed is a tree of its own, not a daemon.
+        let governed_root = Listener {
+            root_daemon: true,
+            owner_tree: 7,
+            ..Listener::default()
+        };
+        v.listeners.insert(632, governed_root);
+        assert!(matches!(
+            decide(gov(1, TS_DOC_READ), dest("127.0.0.1", 632), &v),
+            NetVerdict::Relay { to: 7, .. }
+        ));
     }
 
     /// `p1_loopback_and_unix_never_count` (the inet part).
@@ -363,12 +556,15 @@ mod tests {
             1080,
             Listener {
                 id_bits: ID_FWD,
-                owner_tree: 0,
+                ..Listener::default()
             },
         );
         assert_eq!(
             decide(gov(1, TS_DOC_READ), dest("127.0.0.1", 1080), &v),
-            NetVerdict::RefuseP1 { forwarder: true }
+            NetVerdict::RefuseP1 {
+                forwarder: true,
+                prompt: true
+            }
         );
         assert_eq!(
             decide(gov(1, 0), dest("127.0.0.1", 1080), &v),
@@ -383,8 +579,8 @@ mod tests {
         v.listeners.insert(
             9000,
             Listener {
-                id_bits: 0,
                 owner_tree: 2,
+                ..Listener::default()
             },
         );
         assert_eq!(
@@ -425,6 +621,7 @@ mod tests {
             decide(gov(1, 0), dest("8.8.8.8", 53), &v),
             NetVerdict::Allow { connected: true }
         );
+        assert!(decide(gov(1, TS_DOC_READ), dest("8.8.8.8", 53), &v).prompts(), "S-9");
     }
 
     /// `n_ioc_address_refused_for_untrusted`.
@@ -458,6 +655,37 @@ mod tests {
         assert!(!egress_drops(TS_DOC_READ, false, false), "loopback");
         assert!(!egress_drops(TS_DOC_READ | TS_DOC_SEND_ALLOWED, true, false));
         assert!(!egress_drops(0, true, false));
+    }
+
+    #[test]
+    fn degraded_rows_follow_what_was_attached() {
+        use crate::net::abi::{NCF_DNS_REDIRECT, NCF_T1_CREATE, NCF_T1_OPEN, NCF_T1_SEND, NCF_T1_UCONN};
+        assert_eq!(NetStatus::unavailable(Tier::Off).degraded_rows(), 0);
+        assert_eq!(
+            NetStatus::unavailable(Tier::Tier1).degraded_rows(),
+            D_NETPROG | D_DNS | D_SOCK | D_UCONN
+        );
+        let t1 = NetStatus {
+            running: true,
+            tier: Tier::Tier1,
+            tgid_check: true,
+            cfg_flags: NCF_DNS_REDIRECT | NCF_T1_CREATE | NCF_T1_SEND | NCF_T1_OPEN | NCF_T1_UCONN,
+            missing: Vec::new(),
+        };
+        assert_eq!(t1.degraded_rows(), 0);
+        let t2 = NetStatus {
+            tier: Tier::Tier2,
+            cfg_flags: NCF_DNS_REDIRECT,
+            ..t1
+        };
+        assert_eq!(t2.degraded_rows(), D_SOCK | D_UCONN);
+        let kc6 = NetStatus {
+            tgid_check: false,
+            missing: vec!["net_sockops"],
+            cfg_flags: 0,
+            ..t2
+        };
+        assert_eq!(kc6.degraded_rows(), D_P1 | D_NETPROG | D_DNS | D_SOCK | D_UCONN);
     }
 
     /// `p1_reverse_order_refuses_open` (the decision part).

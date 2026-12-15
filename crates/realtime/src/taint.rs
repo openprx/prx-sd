@@ -138,6 +138,10 @@ pub const ID_CMDPAT: u32 = 1 << 5;
 pub const ID_NETFETCH: u32 = 1 << 6;
 /// Helper identity of the package-manager family (TR-11).
 pub const ID_PKGHELPER: u32 = 1 << 7;
+/// A local name resolver (`resolvers` set, B0-L7N D-3).
+pub const ID_RESOLVER: u32 = 1 << 14;
+/// A privileged daemon with a loopback control listener (`local-admin` set, B0-L7N).
+pub const ID_LOCALADMIN: u32 = 1 << 15;
 
 /// `TrustedVal::uid` of a grant that applies to every uid.
 pub const TRUST_ANY_UID: u32 = u32::MAX;

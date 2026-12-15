@@ -431,11 +431,19 @@ pub enum DegradedRow {
     SyncRootRename,
     /// D-MAP, bit 19 (design revision 6.1, G2).
     MappedTrustedWrite,
+    /// D-NETPROG, bit 20: network programs missing (B0-L7N, S-13).
+    NetPrograms,
+    /// D-DNS, bit 21: governed DNS not proxied (B0-L7N, S-9).
+    DnsUnproxied,
+    /// D-SOCK, bit 22: refused socket families kill the creator (B0-L7N, S-2).
+    SocketFamilies,
+    /// D-UCONN, bit 23: Unix connects to resolvers and forwarders not refused (B0-L7N).
+    UnixConnects,
 }
 
 impl DegradedRow {
     /// Every row, in bit order.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 24] = [
         Self::A2RootUnlink,
         Self::A2SnapshotIoctl,
         Self::A3RenameInto,
@@ -456,6 +464,10 @@ impl DegradedRow {
         Self::ServiceAbsentT2,
         Self::SyncRootRename,
         Self::MappedTrustedWrite,
+        Self::NetPrograms,
+        Self::DnsUnproxied,
+        Self::SocketFamilies,
+        Self::UnixConnects,
     ];
 
     /// The fixed bit number of the row.
@@ -481,6 +493,10 @@ impl DegradedRow {
             Self::ServiceAbsentT2 => 17,
             Self::SyncRootRename => 18,
             Self::MappedTrustedWrite => 19,
+            Self::NetPrograms => 20,
+            Self::DnsUnproxied => 21,
+            Self::SocketFamilies => 22,
+            Self::UnixConnects => 23,
         }
     }
 
@@ -1931,6 +1947,16 @@ mod tests {
         sorted.sort_by_key(|row| row.bit());
         assert_eq!(sorted, high);
         assert_eq!(DegradedRow::from_bits(0), Vec::new());
+        // The network layer's bits (prx-sd-realtime net::policy).
+        {
+            use prx_sd_realtime::net::policy::{D_DNS, D_NETPROG, D_P1, D_SOCK, D_UCONN};
+            assert_eq!(D_P1, DegradedRow::P1CgroupFallback.mask());
+            assert_eq!(D_NETPROG, DegradedRow::NetPrograms.mask());
+            assert_eq!(D_DNS, DegradedRow::DnsUnproxied.mask());
+            assert_eq!(D_SOCK, DegradedRow::SocketFamilies.mask());
+            assert_eq!(D_UCONN, DegradedRow::UnixConnects.mask());
+            assert_eq!(prx_sd_realtime::memory::D_MAP, DegradedRow::MappedTrustedWrite.mask());
+        }
         assert_eq!(
             DegradedRow::from_bits(DegradedRow::A2RootUnlink.mask() | DegradedRow::TaintedRootT2.mask()),
             vec![DegradedRow::TaintedRootT2, DegradedRow::A2RootUnlink]

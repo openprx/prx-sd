@@ -1595,6 +1595,7 @@ impl TaintMaps {
                     marked.push((kdev, e.fs, state.reason));
                 }
             }
+            drop(table);
         }
         for (kdev, fs, reason) in marked {
             tracing::info!(

@@ -148,7 +148,8 @@ fn thaw_below(dir: &Path) {
 
 fn thaw_scopes() {
     for cell in &SCOPES {
-        if let Some(dir) = cell.lock().take() {
+        let dir = cell.lock().take();
+        if let Some(dir) = dir {
             thaw_below(&dir);
         }
     }

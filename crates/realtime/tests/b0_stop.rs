@@ -40,7 +40,9 @@
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_possible_wrap,
-    clippy::significant_drop_tightening
+    clippy::significant_drop_tightening,
+    // Helper processes are stopped and killed by the code under test, never waited for.
+    clippy::zombie_processes
 )]
 
 mod b0_stop_support;
@@ -372,8 +374,7 @@ fn which(name: &str) -> PathBuf {
         .iter()
         .map(|d| Path::new(d).join(name))
         .find(|p| p.exists())
-        .map(|p| fs::canonicalize(p).unwrap())
-        .unwrap_or_else(|| panic!("{name} not found"))
+        .map_or_else(|| panic!("{name} not found"), |p| fs::canonicalize(p).unwrap())
 }
 
 fn assert_host_pidns() {
@@ -844,7 +845,7 @@ fn m_freeze_includes_late_fork() {
     if let Some(cg) = &rep.cgroup
         && cg.path.exists()
     {
-        assert!(cgroup::procs(&cg.path).unwrap_or_default().is_empty());
+        assert_eq!(cgroup::procs(&cg.path).unwrap_or_default(), Vec::<u32>::new());
     }
     helper.reap();
 }
@@ -870,7 +871,7 @@ fn sigstop_fallback_without_cgroup() {
     assert!(rep.sigstopped >= pids.len(), "{rep:?}");
     // Every member was stopped (state T) before the first SIGKILL.
     let states = ops.stopped_at_first_kill.unwrap();
-    assert!(!states.is_empty());
+    assert_ne!(states.len(), 0);
     for (pid, st) in states {
         assert_eq!(st, Some('T'), "member {pid} was not stopped before the kill");
     }
@@ -1006,8 +1007,8 @@ impl StopOps for Observe {
     fn same_process(&mut self, m: &TreeMember) -> bool {
         self.inner.same_process(m)
     }
-    fn tracer(&mut self, m: &TreeMember) -> Option<u32> {
-        self.inner.tracer(m)
+    fn tracers(&mut self, m: &TreeMember) -> Vec<u32> {
+        self.inner.tracers(m)
     }
     fn capturer(&self) -> ProcExeCapture {
         self.inner.capturer()
@@ -1143,7 +1144,10 @@ fn kill_uses_pidfd_and_survives_pid_reuse() {
 
 /// Sets `TS_STOPPING` on a governed `attempts` helper, lets it try every
 /// refused operation, clears the flag and returns its errnos.
-fn attempts(h: &mut H) -> Option<(Vec<(String, i32)>, i64, i64)> {
+/// The errnos of each refused operation, then two counters.
+type Attempts = (Vec<(String, i32)>, i64, i64);
+
+fn attempts(h: &mut H) -> Option<Attempts> {
     if !h.tier1() {
         assert!(!h.stop_rt.refusals_in_kernel(), "tier 2 attaches no stop refusals");
         eprintln!("skipped: tier 1 only (this kernel runs {:?})", h.decision.tier);

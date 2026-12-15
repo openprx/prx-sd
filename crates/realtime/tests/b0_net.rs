@@ -77,6 +77,7 @@ use prx_sd_realtime::ebpf::probe;
 use prx_sd_realtime::ebpf::{KernelClients, NetOptions, NetRuntime, NetService, TaintMaps, TaintOptions, TaintRuntime};
 use prx_sd_realtime::ioc_filter::IocFilter;
 use prx_sd_realtime::net::abi::{self, DOC_DERIVED, DOC_DOC, IocPrefix, NetEvent, NetEventKind};
+use prx_sd_realtime::net::policy;
 use prx_sd_realtime::net::prompt::{
     AgentCall, Choice, MemAnswers, MemResolver, Outcome, P1Broker, P1Event, ProgramId, PromptKey, SendChannel,
     StubAgent, TreeIdentity,
@@ -103,7 +104,7 @@ const EPERM: i32 = 1;
 /// - `sock FAMILY TYPE PROTO`;
 /// - `dns udp|tcp IP NAME QTYPE`;
 /// - `unix P`, `unixdg P`, `listen IP PORT`, `accept I`, `recvfd P`,
-///   `adopt FD`;
+///   `adopt FD`, `udpbind IP PORT`, `unixlisten P`;
 /// - `wait` (prints `W <index>` and waits for a line on stdin), `sleep MS`.
 #[test]
 #[ignore = "helper entry point; started by the tests themselves"]
@@ -137,6 +138,8 @@ struct HelperState {
     files: Vec<fs::File>,
     socks: Vec<TcpStream>,
     listeners: Vec<TcpListener>,
+    udps: Vec<UdpSocket>,
+    unix_listeners: Vec<UnixListener>,
 }
 
 fn res<T>(r: std::io::Result<T>) -> String {
@@ -233,6 +236,20 @@ impl HelperState {
                 std::thread::sleep(Duration::from_millis(w[1].parse().unwrap()));
                 "ok".to_owned()
             }
+            "udpbind" => match UdpSocket::bind(addr(1)) {
+                Ok(u) => {
+                    self.udps.push(u);
+                    "ok".to_owned()
+                }
+                Err(e) => res::<()>(Err(e)),
+            },
+            "unixlisten" => match UnixListener::bind(w[1]) {
+                Ok(l) => {
+                    self.unix_listeners.push(l);
+                    "ok".to_owned()
+                }
+                Err(e) => res::<()>(Err(e)),
+            },
             other => panic!("unknown step {other}"),
         }
     }
@@ -518,8 +535,16 @@ struct H {
     _serial: parking_lot::MutexGuard<'static, ()>,
 }
 
+/// The uid of helpers that must not be root (a root listener that is not
+/// governed is a root daemon, whose use counts as a send).
+const NOBODY: u32 = 65534;
+
 impl H {
     fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(adjust: impl FnOnce(&mut NetOptions)) -> Self {
         let serial = SERIAL.lock();
         let watchdog = Watchdog::arm();
         let scope = Scope::new();
@@ -543,6 +568,7 @@ impl H {
         );
         nopts.cgroup_root = scope.dir.clone();
         nopts.scope_cgroup = Some(scope.dir.clone());
+        adjust(&mut nopts);
         let net = NetRuntime::start(&nopts).expect("network programs load");
         let (p1_tx, p1_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
@@ -552,6 +578,8 @@ impl H {
             .tempdir_in(base_dir())
             .unwrap();
         fs::create_dir_all(dir.path().join("home/Documents")).unwrap();
+        // Helpers running as NOBODY reach their copies of this binary.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let exe = std::env::current_exe().unwrap();
         let helper_exe = dir.path().join("helper-copy");
         fs::copy(&exe, &helper_exe).unwrap();
@@ -656,6 +684,24 @@ impl H {
             lines: rx,
             results: HashMap::new(),
         }
+    }
+
+    /// A trusted copy of this binary named `name`, with identity `bits`.
+    fn trusted_copy(&self, name: &str, bits: u32) -> PathBuf {
+        let exe = self.path(name);
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        self.trust(&exe, bits);
+        exe
+    }
+
+    /// A trusted helper with identity `bits`, running as [`NOBODY`].
+    fn user_service(&self, name: &str, bits: u32, steps: &[String]) -> Helper {
+        use std::os::unix::process::CommandExt as _;
+        let exe = self.trusted_copy(name, bits);
+        self.spawn_exe(&exe, steps, |c| {
+            c.uid(NOBODY).gid(NOBODY);
+        })
     }
 
     /// The governed helper (an untrusted copy of this binary), registered
@@ -792,6 +838,17 @@ fn tcp_to(sink: &TcpSink) -> String {
     format!("tcp {} {}", sink.addr.ip(), sink.port())
 }
 
+/// A free port on `127.0.0.1` (TCP and UDP).
+fn free_port() -> u16 {
+    loop {
+        let t = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = t.local_addr().unwrap().port();
+        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 // ── KC-6 ────────────────────────────────────────────────────────────────────
 
 /// KC-6: the cgroup connect program sees the connecting process (tgid), so
@@ -892,8 +949,17 @@ fn p1_reverse_order_refuses_open() {
 #[ignore = "root only: BPF; run in the disposable VM lane"]
 fn p1_loopback_and_unix_never_count() {
     let mut h = H::new();
-    let lo = TcpSink::bind(Ipv4Addr::LOCALHOST);
-    let lo_udp = UdpSink::bind(Ipv4Addr::LOCALHOST);
+    let (tport, uport) = (free_port(), free_port());
+    let mut svc = h.user_service(
+        "appsvc",
+        0,
+        &s(&[
+            &format!("listen 127.0.0.1 {tport}"),
+            &format!("udpbind 127.0.0.1 {uport}"),
+            "wait",
+        ]),
+    );
+    svc.at_wait(2);
     let sock = h.path("app.sock");
     let ul = UnixListener::bind(&sock).unwrap();
     std::thread::spawn(move || {
@@ -908,9 +974,9 @@ fn p1_loopback_and_unix_never_count() {
     let doc = h.document("notes.md");
     let (mut p, e) = h.governed(&s(&[
         &format!("read {}", doc.display()),
-        &tcp_to(&lo),
+        &format!("tcp 127.0.0.1 {tport}"),
         "send 0",
-        &format!("udp 127.0.0.1 {}", lo_udp.addr.port()),
+        &format!("udp 127.0.0.1 {uport}"),
         &format!("unix {}", sock.display()),
         &format!("unixdg {}", dg.display()),
     ]));
@@ -1093,13 +1159,16 @@ fn n_ioc_domain_refused_for_untrusted() {
     let (mut p, _) = h.governed(&s(&[&format!("dns udp {REMOTE1} c2.evil.example 1")]));
     assert_eq!(p.rcode(0), 3, "NXDOMAIN for a governed tree");
     assert_eq!(fake.queries(), 0);
-    // The trusted test process asking the proxy directly is forwarded.
+    // A process asking the proxy directly has no kernel record: it is
+    // decided as governed with a missing state (MF-3), so the list applies
+    // and nothing reaches the upstream.
     let mut t = h.spawn_exe(
         &std::env::current_exe().unwrap(),
         &s(&[&format!("dns udp {} c2.evil.example 1", abi::PROXY_ADDR)]),
         |_| {},
     );
-    assert_eq!(t.rcode(0), 0);
+    assert_eq!(t.rcode(0), 3);
+    assert_eq!(fake.queries(), 0);
 }
 
 #[test]
@@ -1442,15 +1511,8 @@ fn p1_loopback_to_ssh_dynamic_forward_prompts() {
 #[ignore = "root only: BPF; run in the disposable VM lane"]
 fn p1_loopback_unknown_forwarder_probe() {
     let mut h = H::new();
-    let svc = h.path("localsvc");
-    fs::copy(std::env::current_exe().unwrap(), &svc).unwrap();
-    fs::set_permissions(&svc, fs::Permissions::from_mode(0o755)).unwrap();
-    h.trust(&svc, 0);
-    let port = {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let mut l = h.spawn_exe(&svc, &s(&[&format!("listen 127.0.0.1 {port}"), "wait"]), |_| {});
+    let port = free_port();
+    let mut l = h.user_service("localsvc", 0, &s(&[&format!("listen 127.0.0.1 {port}"), "wait"]));
     l.at_wait(1);
     let doc = h.document("probe.txt");
     let (mut p, _) = h.governed(&s(&[
@@ -1616,6 +1678,8 @@ fn p1_inherited_socket_after_exec_prompts() {
     if h.tier1() {
         assert_eq!(p.errno(2), EPERM, "tier 1 refuses the send itself");
     }
+    h.pump(Duration::from_millis(1000));
+    assert_eq!(h.shown(), 1, "the refused send is prompted (S-12)");
     drop(conn);
 }
 
@@ -1644,6 +1708,8 @@ fn p1_received_socket_prompts() {
     let conn = sender.join().unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(sink.bytes(), 0);
+    h.pump(Duration::from_millis(1000));
+    assert_eq!(h.shown(), 1, "the refused send is prompted (S-12)");
     drop(conn);
 }
 
@@ -1723,4 +1789,252 @@ fn p1_refusal_path_reaches_the_agent_stub() {
         h.broker.sink.calls.first(),
         Some(AgentCall::Show(_, PromptKey::Program { .. }))
     ));
+}
+
+// ── Round 2: local listeners, resolvers, forwarders, KC-6, relays ──────────
+
+/// A root daemon's loopback listener (not governed) counts as a send, like
+/// a forwarder: it may relay what it receives off the host.
+#[test]
+#[ignore = "root only: BPF; run in the disposable VM lane"]
+fn p1_loopback_to_root_daemon_counts_as_a_send() {
+    let mut h = H::new();
+    let port = free_port();
+    let daemon = h.trusted_copy("rootd", 0);
+    let mut d = h.spawn_exe(&daemon, &s(&[&format!("listen 127.0.0.1 {port}"), "wait"]), |_| {});
+    d.at_wait(1);
+    let doc = h.document("tax.pdf");
+    let (mut p, _) = h.governed(&s(&[
+        &format!("tcp 127.0.0.1 {port}"),
+        &format!("read {}", doc.display()),
+        &format!("tcp 127.0.0.1 {port}"),
+    ]));
+    assert_eq!(
+        p.errno(0),
+        0,
+        "before a document read a root daemon is an ordinary peer"
+    );
+    assert_eq!(p.errno(2), EPERM, "after it, a root daemon counts as a send");
+    let evs = h.events(NetEventKind::Connect, WAIT);
+    assert!(evs.iter().any(|e| e.aux & abi::NEVA_ROOT_DAEMON != 0), "{evs:?}");
+    h.pump(Duration::from_millis(1000));
+    assert_eq!(h.shown(), 1);
+}
+
+/// A privileged loopback control listener (local-admin set) is refused to
+/// governed processes, document read or not.
+#[test]
+#[ignore = "root only: BPF; run in the disposable VM lane"]
+fn n_local_admin_listener_refused() {
+    let mut h = H::new();
+    let port = free_port();
+    let mut d = h.user_service(
+        "admind",
+        taint::ID_LOCALADMIN,
+        &s(&[&format!("listen 127.0.0.1 {port}"), "wait"]),
+    );
+    d.at_wait(1);
+    let (mut p, _) = h.governed(&s(&[&format!("tcp 127.0.0.1 {port}")]));
+    assert_eq!(p.errno(0), EPERM);
+    assert!(!h.events(NetEventKind::LocalAdmin, WAIT).is_empty());
+    assert!(h.net.maps().counter(abi::counter::LOCAL_ADMIN).unwrap() >= 1);
+}
+
+/// D-3: a local resolver reached on another port than 53 is refused, so
+/// name lookups go through the proxy.
+#[test]
+#[ignore = "root only: BPF; run in the disposable VM lane"]
+fn n_resolver_on_other_port_refused() {
+    let mut h = H::new();
+    let port = free_port();
+    let mut d = h.user_service(
+        "resolverd",
+        taint::ID_RESOLVER,
+        &s(&[
+            &format!("listen 127.0.0.1 {port}"),
+            &format!("udpbind 127.0.0.1 {port}"),
+            "wait",
+        ]),
+    );
+    d.at_wait(2);
+    let (mut p, _) = h.governed(&s(&[
+        &format!("tcp 127.0.0.1 {port}"),
+        &format!("udp 127.0.0.1 {port}"),
+    ]));
+    assert_eq!(p.errno(0), EPERM, "TCP");
+    assert_eq!(p.errno(1), EPERM, "UDP");
+    assert!(!h.events(NetEventKind::Resolver, WAIT).is_empty());
+    assert!(h.net.maps().counter(abi::counter::RESOLVER).unwrap() >= 2);
+}
+
+/// D-3: a resolver's Unix socket (by path, as the service loads them) is
+/// refused in tier 1 and counted in tier 2 (D-UCONN).
+#[test]
+#[ignore = "root only: BPF; run in the disposable VM lane"]
+fn n_resolver_unix_socket_refused_t1() {
+    let mut h = H::new();
+    let sock = h.path("resolve.sock");
+    let ul = UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for c in ul.incoming().flatten() {
+            drop(c);
+        }
+    });
+    assert_eq!(h.net.maps().set_resolver_sockets(std::slice::from_ref(&sock)).unwrap(), 1);
+    let (mut p, _) = h.governed(&s(&[&format!("unix {}", sock.display())]));
+    let r = p.errno(0);
+    if h.tier1() {
+        assert_eq!(r, EPERM);
+        assert_ne!(h.net.status().cfg_flags & abi::NCF_T1_UCONN, 0);
+    } else {
+        assert_eq!(r, 0, "tier 2 counts only (D-UCONN)");
+        assert_ne!(h.net.status().degraded_rows() & policy::D_UCONN, 0);
+    }
+    assert!(h.net.maps().counter(abi::counter::RESOLVER).unwrap() >= 1);
+}
+
+/// D-2: a forwarder's Unix listener counts as a send after a document read.
+#[test]
+#[ignore = "root only: BPF; run in the disposable VM lane"]
+fn p1_unix_forwarder_prompts() {
+    let mut h = H::new();
+    let sock = h.path("agent-fwd.sock");
+    let fwd = h.trusted_copy("fwd", taint::ID_FWD);
+    let mut f = h.spawn_exe(&fwd, &s(&[&format!("unixlisten {}", sock.display()), "wait"]), |_| {});
+    f.at_wait(1);
+    let doc = h.document("contract.odt");
+    let (mut p, _) = h.governed(&s(&[
+        &format!("unix {}", sock.display()),
+        &format!("read {}", doc.display()),
+        &format!("unix {}", sock.display()),
+    ]));
+    assert_eq!(p.errno(0), 0, "before a document read");
+    let r = p.errno(2);
+    let evs = h.events(NetEventKind::Connect, WAIT);
+    assert!(
+        evs.iter()
+            .any(|e| e.aux & abi::NEVA_UNIX != 0 && e.aux & abi::NEVA_FORWARDER != 0),
+        "{evs:?}"
+    );
+    if h.tier1() {
+        assert_eq!(r, EPERM);
+    }
+}
+
+/// KC-6 fallback: without the caller check the layer loads, reports D-P1,
+/// and P1 still refuses a document send.
+#[test]
+#[ignore = "root only: BPF; run in the disposable VM lane"]
+fn kc6_fallback_loads_and_reports_d_p1() {
+    let mut h = H::with(|o| o.force_no_tgid_check = true);
+    assert!(!h.net.tgid_check());
+    assert_ne!(h.net.status().degraded_rows() & policy::D_P1, 0);
+    assert!(
+        !h.net.missing_programs().contains(&"net_sock_create"),
+        "covered by D-P1, not D-NETPROG"
+    );
+    let sink = TcpSink::bind(REMOTE1);
+    let doc = h.document("kc6.pdf");
+    let (mut p, _) = h.governed(&s(&[&format!("read {}", doc.display()), &tcp_to(&sink)]));
+    assert_eq!(p.errno(1), EPERM);
+}
+
+/// The status names what was attached: every program this tier wants, and
+/// the attach bits the kernel reads.
+#[test]
+#[ignore = "root only: BPF; run in the disposable VM lane"]
+fn status_reports_the_attached_programs() {
+    let h = H::new();
+    let st = h.net.status();
+    println!(
+        "NETSTATUS tier={:?} tgid_check={} flags={:#x} missing={:?} rows={:#x}",
+        st.tier,
+        st.tgid_check,
+        st.cfg_flags,
+        st.missing,
+        st.degraded_rows()
+    );
+    assert!(st.running);
+    if h.tier1() {
+        for bit in [abi::NCF_T1_SEND, abi::NCF_T1_OPEN, abi::NCF_T1_CREATE] {
+            assert_ne!(st.cfg_flags & bit, 0, "{bit:#x}");
+        }
+    } else {
+        assert_eq!(
+            st.cfg_flags & (abi::NCF_T1_SEND | abi::NCF_T1_OPEN | abi::NCF_T1_CREATE),
+            0
+        );
+    }
+    if let Ok(v) = std::env::var("PRXSD_TEST_EXPECT_NO_MISSING") {
+        assert!(v != "1" || st.missing.is_empty(), "{:?}", st.missing);
+    }
+}
+
+/// M20: an Allow belongs to the program as it was; a changed binary asks
+/// again.
+#[test]
+#[ignore = "root only: BPF; run in the disposable VM lane"]
+fn p1_changed_binary_prompts_again() {
+    let mut h = H::new();
+    let sink = TcpSink::bind(REMOTE1);
+    let doc = h.document("report.pdf");
+    let tool = h.path("tool");
+    fs::copy(std::env::current_exe().unwrap(), &tool).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let steps = s(&[&format!("read {}", doc.display()), &tcp_to(&sink)]);
+    let (mut p, _) = h.governed_as(&tool, &steps);
+    assert_eq!(p.errno(1), EPERM);
+    h.pump(Duration::from_millis(1000));
+    let Some(AgentCall::Show(id, _)) = h.broker.sink.calls.first().cloned() else {
+        panic!("no prompt")
+    };
+    assert!(h.broker.on_answer(id, Choice::Allow, 0, 1).unwrap());
+    drop(p);
+    // The same program runs allowed.
+    let (mut q, _) = h.governed_as(&tool, &steps);
+    assert_eq!(q.errno(1), 0);
+    drop(q);
+    // A changed binary is another program.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&tool)
+        .unwrap()
+        .write_all(b"changed")
+        .unwrap();
+    let (mut r, _) = h.governed_as(&tool, &steps);
+    assert_eq!(r.errno(1), EPERM);
+    h.pump(Duration::from_millis(1000));
+    assert_eq!(h.shown(), 2);
+}
+
+/// D-1: a governed server that read a document and answers a governed
+/// client over loopback TCP carries the flag to the client's tree.
+#[test]
+#[ignore = "root only: BPF; run in the disposable VM lane"]
+fn p1_loopback_server_to_client_relay() {
+    let mut h = H::new();
+    let sink = TcpSink::bind(REMOTE1);
+    let port = free_port();
+    let doc = h.document("server-side.xlsx");
+    let (mut srv, _) = h.governed(&s(&[
+        &format!("read {}", doc.display()),
+        &format!("listen 127.0.0.1 {port}"),
+        "wait",
+        "accept 0",
+        "send 0",
+    ]));
+    srv.at_wait(2);
+    let (mut cli, ce) = h.governed(&s(&[&format!("tcp 127.0.0.1 {port}"), "wait", &tcp_to(&sink)]));
+    assert_eq!(cli.errno(0), 0, "loopback is allowed");
+    cli.at_wait(1);
+    srv.go();
+    assert_eq!(srv.errno(3), 0);
+    assert_eq!(srv.errno(4), 0, "loopback send");
+    let deadline = Instant::now() + WAIT;
+    while h.tree_flags(ce.tree_id) & taint::TS_DOC_READ == 0 {
+        assert!(Instant::now() < deadline, "the client tree never received the flag");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cli.go();
+    assert_eq!(cli.errno(2), EPERM);
 }

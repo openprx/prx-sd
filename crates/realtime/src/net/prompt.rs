@@ -157,11 +157,12 @@ impl P1Event {
     }
 }
 
-/// An agent's answer.
+/// An agent's answer. There is no remembered Deny (S-14): the kernel
+/// refuses until an Allow, and a remembered refusal would only hide later
+/// attempts from the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Allow,
-    Deny,
     NotNow,
 }
 
@@ -210,7 +211,7 @@ pub trait PromptSink {
 /// the source object for a hijack key.
 pub trait AnswerStore {
     /// The remembered answer for `key` (its uid included): `Some(true)` for
-    /// Allow.
+    /// Allow. Anything else is treated as no answer.
     fn remembered(&self, key: &PromptKey) -> Option<bool>;
     /// Remember an answer.
     fn remember(&mut self, key: &PromptKey, allow: bool, at_ms: u64) -> anyhow::Result<()>;
@@ -239,8 +240,6 @@ pub enum Outcome {
     /// The key already has a remembered Allow: the flag is (re)written and
     /// the next attempt passes.
     AlreadyAllowed,
-    /// The key has a remembered Deny: refused silently.
-    Denied,
     /// The tree could not be identified: refused silently and counted.
     Unidentified,
 }
@@ -307,15 +306,11 @@ where
         };
         self.trees.entry(ev.tree_id).or_insert(id);
         let (key, lineage) = (id.key, id.lineage);
-        match self.answers.remembered(&key) {
-            Some(true) => {
-                // The kernel refused before the flag reached this tree (a
-                // tree that started before the answer, or a relay).
-                self.flags.allow_send(ev.tree_id)?;
-                return Ok(Outcome::AlreadyAllowed);
-            }
-            Some(false) => return Ok(Outcome::Denied),
-            None => {}
+        if self.answers.remembered(&key) == Some(true) {
+            // The kernel refused before the flag reached this tree (a tree
+            // that started before the answer, or a relay).
+            self.flags.allow_send(ev.tree_id)?;
+            return Ok(Outcome::AlreadyAllowed);
         }
         if let Some(pid) = self.by_key.get(&key).copied()
             && let Some(p) = self.entries.get_mut(&pid)
@@ -398,7 +393,6 @@ where
                     self.flags.allow_send(t)?;
                 }
             }
-            Choice::Deny => self.answers.remember(&key, false, now_ms)?,
         }
         self.entries.remove(&id);
         self.by_key.remove(&key);
@@ -462,19 +456,23 @@ where
         }
     }
 
+    /// Keeps at most [`MAX_ENTRIES`]: the oldest "Not now" entry goes
+    /// first, then the oldest queued one, then the oldest pending one. A
+    /// dropped entry's key prompts again at its next refusal.
     fn trim(&mut self) {
         while self.entries.len() > MAX_ENTRIES {
-            let Some(oldest) = self
-                .entries
-                .values()
-                .find(|p| p.state == EntryState::NotNow)
-                .map(|p| (p.id, p.key))
+            let Some((id, key, state)) = [EntryState::NotNow, EntryState::Queued, EntryState::Pending]
+                .into_iter()
+                .find_map(|s| self.entries.values().find(|p| p.state == s))
+                .map(|p| (p.id, p.key, p.state))
             else {
                 return;
             };
-            self.entries.remove(&oldest.0);
-            self.by_key.remove(&oldest.1);
-            self.sink.withdraw(oldest.0);
+            self.entries.remove(&id);
+            self.by_key.remove(&key);
+            if state != EntryState::Queued {
+                self.sink.withdraw(id);
+            }
         }
     }
 }
@@ -677,15 +675,24 @@ mod tests {
         assert_eq!(b.on_event(ev(1, 9)).unwrap(), Outcome::AlreadyAllowed);
     }
 
+    /// S-14: a stored refusal is not an answer; the user is asked again.
     #[test]
-    fn deny_is_remembered_and_silent() {
+    fn a_stored_refusal_does_not_silence_the_prompt() {
         let mut b = broker(&[(1, key(1, 1000), None)]);
-        let Outcome::Prompted(id) = b.on_event(ev(1, 0)).unwrap() else {
-            panic!()
-        };
-        b.on_answer(id, Choice::Deny, 1000, 1).unwrap();
-        assert_eq!(b.on_event(ev(1, 2)).unwrap(), Outcome::Denied);
-        assert_eq!(b.sink.shown().len(), 1);
+        b.answers.answers.insert(key(1, 1000), false);
+        assert!(matches!(b.on_event(ev(1, 0)).unwrap(), Outcome::Prompted(_)));
+    }
+
+    #[test]
+    fn the_list_stays_bounded_with_queued_and_pending_entries() {
+        let rows: Vec<(u64, PromptKey, Option<u64>)> = (0..u64::try_from(MAX_ENTRIES).unwrap() + 20)
+            .map(|i| (i + 1, key(i + 1, 1000), if i % 2 == 0 { Some(7) } else { None }))
+            .collect();
+        let mut b = broker(&rows);
+        for (tree, _, _) in &rows {
+            b.on_event(ev(*tree, *tree)).unwrap();
+        }
+        assert!(b.entries().count() <= MAX_ENTRIES);
     }
 
     #[test]
@@ -729,7 +736,7 @@ mod tests {
         assert_eq!(b.sink.shown().len(), 2);
         assert_eq!(b.list().count(), 2);
         // Answering the first shows the next of the lineage.
-        b.on_answer(first, Choice::Deny, 1000, 5).unwrap();
+        b.on_answer(first, Choice::Allow, 1000, 5).unwrap();
         assert_eq!(b.sink.shown().last(), Some(&second));
         // A queued entry cannot be answered before it is shown.
         let third = b.entries().find(|p| p.state == EntryState::Queued).unwrap().id;

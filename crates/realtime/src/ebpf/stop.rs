@@ -105,22 +105,22 @@ impl StopOptions {
         }
     }
 
-    const fn lsm(&self) -> bool {
+    const fn lsm(self) -> bool {
         matches!(self.tier, Tier::Tier1) && matches!(self.refusal, Some(Refusal::Lsm))
     }
 
-    const fn fmod(&self) -> bool {
+    const fn fmod(self) -> bool {
         matches!(self.tier, Tier::Tier1) && matches!(self.refusal, Some(Refusal::FmodRet))
     }
 
     #[cfg(feature = "test-hooks")]
-    const fn trace(&self) -> bool {
+    const fn trace(self) -> bool {
         self.kc11_trace
     }
 
     #[cfg(not(feature = "test-hooks"))]
     #[allow(clippy::unused_self)]
-    const fn trace(&self) -> bool {
+    const fn trace(self) -> bool {
         false
     }
 }
@@ -165,7 +165,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(opts: &StopOptions) -> Self {
+    fn new(opts: StopOptions) -> Self {
         let (lsm, fmod) = (opts.lsm(), opts.fmod());
         let mut present = None;
         if lsm || fmod {
@@ -429,7 +429,7 @@ impl StopRuntime {
     /// [`Self::refusals_in_kernel`] is false.
     pub fn start(taint: &TaintRuntime, opts: &StopOptions) -> Result<Self> {
         let dir = taint.pin_dir().join("stop");
-        let plan = Plan::new(opts);
+        let plan = Plan::new(*opts);
         if !plan.any() && !plan.trace {
             return Ok(Self {
                 dir,
@@ -609,8 +609,9 @@ impl StoppingMarker for TaintTreeSource {
     }
 }
 
-/// Starts the stop worker over the pinned taint maps. `layout` is the tree
-/// placer's layout (so a test scope applies to both); `refusals` is
+/// Starts the stop worker over the pinned taint maps.
+///
+/// `layout` is the tree placer's layout (so a test scope applies to both); `refusals` is
 /// [`StopRuntime::kernel_refusals`] ([`KernelRefusals::Absent`] when the stop
 /// unit did not load). Every finished stop goes to `follow_up` (B0-L5).
 pub fn spawn_stop_worker<F>(
@@ -642,6 +643,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::unnecessary_wraps, reason = "the shape of Plan::present")]
     fn without(names: &[&str]) -> Option<[bool; N_HOOKS]> {
         let mut p = [true; N_HOOKS];
         for (slot, h) in p.iter_mut().zip(REFUSAL_HOOKS) {

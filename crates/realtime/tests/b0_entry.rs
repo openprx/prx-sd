@@ -243,7 +243,7 @@ struct E {
     exe: PathBuf,
     children: Vec<Child>,
     // Field order is drop order: the programs go before the scope and the file system.
-    scope: Scope,
+    _scope: Scope,
     fs: DedicatedFs,
     _wd: Watchdog,
     _serial: parking_lot::MutexGuard<'static, ()>,
@@ -312,7 +312,7 @@ impl E {
             sleep: PathBuf::new(),
             exe: PathBuf::new(),
             children: Vec::new(),
-            scope,
+            _scope: scope,
             fs,
             _wd: wd,
             _serial: serial,
@@ -494,12 +494,8 @@ fn serve(body: impl Into<String>) -> u16 {
 fn mkfifo(path: &Path) {
     let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: a valid NUL-terminated path.
-    assert_eq!(
-        unsafe { libc::mkfifo(c.as_ptr(), 0o600) },
-        0,
-        "mkfifo {}",
-        path.display()
-    );
+    let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo {}", path.display());
 }
 
 // ── TR-4: interpreter rule by identity ──────────────────────────────────────
@@ -753,7 +749,7 @@ fn unix_dgram_netdata_propagates() {
 }
 
 /// bash (`SHELL` with `PT_NETIO`, a marking process) writes `name` from the network.
-fn net_derived_file(e: &mut E, name: &str) -> PathBuf {
+fn net_derived_file(e: &E, name: &str) -> PathBuf {
     let bash = e.tool("bash");
     let port = serve("echo hi\n");
     let f = e.path(name);
@@ -775,7 +771,7 @@ fn net_derived_file(e: &mut E, name: &str) -> PathBuf {
 #[ignore = "root only: BPF; run in the rootful container"]
 fn net_derived_file_sourced_by_shell_governs_shell() {
     let mut e = E::new();
-    let f = net_derived_file(&mut e, "dl");
+    let f = net_derived_file(&e, "dl");
     let pidfile = e.path("p");
     let sh = e.sh.clone();
     let pid = e.spawn(Command::new(&sh).arg("-c").arg(format!(
@@ -790,8 +786,8 @@ fn net_derived_file_sourced_by_shell_governs_shell() {
 #[test]
 #[ignore = "root only: BPF; run in the rootful container"]
 fn net_derived_mark_cleared_by_trusted_rewrite() {
-    let mut e = E::new();
-    let f = net_derived_file(&mut e, "dl");
+    let e = E::new();
+    let f = net_derived_file(&e, "dl");
     let sh = e.sh.clone();
     let mut c = spawn_grouped(Command::new(&sh).arg("-c").arg(format!("echo clean > {}", f.display()))).unwrap();
     assert!(c.wait().unwrap().success());
@@ -801,8 +797,8 @@ fn net_derived_mark_cleared_by_trusted_rewrite() {
 #[test]
 #[ignore = "root only: BPF; run in the rootful container"]
 fn net_derived_mark_follows_copy() {
-    let mut e = E::new();
-    let f = net_derived_file(&mut e, "dl");
+    let e = E::new();
+    let f = net_derived_file(&e, "dl");
     let cp = e.tool("cp");
     let g = e.path("copy");
     let mut c = spawn_grouped(Command::new(&cp).arg(&f).arg(&g)).unwrap();
@@ -935,7 +931,7 @@ fn verified_or_exempt_package_files_not_governed() {
 #[test]
 #[ignore = "root only: BPF; run in the rootful container"]
 fn governed_write_to_pkgfile_object_refused_t1() {
-    let mut e = E::new();
+    let e = E::new();
     if e.tier != Tier::Tier1 {
         println!("tier 2 on this kernel: the race is stated under D-ROOT; skipped");
         return;
@@ -955,7 +951,7 @@ fn governed_write_to_pkgfile_object_refused_t1() {
 // ── Audit round 2 (2026-12-11 L2E audit) ────────────────────────────────────
 
 /// bash (a marking process) writes the two-line park script for `pidfile` from the network into `name`.
-fn net_derived_script(e: &mut E, name: &str, pidfile: &Path) -> PathBuf {
+fn net_derived_script(e: &E, name: &str, pidfile: &Path) -> PathBuf {
     let bash = e.tool("bash");
     let port = serve(e.park(pidfile));
     let f = e.path(name);
@@ -975,7 +971,7 @@ fn cat_of_net_derived_file_piped_to_sh_is_tainted() {
     // MF-7: what a marking reader passes on through a pipe is network data.
     let mut e = E::new();
     let pidfile = e.path("p");
-    let f = net_derived_script(&mut e, "dl.sh", &pidfile);
+    let f = net_derived_script(&e, "dl.sh", &pidfile);
     let cat = e.tool("cat");
     let sh = e.sh.clone();
     let cmd = format!("{} {} | {}", cat.display(), f.display(), sh.display());
@@ -990,7 +986,7 @@ fn sh_c_of_cat_net_derived_is_tainted() {
     // MF-7: `sh -c "$(cat x)"`: the substitution's bytes are network data.
     let mut e = E::new();
     let pidfile = e.path("p");
-    let f = net_derived_script(&mut e, "dl.sh", &pidfile);
+    let f = net_derived_script(&e, "dl.sh", &pidfile);
     let cat = e.tool("cat");
     let bash = e.tool("bash");
     let cmd = format!("{} -c \"$({} {})\"", e.sh.display(), cat.display(), f.display());
@@ -1098,12 +1094,12 @@ fn bashrc_d_sh_sourced_by_interactive_bash_not_hijacked() {
     let pid = run(&mut e, &part, "p0");
     e.wait_flags(pid, PT_HIJACKED);
     let written = e.maps.load_h6_skip(&[(rcd.clone(), H6_SKIP_SUBTREE)]).unwrap();
-    assert_eq!(written, vec![rcd.clone()]);
+    assert_eq!(written, vec![rcd]);
     let pid = run(&mut e, &part, "p1");
     e.assert_not_governed(pid);
     // Network data written into it is H-6's again.
     let pidfile = e.path("p2x");
-    let dl = net_derived_script(&mut e, "bashrc.d/dl.sh", &pidfile);
+    let dl = net_derived_script(&e, "bashrc.d/dl.sh", &pidfile);
     let pid = run(&mut e, &dl, "p2");
     e.wait_flags(pid, PT_HIJACKED);
 }

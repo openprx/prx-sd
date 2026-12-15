@@ -34,8 +34,9 @@ mod net_skel {
     include!(concat!(env!("OUT_DIR"), "/net.skel.rs"));
 }
 
+use std::collections::BTreeSet;
 use std::mem::MaybeUninit;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
@@ -44,7 +45,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
 use anyhow::{Context, Result};
-use libbpf_rs::skel::{OpenSkel as _, SkelBuilder as _};
+use libbpf_rs::skel::{OpenSkel as _, Skel as _, SkelBuilder as _};
 use libbpf_rs::{MapCore as _, MapFlags, MapHandle};
 use parking_lot::Mutex;
 
@@ -56,13 +57,19 @@ use crate::dns_proxy::governed::{ClientResolver, ClientTree};
 use crate::ioc_filter::IocFilter;
 use crate::liveness::{SourceLiveness, SourceStamp, spawn_reader};
 use crate::net::abi::{
-    self, DnsClientKey, DnsClientVal, IocPrefix, NetCfg, NetEvent, NetEventKind, NetWalkRec, SkTag, TreeNet,
+    self, ConnVal, DnsClientKey, DnsClientVal, IocPrefix, NetCfg, NetEvent, NetEventKind, NetWalkRec, SkTag,
+    SockInoKey, TreeNet,
 };
+use crate::net::policy::NetStatus;
 use crate::net::prompt::{P1Event, TreeFlagWriter};
 use crate::taint::{self, ObjKey, Refusal, TaintCfg, TaintEvent, Tier};
 
 /// Options of the network layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent switches; the test build adds one"
+)]
 pub struct NetOptions {
     /// The taint runtime's pin directory (`<root>/v<layout>`).
     pub pin_dir: PathBuf,
@@ -90,6 +97,10 @@ pub struct NetOptions {
     /// the taint runtime's `TaintOptions::btrfs_key`, so both units key
     /// objects alike.
     pub btrfs_key: bool,
+    /// Test only: load as on a kernel that refuses the caller check (KC-6,
+    /// D-P1), to exercise the fallback.
+    #[cfg(feature = "test-hooks")]
+    pub force_no_tgid_check: bool,
 }
 
 impl NetOptions {
@@ -106,7 +117,20 @@ impl NetOptions {
             proxy: (abi::PROXY_ADDR, abi::PROXY_PORT),
             ioc_for_all: false,
             btrfs_key,
+            #[cfg(feature = "test-hooks")]
+            force_no_tgid_check: false,
         }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    const fn no_tgid_check(&self) -> bool {
+        self.force_no_tgid_check
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    #[expect(clippy::unused_self, reason = "the test build reads a field")]
+    const fn no_tgid_check(&self) -> bool {
+        false
     }
 }
 
@@ -121,6 +145,10 @@ struct NetFuncs {
     unix_may_send: bool,
     lsm_socket_create: bool,
     lsm_socket_sendmsg: bool,
+    lsm_unix_stream_connect: bool,
+    socket_post_create: bool,
+    sock_create: bool,
+    do_splice: bool,
 }
 
 impl NetFuncs {
@@ -133,6 +161,10 @@ impl NetFuncs {
             unix_may_send: has("security_unix_may_send"),
             lsm_socket_create: has("bpf_lsm_socket_create"),
             lsm_socket_sendmsg: has("bpf_lsm_socket_sendmsg"),
+            lsm_unix_stream_connect: has("bpf_lsm_unix_stream_connect"),
+            socket_post_create: has("security_socket_post_create"),
+            sock_create: has("__sock_create"),
+            do_splice: has("do_splice"),
         }
     }
 }
@@ -153,13 +185,129 @@ struct NetPlan {
 }
 
 impl NetPlan {
-    const fn tier1(&self) -> bool {
-        self.lsm || self.fmod
+    /// Whether this tier wants the program, before the kernel probe.
+    fn tier_wants(&self, name: &str) -> bool {
+        match name {
+            "net_t1_socket_create_lsm"
+            | "net_t1_socket_sendmsg_lsm"
+            | "net_t1_file_open_lsm"
+            | "net_t1_unix_connect_lsm" => self.lsm,
+            "net_t1_socket_create_fmod"
+            | "net_t1_socket_sendmsg_fmod"
+            | "net_t1_file_open_fmod"
+            | "net_t1_unix_connect_fmod" => self.fmod,
+            _ => true,
+        }
+    }
+
+    /// Whether the program is loaded on this kernel: wanted by the tier, its
+    /// function present, and (`cgroup/sock_create`) the caller check
+    /// available.
+    fn enabled(&self, name: &str) -> bool {
+        let f = self.funcs;
+        self.tier_wants(name)
+            && match name {
+                "net_t1_socket_create_lsm" => f.lsm_socket_create,
+                "net_t1_socket_sendmsg_lsm" => f.lsm_socket_sendmsg,
+                "net_t1_unix_connect_lsm" => f.lsm_unix_stream_connect && f.unix_stream_connect,
+                "net_t1_unix_connect_fmod" | "net_unix_stream_connect" => f.unix_stream_connect,
+                "net_sock_create" => self.tgid_check,
+                "net_sock_create_exit" => f.sock_create,
+                "net_socket_post_create" => f.socket_post_create,
+                "net_sock_graft" => f.sock_graft,
+                "net_file_receive" => f.file_receive,
+                "net_unix_may_send" => f.unix_may_send,
+                "net_do_splice" => f.do_splice,
+                _ => true,
+            }
     }
 }
 
+/// Where a program attaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attach {
+    /// Tracing, LSM and `fmod_ret` programs.
+    Trace,
+    /// A cgroup program, on the cgroup root (or test scope).
+    Cgroup,
+    /// Not attached (the descriptor walk iterator).
+    None,
+}
+
+/// Every network program: name, where it attaches, and whether the layer
+/// runs without it (S-13). The core is what P1 cannot work without: the
+/// document read, the caller tags of connect and send, the cgroup decision,
+/// the egress backstop and the walk; every other program is added one at a
+/// time when the whole set does not load, and a missing one is reported.
+const PROGS: [(&str, Attach, bool); 36] = [
+    ("net_walk", Attach::None, true),
+    ("net_socket_connect", Attach::Trace, true),
+    ("net_socket_sendmsg", Attach::Trace, true),
+    ("net_socket_bind", Attach::Trace, true),
+    ("net_socket_listen", Attach::Trace, true),
+    ("net_file_open", Attach::Trace, true),
+    ("net_connect4", Attach::Cgroup, true),
+    ("net_connect6", Attach::Cgroup, true),
+    ("net_sendmsg4", Attach::Cgroup, true),
+    ("net_sendmsg6", Attach::Cgroup, true),
+    ("net_recvmsg4", Attach::Cgroup, true),
+    ("net_recvmsg6", Attach::Cgroup, true),
+    ("net_egress", Attach::Cgroup, true),
+    ("net_socket_create", Attach::Trace, false),
+    ("net_sock_create_exit", Attach::Trace, false),
+    ("net_socket_post_create", Attach::Trace, false),
+    ("net_socket_recvmsg", Attach::Trace, false),
+    ("net_sock_graft", Attach::Trace, false),
+    ("net_file_receive", Attach::Trace, false),
+    ("net_unix_stream_connect", Attach::Trace, false),
+    ("net_unix_may_send", Attach::Trace, false),
+    ("net_file_permission", Attach::Trace, false),
+    ("net_mmap_file", Attach::Trace, false),
+    ("net_do_splice", Attach::Trace, false),
+    ("net_inode_rename", Attach::Trace, false),
+    ("net_inode_link", Attach::Trace, false),
+    ("net_sock_create", Attach::Cgroup, false),
+    ("net_sockops", Attach::Cgroup, false),
+    ("net_t1_socket_create_lsm", Attach::Trace, false),
+    ("net_t1_socket_create_fmod", Attach::Trace, false),
+    ("net_t1_socket_sendmsg_lsm", Attach::Trace, false),
+    ("net_t1_socket_sendmsg_fmod", Attach::Trace, false),
+    ("net_t1_file_open_lsm", Attach::Trace, false),
+    ("net_t1_file_open_fmod", Attach::Trace, false),
+    ("net_t1_unix_connect_lsm", Attach::Trace, false),
+    ("net_t1_unix_connect_fmod", Attach::Trace, false),
+];
+
+/// The `net_cfg` bits that say which optional programs are attached.
+const ATTACH_BITS: u32 =
+    abi::NCF_T1_CREATE | abi::NCF_T1_SEND | abi::NCF_T1_OPEN | abi::NCF_T1_UCONN | abi::NCF_SOCK_CREATE;
+
+/// The `ATTACH_BITS` of the attached programs: a refusal bit only with the
+/// program that takes the decision and, for Unix connects and socket
+/// creation, the program that makes it.
+fn attach_flags(attached: &BTreeSet<&'static str>) -> u32 {
+    let any = |a: &str, b: &str| attached.contains(a) || attached.contains(b);
+    let mut f = 0;
+    if any("net_t1_socket_create_lsm", "net_t1_socket_create_fmod") {
+        f |= abi::NCF_T1_CREATE;
+    }
+    if any("net_t1_socket_sendmsg_lsm", "net_t1_socket_sendmsg_fmod") {
+        f |= abi::NCF_T1_SEND;
+    }
+    if any("net_t1_file_open_lsm", "net_t1_file_open_fmod") {
+        f |= abi::NCF_T1_OPEN;
+    }
+    if any("net_t1_unix_connect_lsm", "net_t1_unix_connect_fmod") && attached.contains("net_unix_stream_connect") {
+        f |= abi::NCF_T1_UCONN;
+    }
+    if attached.contains("net_sock_create") && attached.contains("net_socket_create") {
+        f |= abi::NCF_SOCK_CREATE;
+    }
+    f
+}
+
 /// This unit's own maps, pinned beside them.
-const OWN_MAPS: [&str; 12] = [
+const OWN_MAPS: [&str; 15] = [
     "doc_inode",
     "sk_tag",
     "sk_dns",
@@ -169,12 +317,16 @@ const OWN_MAPS: [&str; 12] = [
     "tree_net",
     "p1_seen",
     "sock_gov",
+    "t1_verdict",
+    "conn_peer",
+    "resolver_sock",
     "net_cfg",
     "net_counters",
     "net_ring",
 ];
 
-fn load_net(plan: &NetPlan) -> Result<NetSkel<'static>> {
+/// Loads the programs `plan` enables, without those in `skip`.
+fn load_net(plan: &NetPlan, skip: &BTreeSet<&'static str>) -> Result<NetSkel<'static>> {
     // As `load_taint`: the object storage must outlive the skeleton, which
     // the runtime keeps for its whole life; one small leak per load, no key
     // material.
@@ -185,9 +337,7 @@ fn load_net(plan: &NetPlan) -> Result<NetSkel<'static>> {
     open.maps.rodata_data.use_task_storage = u32::from(plan.task_storage);
     open.maps.rodata_data.btrfs_key_ok = u32::from(plan.btrfs_key);
     open.maps.rodata_data.my_gen = plan.my_gen;
-    open.maps.rodata_data.tier1_progs = u32::from(plan.tier1());
     open.maps.rodata_data.tgid_check = u32::from(plan.tgid_check);
-    open.maps.rodata_data.cg_sock_create = u32::from(plan.tgid_check);
 
     // The taint state: the running taint programs' pinned maps, never new ones.
     if plan.task_storage {
@@ -233,6 +383,9 @@ fn load_net(plan: &NetPlan) -> Result<NetSkel<'static>> {
             ("tree_net", &mut m.tree_net),
             ("p1_seen", &mut m.p1_seen),
             ("sock_gov", &mut m.sock_gov),
+            ("t1_verdict", &mut m.t1_verdict),
+            ("conn_peer", &mut m.conn_peer),
+            ("resolver_sock", &mut m.resolver_sock),
             ("net_cfg", &mut m.net_cfg),
             ("net_counters", &mut m.net_counters),
             ("net_ring", &mut m.net_ring),
@@ -243,91 +396,65 @@ fn load_net(plan: &NetPlan) -> Result<NetSkel<'static>> {
         }
     }
 
-    let f = plan.funcs;
-    let (lsm, fmod) = (plan.lsm, plan.fmod);
-    let p = &mut open.progs;
-    p.net_t1_socket_create_lsm.set_autoload(lsm && f.lsm_socket_create);
-    p.net_t1_socket_create_fmod.set_autoload(fmod);
-    p.net_t1_socket_sendmsg_lsm.set_autoload(lsm && f.lsm_socket_sendmsg);
-    p.net_t1_socket_sendmsg_fmod.set_autoload(fmod);
-    p.net_t1_file_open_lsm.set_autoload(lsm);
-    p.net_t1_file_open_fmod.set_autoload(fmod);
-    p.net_sock_create.set_autoload(plan.tgid_check);
-    p.net_sock_graft.set_autoload(f.sock_graft);
-    p.net_file_receive.set_autoload(f.file_receive);
-    p.net_unix_stream_connect.set_autoload(f.unix_stream_connect);
-    p.net_unix_may_send.set_autoload(f.unix_may_send);
+    for mut prog in open.open_object_mut().progs_mut() {
+        let name = prog.name().to_string_lossy().into_owned();
+        let on = plan.enabled(&name) && !skip.contains(name.as_str());
+        prog.set_autoload(on);
+    }
 
     open.load().context("load net programs")
 }
 
-/// Where a program attaches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Attach {
-    /// Tracing, LSM and `fmod_ret` programs.
-    Trace,
-    /// A cgroup program, on the cgroup root (or test scope).
-    Cgroup,
+/// The optional programs this plan enables.
+fn optional_programs(plan: &NetPlan) -> Vec<&'static str> {
+    PROGS
+        .iter()
+        .filter(|(name, _, core)| !core && plan.enabled(name))
+        .map(|&(name, _, _)| name)
+        .collect()
 }
 
-/// The programs to attach: `(link name, program, where, enabled)`.
-fn attach_list<'a, 'obj>(
-    skel: &'a NetSkel<'obj>,
-    plan: &NetPlan,
-) -> Vec<(&'static str, &'a libbpf_rs::ProgramMut<'obj>, Attach, bool)> {
-    use Attach::{Cgroup, Trace};
-    let p = &skel.progs;
-    let f = plan.funcs;
-    let (lsm, fmod) = (plan.lsm, plan.fmod);
-    let pick = |l: &'a libbpf_rs::ProgramMut<'obj>, m: &'a libbpf_rs::ProgramMut<'obj>| if lsm { l } else { m };
-    vec![
-        ("net_socket_create", &p.net_socket_create, Trace, true),
-        ("net_socket_connect", &p.net_socket_connect, Trace, true),
-        ("net_socket_sendmsg", &p.net_socket_sendmsg, Trace, true),
-        ("net_socket_recvmsg", &p.net_socket_recvmsg, Trace, true),
-        ("net_socket_bind", &p.net_socket_bind, Trace, true),
-        ("net_socket_listen", &p.net_socket_listen, Trace, true),
-        ("net_sock_graft", &p.net_sock_graft, Trace, f.sock_graft),
-        ("net_file_receive", &p.net_file_receive, Trace, f.file_receive),
-        (
-            "net_unix_stream_connect",
-            &p.net_unix_stream_connect,
-            Trace,
-            f.unix_stream_connect,
-        ),
-        ("net_unix_may_send", &p.net_unix_may_send, Trace, f.unix_may_send),
-        ("net_file_open", &p.net_file_open, Trace, true),
-        ("net_file_permission", &p.net_file_permission, Trace, true),
-        ("net_mmap_file", &p.net_mmap_file, Trace, true),
-        ("net_inode_rename", &p.net_inode_rename, Trace, true),
-        ("net_inode_link", &p.net_inode_link, Trace, true),
-        (
-            "net_t1_socket_create",
-            pick(&p.net_t1_socket_create_lsm, &p.net_t1_socket_create_fmod),
-            Trace,
-            (lsm && f.lsm_socket_create) || fmod,
-        ),
-        (
-            "net_t1_socket_sendmsg",
-            pick(&p.net_t1_socket_sendmsg_lsm, &p.net_t1_socket_sendmsg_fmod),
-            Trace,
-            (lsm && f.lsm_socket_sendmsg) || fmod,
-        ),
-        (
-            "net_t1_file_open",
-            pick(&p.net_t1_file_open_lsm, &p.net_t1_file_open_fmod),
-            Trace,
-            lsm || fmod,
-        ),
-        ("net_sock_create", &p.net_sock_create, Cgroup, plan.tgid_check),
-        ("net_connect4", &p.net_connect4, Cgroup, true),
-        ("net_connect6", &p.net_connect6, Cgroup, true),
-        ("net_sendmsg4", &p.net_sendmsg4, Cgroup, true),
-        ("net_sendmsg6", &p.net_sendmsg6, Cgroup, true),
-        ("net_recvmsg4", &p.net_recvmsg4, Cgroup, true),
-        ("net_recvmsg6", &p.net_recvmsg6, Cgroup, true),
-        ("net_egress", &p.net_egress, Cgroup, true),
-    ]
+/// Loads the whole set; where the kernel refuses it, without the caller
+/// check (KC-6), and then the core with each optional program added one at
+/// a time (S-13). Returns the skeleton, the plan it was loaded with, and
+/// the optional programs left out.
+fn load_with_fallback(mut plan: NetPlan) -> Result<(NetSkel<'static>, NetPlan, BTreeSet<&'static str>)> {
+    let none = BTreeSet::new();
+    let first = match load_net(&plan, &none) {
+        Ok(s) => return Ok((s, plan, none)),
+        Err(e) => e,
+    };
+    if plan.tgid_check {
+        tracing::warn!("network programs not loaded ({first:#}); retrying without the caller check (KC-6)");
+        let mut kc6 = plan.clone();
+        kc6.tgid_check = false;
+        if let Ok(s) = load_net(&kc6, &none) {
+            return Ok((s, kc6, none));
+        }
+    }
+    tracing::warn!("network programs not loaded as a set ({first:#}); loading them one at a time");
+    let mut skip: BTreeSet<&'static str> = optional_programs(&plan).into_iter().collect();
+    let mut skel = match load_net(&plan, &skip) {
+        Ok(s) => s,
+        Err(e) if plan.tgid_check => {
+            tracing::warn!("core network programs not loaded with the caller check ({e:#}); KC-6 degraded");
+            plan.tgid_check = false;
+            skip = optional_programs(&plan).into_iter().collect();
+            load_net(&plan, &skip).context("load the core network programs")?
+        }
+        Err(e) => return Err(e).context("load the core network programs"),
+    };
+    for name in optional_programs(&plan) {
+        skip.remove(name);
+        match load_net(&plan, &skip) {
+            Ok(s) => skel = s,
+            Err(e) => {
+                tracing::warn!(program = name, "network program left out: {e:#}");
+                skip.insert(name);
+            }
+        }
+    }
+    Ok((skel, plan, skip))
 }
 
 /// Shared handles on this unit's pinned maps.
@@ -340,6 +467,8 @@ struct NetMapsInner {
     doc_inode: MapHandle,
     sk_tag: MapHandle,
     dns_client: MapHandle,
+    conn_peer: MapHandle,
+    resolver_sock: MapHandle,
     ioc_v4: MapHandle,
     ioc_v6: MapHandle,
     tree_net: MapHandle,
@@ -468,11 +597,12 @@ impl NetMaps {
         Ok(v.and_then(|b| SkTag::from_kernel_bytes(&b)))
     }
 
-    /// The tree that sent a query to the proxy from `port` (`tcp` or UDP).
-    pub fn dns_client(&self, tcp: bool, port: u16) -> Result<Option<DnsClientVal>> {
+    /// The tree that sent a query to the proxy from `src` (`tcp` or UDP; MF-3).
+    pub fn dns_client(&self, tcp: bool, src: SocketAddrV4) -> Result<Option<DnsClientVal>> {
         let k = DnsClientKey {
             proto: if tcp { 6 } else { 17 },
-            port,
+            addr: *src.ip(),
+            port: src.port(),
         };
         let v = self
             .inner
@@ -480,6 +610,50 @@ impl NetMaps {
             .lookup(&k.to_kernel_bytes(), MapFlags::ANY)
             .context("read dns_client")?;
         Ok(v.and_then(|b| DnsClientVal::from_kernel_bytes(&b)))
+    }
+
+    /// Drops `dns_client` entries whose last query is older than [`IDLE_NS`]
+    /// at boot time `now_ns`. Returns the number dropped.
+    pub fn sweep_dns_clients(&self, now_ns: u64) -> usize {
+        sweep(&self.inner.dns_client, now_ns, |v| {
+            DnsClientVal::from_kernel_bytes(v).map(|c| c.ts_ns)
+        })
+    }
+
+    /// Drops `conn_peer` entries (loopback connections whose accept was
+    /// never seen) older than [`IDLE_NS`]. Returns the number dropped.
+    pub fn sweep_conn_peer(&self, now_ns: u64) -> usize {
+        sweep(&self.inner.conn_peer, now_ns, |v| {
+            ConnVal::from_kernel_bytes(v).map(|c| c.ts_ns)
+        })
+    }
+
+    /// Replaces the resolver Unix sockets (D-3) with those of `paths` that
+    /// exist. Returns the number in force.
+    pub fn set_resolver_sockets(&self, paths: &[PathBuf]) -> Result<usize> {
+        use std::os::unix::fs::MetadataExt as _;
+        let one = 1u32.to_ne_bytes();
+        let mut want = std::collections::HashSet::new();
+        for p in paths {
+            let Ok(md) = std::fs::metadata(p) else {
+                continue;
+            };
+            let k = SockInoKey {
+                dev: user_dev_to_kernel(md.dev()),
+                ino: md.ino(),
+            }
+            .to_kernel_bytes();
+            self.inner
+                .resolver_sock
+                .update(&k, &one, MapFlags::ANY)
+                .context("write resolver_sock")?;
+            want.insert(k.to_vec());
+        }
+        let stale: Vec<Vec<u8>> = self.inner.resolver_sock.keys().filter(|k| !want.contains(k)).collect();
+        for k in stale {
+            let _ = self.inner.resolver_sock.delete(&k);
+        }
+        Ok(want.len())
     }
 
     /// The audit counters of a tree.
@@ -540,6 +714,34 @@ impl NetMaps {
     }
 }
 
+/// How long an idle `dns_client` or `conn_peer` entry is kept.
+pub const IDLE_NS: u64 = 60_000_000_000;
+
+/// The kernel's `dev_t` of a `stat` device number (glibc's encoding).
+fn user_dev_to_kernel(dev: u64) -> u32 {
+    let major = ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff);
+    let minor = ((dev >> 12) & 0xffff_ff00) | (dev & 0xff);
+    taint::kernel_dev(
+        u32::try_from(major).unwrap_or(u32::MAX),
+        u32::try_from(minor).unwrap_or(u32::MAX),
+    )
+}
+
+/// Deletes the entries of `map` whose time (`ts` of the value) is older than
+/// [`IDLE_NS`] at `now_ns`.
+fn sweep(map: &MapHandle, now_ns: u64, ts: impl Fn(&[u8]) -> Option<u64>) -> usize {
+    let cutoff = now_ns.saturating_sub(IDLE_NS);
+    let mut dropped = 0;
+    let all: Vec<Vec<u8>> = map.keys().collect();
+    for k in all {
+        let old = matches!(map.lookup(&k, MapFlags::ANY), Ok(Some(v)) if ts(&v).is_some_and(|t| t < cutoff));
+        if old && map.delete(&k).is_ok() {
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
 /// The kernel's view of DNS clients for the governed proxy.
 #[derive(Clone)]
 pub struct KernelClients {
@@ -548,14 +750,23 @@ pub struct KernelClients {
 }
 
 impl ClientResolver for KernelClients {
+    /// A non-loopback peer is not a client of this host; a loopback peer
+    /// the kernel did not record, or whose tree does not resolve, is a
+    /// governed client with missing state (MF-3: fail closed, as a
+    /// document read).
     fn client(&self, tcp: bool, peer: SocketAddr) -> Option<ClientTree> {
-        if !peer.ip().is_loopback() && peer.ip() != IpAddr::V4(abi::PROXY_ADDR) {
-            return None;
-        }
-        let v = self.net.dns_client(tcp, peer.port()).ok().flatten()?;
-        if v.tree_id == 0 {
-            return None;
-        }
+        let src = match peer {
+            SocketAddr::V4(v4) if v4.ip().is_loopback() => v4,
+            SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+                Some(ip) if ip.is_loopback() => SocketAddrV4::new(ip, v6.port()),
+                _ if v6.ip().is_loopback() => return Some(ClientTree::UNKNOWN),
+                _ => return None,
+            },
+            SocketAddr::V4(_) => return None,
+        };
+        let Some(v) = self.net.dns_client(tcp, src).ok().flatten().filter(|v| v.tree_id != 0) else {
+            return Some(ClientTree::UNKNOWN);
+        };
         let ts = self.taint.tree_state(v.tree_id).ok().flatten();
         Some(ClientTree {
             tree_id: v.tree_id,
@@ -563,6 +774,14 @@ impl ClientResolver for KernelClients {
             uid: ts.map_or(0, |t| t.uid),
             flags: ts.map(|t| t.flags),
         })
+    }
+
+    fn sweep(&self) {
+        let now = super::loader::boottime_ns();
+        let n = self.net.sweep_dns_clients(now);
+        if n > 0 {
+            tracing::debug!(dropped = n, "idle DNS clients dropped");
+        }
     }
 }
 
@@ -578,7 +797,7 @@ pub struct NetRuntime {
     maps: NetMaps,
     pin_dir: PathBuf,
     generation: u32,
-    tgid_check: bool,
+    status: NetStatus,
 }
 
 impl NetRuntime {
@@ -595,9 +814,14 @@ impl NetRuntime {
     ///
     /// The load is tried with the KC-6 check (`bpf_get_current_pid_tgid` in
     /// the cgroup programs) and, where the kernel refuses that, again
-    /// without it and without `cgroup/sock_create` (degraded: a tag raced by
+    /// without it and without `cgroup/sock_create` (D-P1: a tag raced by
     /// another process is not detected; inet raw and ICMP sockets are then
     /// refused by the tier 1 program or by killing the creator in tier 2).
+    /// Where the set still does not load, the core is loaded and every
+    /// other program added one at a time (S-13); an optional program that
+    /// does not load or attach is reported in [`Self::status`]. The
+    /// `NCF_T1_*` and `NCF_SOCK_CREATE` bits are set at the flip from what
+    /// was attached.
     ///
     /// Test builds refuse to start without a test scope (design 1.10).
     pub fn start(opts: &NetOptions) -> Result<Self> {
@@ -635,29 +859,19 @@ impl NetRuntime {
         };
         let prev_gen = prev.map_or(0, |c| c.generation);
         let tier1 = opts.tier == Tier::Tier1;
-        let mut plan = NetPlan {
+        let plan = NetPlan {
             maps_dir,
             task_storage,
             btrfs_key: opts.btrfs_key,
             my_gen: prev_gen.wrapping_add(1).max(1),
             lsm: tier1 && opts.refusal == Some(Refusal::Lsm),
             fmod: tier1 && opts.refusal == Some(Refusal::FmodRet),
-            tgid_check: true,
+            tgid_check: !opts.no_tgid_check(),
             funcs: NetFuncs::probe(),
         };
 
-        // 2. Load; without the KC-6 check where the kernel refuses it.
-        let skel = match load_net(&plan) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(
-                    "network programs not loaded with the caller check ({e:#}); \
-                     loading without it (KC-6 degraded)"
-                );
-                plan.tgid_check = false;
-                load_net(&plan)?
-            }
-        };
+        // 2. Load (KC-6 and per-program fallback).
+        let (skel, plan, _) = load_with_fallback(plan)?;
 
         let walk_prog = prog_fd(&skel.progs.net_walk, "net_walk")?;
         let maps = NetMaps {
@@ -665,6 +879,8 @@ impl NetRuntime {
                 doc_inode: handle(&skel.maps.doc_inode, "doc_inode")?,
                 sk_tag: handle(&skel.maps.sk_tag, "sk_tag")?,
                 dns_client: handle(&skel.maps.dns_client, "dns_client")?,
+                conn_peer: handle(&skel.maps.conn_peer, "conn_peer")?,
+                resolver_sock: handle(&skel.maps.resolver_sock, "resolver_sock")?,
                 ioc_v4: handle(&skel.maps.ioc_v4, "ioc_v4")?,
                 ioc_v6: handle(&skel.maps.ioc_v6, "ioc_v6")?,
                 tree_net: handle(&skel.maps.tree_net, "tree_net")?,
@@ -677,18 +893,21 @@ impl NetRuntime {
             }),
         };
 
-        // 3. Configuration under the old generation.
+        // 3. Configuration under the old generation: the attach bits stay
+        // those of the programs still in force until the flip.
         let (proxy_ip, proxy_port) = opts.proxy;
+        let base = (if opts.dns_redirect { abi::NCF_DNS_REDIRECT } else { 0 })
+            | (if opts.ioc_for_all { abi::NCF_IOC_FOR_ALL } else { 0 })
+            | (if plan.tgid_check { abi::NCF_TGID_CHECK } else { 0 });
         maps.update_cfg(|c| {
             c.generation = prev_gen;
-            c.flags = (if opts.dns_redirect { abi::NCF_DNS_REDIRECT } else { 0 })
-                | (if opts.ioc_for_all { abi::NCF_IOC_FOR_ALL } else { 0 })
-                | (if plan.tgid_check { abi::NCF_TGID_CHECK } else { 0 });
+            c.flags = base | (c.flags & ATTACH_BITS);
             c.proxy = Some(proxy_ip);
             c.proxy_port = proxy_port;
         })?;
 
-        // 4. Attach the new generation.
+        // 4. Attach the new generation; an optional program that does not
+        // attach is left out.
         let cg_dir = opts.scope_cgroup.as_ref().unwrap_or(&opts.cgroup_root);
         let _ = scope_of(cg_dir)?;
         let cg = std::fs::File::open(cg_dir).with_context(|| format!("open cgroup {}", cg_dir.display()))?;
@@ -698,24 +917,39 @@ impl NetRuntime {
             .mode(0o700)
             .create(&gen_dir)
             .with_context(|| format!("create {}", gen_dir.display()))?;
-        for (name, prog, at, enabled) in attach_list(&skel, &plan) {
-            if !enabled {
+        let mut attached: BTreeSet<&'static str> = BTreeSet::new();
+        for prog in skel.object().progs_mut() {
+            if !prog.autoload() {
                 continue;
             }
+            let pname = prog.name().to_string_lossy().into_owned();
+            let Some(&(name, at, core)) = PROGS.iter().find(|(n, _, _)| *n == pname) else {
+                anyhow::bail!("network program {pname} is not in the program table");
+            };
+            let link = match at {
+                Attach::None => continue,
+                Attach::Trace => prog.attach(),
+                Attach::Cgroup => prog.attach_cgroup(cg.as_raw_fd()),
+            };
             let path = gen_dir.join(name);
             if path.exists() {
                 std::fs::remove_file(&path).with_context(|| format!("remove stale {}", path.display()))?;
             }
-            let mut link = match at {
-                Attach::Trace => prog.attach(),
-                Attach::Cgroup => prog.attach_cgroup(cg.as_raw_fd()),
+            match link.and_then(|mut l| l.pin(&path).map(|()| l)) {
+                Ok(_) => {
+                    attached.insert(name);
+                }
+                Err(e) if !core => tracing::warn!(program = name, "network program not attached: {e:#}"),
+                Err(e) => return Err(e).with_context(|| format!("attach {name}")),
             }
-            .with_context(|| format!("attach {name}"))?;
-            link.pin(&path).with_context(|| format!("pin link {name}"))?;
         }
 
-        // 5. Flip.
-        maps.update_cfg(|c| c.generation = plan.my_gen)?;
+        // 5. Flip, with the bits of what is attached.
+        let flags = attach_flags(&attached);
+        let cfg = maps.update_cfg(|c| {
+            c.generation = plan.my_gen;
+            c.flags = (c.flags & !ATTACH_BITS) | flags;
+        })?;
 
         // 6. Detach the old generation.
         for old in stale_link_paths(&links_dir, &gen_dir) {
@@ -723,17 +957,31 @@ impl NetRuntime {
                 tracing::warn!("old network links not removed: {e:#}");
             }
         }
-        if !plan.funcs.sock_graft || !plan.funcs.file_receive {
-            tracing::warn!(
-                sock_graft = plan.funcs.sock_graft,
-                file_receive = plan.funcs.file_receive,
-                "accepted or received sockets are tagged at first use only"
-            );
+        let missing: Vec<&'static str> = PROGS
+            .iter()
+            .filter(|(name, at, _)| {
+                *at != Attach::None
+                    && plan.tier_wants(name)
+                    && !attached.contains(name)
+                    && (plan.tgid_check || *name != "net_sock_create")
+            })
+            .map(|&(name, _, _)| name)
+            .collect();
+        let status = NetStatus {
+            running: true,
+            tier: opts.tier,
+            tgid_check: plan.tgid_check,
+            cfg_flags: cfg.flags,
+            missing,
+        };
+        if !status.missing.is_empty() {
+            tracing::warn!(missing = ?status.missing, "network programs missing (D-NETPROG)");
         }
         tracing::info!(
             tier = opts.tier.as_str(),
             generation = plan.my_gen,
             tgid_check = plan.tgid_check,
+            flags = format_args!("{:#x}", cfg.flags),
             cgroup = %cg_dir.display(),
             "B0 network programs attached"
         );
@@ -742,7 +990,7 @@ impl NetRuntime {
             maps,
             pin_dir: opts.pin_dir.clone(),
             generation: plan.my_gen,
-            tgid_check: plan.tgid_check,
+            status,
         })
     }
 
@@ -756,7 +1004,17 @@ impl NetRuntime {
 
     /// Whether the cgroup programs check the caller (KC-6).
     pub const fn tgid_check(&self) -> bool {
-        self.tgid_check
+        self.status.tgid_check
+    }
+
+    /// What was loaded and attached, and the degraded rows it implies.
+    pub const fn status(&self) -> &NetStatus {
+        &self.status
+    }
+
+    /// Programs this tier wants that are not attached.
+    pub fn missing_programs(&self) -> &[&'static str] {
+        &self.status.missing
     }
 
     /// Unpins this unit's links and maps (tests and uninstall only).
@@ -839,6 +1097,9 @@ fn now_ms() -> u64 {
     super::loader::boottime_ns() / 1_000_000
 }
 
+/// How often the service drops idle `conn_peer` records.
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn run_net_service(
     running: &AtomicBool,
     maps: &NetMaps,
@@ -871,8 +1132,16 @@ fn run_net_service(
     }
     stamp.ready();
 
+    let mut swept = std::time::Instant::now();
     while running.load(Ordering::Acquire) {
         stamp.stamp();
+        if swept.elapsed() >= SWEEP_EVERY {
+            swept = std::time::Instant::now();
+            let n = maps.sweep_conn_peer(super::loader::boottime_ns());
+            if n > 0 {
+                tracing::debug!(dropped = n, "idle loopback connection records dropped");
+            }
+        }
         if let Err(e) = ring.poll(std::time::Duration::from_millis(50))
             && e.kind() != libbpf_rs::ErrorKind::Interrupted
         {
@@ -930,6 +1199,24 @@ fn on_net_event(ev: &NetEvent, p1: &Sender<P1Event>) {
         }
         NetEventKind::Relay => tracing::info!(tree = ev.tree_id, "document read carried to another tree"),
         NetEventKind::Stopping => tracing::info!(tree = ev.tree_id, "packets of a stopping tree dropped"),
+        NetEventKind::Resolver => tracing::warn!(
+            tree = ev.tree_id,
+            tgid = ev.tgid,
+            port = ev.port,
+            "a local resolver reached around the DNS proxy refused"
+        ),
+        NetEventKind::LocalAdmin => tracing::warn!(
+            tree = ev.tree_id,
+            tgid = ev.tgid,
+            port = ev.port,
+            "a privileged loopback listener refused"
+        ),
+        NetEventKind::FailClosed => tracing::error!(
+            tree = ev.tree_id,
+            tgid = ev.tgid,
+            counter = ev.aux,
+            "network state could not be stored; the process was stopped"
+        ),
         _ => tracing::debug!(?ev, "network event"),
     }
 }

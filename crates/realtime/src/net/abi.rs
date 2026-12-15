@@ -26,6 +26,8 @@ pub const SKT_RELAY_PEER: u32 = 1 << 4;
 pub const SKT_PROMPTED: u32 = 1 << 5;
 /// `sk_tag.flags`: connected to, or accepted from, a non-loopback peer.
 pub const SKT_REMOTE: u32 = 1 << 6;
+/// `sk_tag.flags`: bound or listened by a root process that is not governed.
+pub const SKT_ROOT_OWNER: u32 = 1 << 7;
 
 /// `sk_tag.kind`: an ordinary socket.
 pub const SKK_ORDINARY: u32 = 0;
@@ -38,6 +40,16 @@ pub const NCF_IOC_FOR_ALL: u32 = 1 << 0;
 pub const NCF_DNS_REDIRECT: u32 = 1 << 1;
 /// `net_cfg.flags`: the cgroup programs verify the tag's tgid (KC-6).
 pub const NCF_TGID_CHECK: u32 = 1 << 2;
+/// `net_cfg.flags`: the tier 1 `socket_create` refusal is attached (S-3).
+pub const NCF_T1_CREATE: u32 = 1 << 3;
+/// `net_cfg.flags`: the tier 1 `socket_sendmsg` refusal is attached.
+pub const NCF_T1_SEND: u32 = 1 << 4;
+/// `net_cfg.flags`: the tier 1 `file_open` refusal is attached.
+pub const NCF_T1_OPEN: u32 = 1 << 5;
+/// `net_cfg.flags`: the tier 1 `unix_stream_connect` refusal is attached.
+pub const NCF_T1_UCONN: u32 = 1 << 6;
+/// `net_cfg.flags`: `cgroup/sock_create` is attached.
+pub const NCF_SOCK_CREATE: u32 = 1 << 7;
 
 /// Counter indices of `net_counters`.
 pub mod counter {
@@ -53,7 +65,14 @@ pub mod counter {
     pub const DOC_FULL: u32 = 9;
     pub const RELAYS: u32 = 10;
     pub const TAG_RACE: u32 = 11;
-    pub const MAX: u32 = 12;
+    pub const TAG_FAIL: u32 = 12;
+    pub const RELAY_FULL: u32 = 13;
+    pub const RESOLVER: u32 = 14;
+    pub const VERDICT_FAIL: u32 = 15;
+    pub const LOCAL_ADMIN: u32 = 16;
+    pub const SOCK_GOV_FULL: u32 = 17;
+    pub const KILLED: u32 = 18;
+    pub const MAX: u32 = 19;
 }
 
 /// `net_event.aux`: the destination was a forwarders listener.
@@ -68,6 +87,10 @@ pub const NEVA_TREE_MISSING: u32 = 1 << 3;
 pub const NEVA_KILLED: u32 = 1 << 4;
 /// `net_event.aux`: decided on a tag of another process (fail closed).
 pub const NEVA_TAG_RACE: u32 = 1 << 5;
+/// `net_event.aux`: the destination was a loopback listener of a root daemon.
+pub const NEVA_ROOT_DAEMON: u32 = 1 << 6;
+/// `net_event.aux`: the destination was a resolver.
+pub const NEVA_RESOLVER: u32 = 1 << 7;
 
 /// The address of sd's DNS proxy for governed trees (design 4.4): distinct
 /// from `systemd-resolved`'s `127.0.0.53` and `127.0.0.54`.
@@ -282,23 +305,35 @@ impl TreeNet {
     }
 }
 
-/// `struct dns_client_key`.
+/// `struct dns_client_key`: the client end as the proxy sees the query's
+/// source (MF-3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DnsClientKey {
     /// `IPPROTO_UDP` (17) or `IPPROTO_TCP` (6).
     pub proto: u32,
+    /// The client's source address.
+    pub addr: Ipv4Addr,
     /// The client's source port.
     pub port: u16,
 }
 
 impl DnsClientKey {
-    pub const KERNEL_SIZE: usize = 8;
+    pub const KERNEL_SIZE: usize = 12;
 
     pub fn to_kernel_bytes(&self) -> [u8; Self::KERNEL_SIZE] {
         let mut w = Wr::<{ Self::KERNEL_SIZE }>::new();
         w.u32(self.proto);
+        w.put(&self.addr.octets());
         w.u32(u32::from(self.port));
         w.done()
+    }
+
+    pub fn from_kernel_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = Rd::new(b);
+        let proto = r.u32()?;
+        let addr = Ipv4Addr::from(r.take::<4>()?);
+        let port = u16::try_from(r.u32()?).ok()?;
+        Some(Self { proto, addr, port })
     }
 }
 
@@ -307,16 +342,22 @@ impl DnsClientKey {
 pub struct DnsClientVal {
     pub tree_id: u64,
     pub tgid: u32,
+    /// Boot time of the client's last packet to the proxy.
+    pub ts_ns: u64,
 }
 
 impl DnsClientVal {
-    pub const KERNEL_SIZE: usize = 16;
+    pub const KERNEL_SIZE: usize = 24;
 
     pub fn from_kernel_bytes(b: &[u8]) -> Option<Self> {
         let mut r = Rd::new(b);
+        let tree_id = r.u64()?;
+        let tgid = r.u32()?;
+        let _pad = r.u32()?;
         Some(Self {
-            tree_id: r.u64()?,
-            tgid: r.u32()?,
+            tree_id,
+            tgid,
+            ts_ns: r.u64()?,
         })
     }
 
@@ -325,6 +366,48 @@ impl DnsClientVal {
         w.u64(self.tree_id);
         w.u32(self.tgid);
         w.u32(0);
+        w.u64(self.ts_ns);
+        w.done()
+    }
+}
+
+/// `struct conn_val` (D-1); the service only sweeps `conn_peer` by its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnVal {
+    pub tree_id: u64,
+    pub ts_ns: u64,
+}
+
+impl ConnVal {
+    pub const KERNEL_SIZE: usize = 16;
+    /// Size of `struct conn_key`.
+    pub const KEY_SIZE: usize = 48;
+
+    pub fn from_kernel_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = Rd::new(b);
+        Some(Self {
+            tree_id: r.u64()?,
+            ts_ns: r.u64()?,
+        })
+    }
+}
+
+/// `struct sock_ino_key`: a resolver's Unix socket (D-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SockInoKey {
+    /// The kernel's `dev_t` (`crate::taint::kernel_dev`).
+    pub dev: u32,
+    pub ino: u64,
+}
+
+impl SockInoKey {
+    pub const KERNEL_SIZE: usize = 16;
+
+    pub fn to_kernel_bytes(&self) -> [u8; Self::KERNEL_SIZE] {
+        let mut w = Wr::<{ Self::KERNEL_SIZE }>::new();
+        w.u32(self.dev);
+        w.u32(0);
+        w.u64(self.ino);
         w.done()
     }
 }
@@ -398,6 +481,12 @@ pub enum NetEventKind {
     Relay,
     /// A packet of a stopping tree dropped.
     Stopping,
+    /// A resolver reached around the proxy refused (D-3).
+    Resolver,
+    /// A privileged loopback listener refused (command server, local admin).
+    LocalAdmin,
+    /// A governed process killed because state could not be stored (`aux`: the counter).
+    FailClosed,
     /// A kind this build does not know.
     Unknown(u32),
 }
@@ -415,6 +504,9 @@ impl NetEventKind {
             8 => Self::DnsSquat,
             9 => Self::Relay,
             10 => Self::Stopping,
+            11 => Self::Resolver,
+            12 => Self::LocalAdmin,
+            13 => Self::FailClosed,
             other => Self::Unknown(other),
         }
     }
@@ -431,6 +523,9 @@ impl NetEventKind {
             Self::DnsSquat => 8,
             Self::Relay => 9,
             Self::Stopping => 10,
+            Self::Resolver => 11,
+            Self::LocalAdmin => 12,
+            Self::FailClosed => 13,
             Self::Unknown(v) => v,
         }
     }
@@ -561,8 +656,27 @@ mod tests {
     fn struct_sizes_match_net_h() {
         assert_eq!(SkTag::default().to_kernel_bytes().len(), 40);
         assert_eq!(NetCfg::default().to_kernel_bytes().len(), 16);
-        assert_eq!(DnsClientKey { proto: 17, port: 1 }.to_kernel_bytes().len(), 8);
-        assert_eq!(DnsClientVal { tree_id: 1, tgid: 2 }.to_kernel_bytes().len(), 16);
+        let k = DnsClientKey {
+            proto: 17,
+            addr: Ipv4Addr::LOCALHOST,
+            port: 40000,
+        };
+        assert_eq!(k.to_kernel_bytes().len(), 12);
+        assert_eq!(&k.to_kernel_bytes()[4..8], &[127, 0, 0, 1], "network order");
+        assert_eq!(DnsClientKey::from_kernel_bytes(&k.to_kernel_bytes()), Some(k));
+        let v = DnsClientVal {
+            tree_id: 1,
+            tgid: 2,
+            ts_ns: 3,
+        };
+        assert_eq!(v.to_kernel_bytes().len(), 24);
+        assert_eq!(DnsClientVal::from_kernel_bytes(&v.to_kernel_bytes()), Some(v));
+        assert_eq!(SockInoKey { dev: 1, ino: 2 }.to_kernel_bytes().len(), 16);
+        assert_eq!(ConnVal::KEY_SIZE, 48);
+        for k in 11..=13 {
+            assert_eq!(NetEventKind::from_u32(k).as_u32(), k);
+            assert!(!matches!(NetEventKind::from_u32(k), NetEventKind::Unknown(_)));
+        }
         assert_eq!(NetEvent::KERNEL_SIZE, 88);
         assert_eq!(NetWalkRec::KERNEL_SIZE, 24);
         assert_eq!(TreeNet::KERNEL_SIZE, 32);

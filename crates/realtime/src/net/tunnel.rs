@@ -7,8 +7,13 @@
 //!   bytes;
 //! - the 11th and later distinct names under one registrable domain within
 //!   60 s;
+//! - the 31st and later distinct names of the tree within 60 s, over all
+//!   domains (D-4), and names under more than 256 domains (never evicted,
+//!   MF-4);
 //! - a `TXT`, `NULL` or `ANY` query to a domain outside the shipped allow
-//!   list.
+//!   list;
+//! - a query that carries records beside its question, or EDNS options
+//!   (decided by the proxy, [`TunnelReason::ExtraData`]).
 //!
 //! The reply is `REFUSED` and a P1 prompt is raised: DNS is a send channel.
 //! The guard keeps per-tree state only for trees it has seen query after a
@@ -22,13 +27,15 @@ pub const MAX_LABEL: usize = 52;
 pub const MAX_NAME: usize = 150;
 /// Distinct names under one registrable domain allowed within [`WINDOW_MS`].
 pub const MAX_NAMES_PER_DOMAIN: usize = 10;
-/// The window of [`MAX_NAMES_PER_DOMAIN`].
+/// Distinct names of one tree within [`WINDOW_MS`], over all domains (D-4).
+pub const MAX_NAMES_PER_TREE: usize = 30;
+/// The window of [`MAX_NAMES_PER_DOMAIN`] and [`MAX_NAMES_PER_TREE`].
 pub const WINDOW_MS: u64 = 60_000;
 /// Trees tracked at once; the oldest is forgotten past this.
 const MAX_TREES: usize = 4096;
-/// Registrable domains tracked per tree; past this the tree's oldest
-/// domain is forgotten.
-const MAX_DOMAINS_PER_TREE: usize = 256;
+/// Registrable domains with names in the window, per tree; past this a new
+/// domain is refused, never a tracked one forgotten (MF-4).
+pub const MAX_DOMAINS_PER_TREE: usize = 256;
 
 /// `TXT` (16).
 pub const QTYPE_TXT: u16 = 16;
@@ -56,6 +63,12 @@ pub enum TunnelReason {
     TooManyNames { domain: String },
     /// A `TXT`, `NULL` or `ANY` query outside the allow list.
     RecordType { qtype: u16 },
+    /// Names under more than [`MAX_DOMAINS_PER_TREE`] domains in the window.
+    TooManyDomains,
+    /// More than [`MAX_NAMES_PER_TREE`] distinct names in the window (D-4).
+    TreeBudget,
+    /// Records beside the question, or EDNS options (MF-4).
+    ExtraData,
 }
 
 impl TunnelReason {
@@ -66,6 +79,9 @@ impl TunnelReason {
             Self::LongName { .. } => "long-name",
             Self::TooManyNames { .. } => "many-names",
             Self::RecordType { .. } => "record-type",
+            Self::TooManyDomains => "many-domains",
+            Self::TreeBudget => "tree-budget",
+            Self::ExtraData => "extra-data",
         }
     }
 }
@@ -79,8 +95,28 @@ struct DomainWindow {
 #[derive(Debug, Default)]
 struct TreeWindow {
     domains: HashMap<String, DomainWindow>,
-    order: VecDeque<String>,
+    /// Distinct names of the tree in the window, every domain.
+    names: usize,
     last_ms: u64,
+}
+
+impl TreeWindow {
+    /// Drops names older than the window, and domains left without names.
+    fn age(&mut self, now_ms: u64) {
+        let mut names = 0;
+        self.domains.retain(|_, w| {
+            while w
+                .seen
+                .front()
+                .is_some_and(|(at, _)| now_ms.saturating_sub(*at) >= WINDOW_MS)
+            {
+                w.seen.pop_front();
+            }
+            names += w.seen.len();
+            !w.seen.is_empty()
+        });
+        self.names = names;
+    }
 }
 
 /// Per-tree state of the tunnelling rule.
@@ -143,29 +179,31 @@ impl TunnelGuard {
         self.evict_trees(now_ms);
         let t = self.trees.entry(tree).or_default();
         t.last_ms = now_ms;
-        if !t.domains.contains_key(&domain) {
-            if t.order.len() >= MAX_DOMAINS_PER_TREE
-                && let Some(old) = t.order.pop_front()
-            {
-                t.domains.remove(&old);
+        t.age(now_ms);
+        let Some(w) = t.domains.get(&domain) else {
+            if t.domains.len() >= MAX_DOMAINS_PER_TREE {
+                return Err(TunnelReason::TooManyDomains);
             }
-            t.order.push_back(domain.clone());
-        }
-        let w = t.domains.entry(domain.clone()).or_default();
-        while w
-            .seen
-            .front()
-            .is_some_and(|(at, _)| now_ms.saturating_sub(*at) >= WINDOW_MS)
-        {
-            w.seen.pop_front();
-        }
+            if t.names >= MAX_NAMES_PER_TREE {
+                return Err(TunnelReason::TreeBudget);
+            }
+            t.domains.entry(domain).or_default().seen.push_back((now_ms, name));
+            t.names += 1;
+            return Ok(());
+        };
         if w.seen.iter().any(|(_, n)| *n == name) {
             return Ok(());
         }
         if w.seen.len() >= MAX_NAMES_PER_DOMAIN {
             return Err(TunnelReason::TooManyNames { domain });
         }
-        w.seen.push_back((now_ms, name));
+        if t.names >= MAX_NAMES_PER_TREE {
+            return Err(TunnelReason::TreeBudget);
+        }
+        if let Some(w) = t.domains.get_mut(&domain) {
+            w.seen.push_back((now_ms, name));
+            t.names += 1;
+        }
         Ok(())
     }
 
@@ -310,8 +348,57 @@ mod tests {
         assert_eq!(g.tracked(), 0);
     }
 
+    /// MF-4: rotating over more domains than are tracked never forgets a
+    /// domain; the tree budget refuses long before that.
+    #[test]
+    fn domain_rotation_is_refused_and_never_evicts() {
+        let mut g = TunnelGuard::new();
+        let mut refused = None;
+        for i in 0..257 {
+            if let Err(r) = g.check(5, &format!("x.d{i}.example"), A, 1000) {
+                refused = Some((i, r));
+                break;
+            }
+        }
+        assert_eq!(refused, Some((MAX_NAMES_PER_TREE, TunnelReason::TreeBudget)));
+        // A name seen in the window still passes; nothing was forgotten.
+        assert_eq!(g.check(5, "x.d0.example", A, 1001), Ok(()));
+        // After the window the budget is free again.
+        assert_eq!(g.check(5, "x.d300.example", A, 1000 + WINDOW_MS), Ok(()));
+    }
+
+    #[test]
+    fn the_domain_table_refuses_when_full() {
+        let mut t = TreeWindow::default();
+        for i in 0..MAX_DOMAINS_PER_TREE {
+            t.domains
+                .entry(format!("d{i}.example"))
+                .or_default()
+                .seen
+                .push_back((0, format!("d{i}.example")));
+        }
+        let mut g = TunnelGuard::new();
+        g.trees.insert(9, t);
+        assert_eq!(g.check(9, "new.example", A, 1), Err(TunnelReason::TooManyDomains));
+    }
+
+    /// D-4: names spread over many domains count against one budget.
+    #[test]
+    fn the_tree_budget_counts_names_across_domains() {
+        let mut g = TunnelGuard::new();
+        for i in 0..MAX_NAMES_PER_TREE {
+            let d = i % 5;
+            assert_eq!(g.check(2, &format!("n{i}.d{d}.example"), A, 0), Ok(()), "{i}");
+        }
+        assert_eq!(g.check(2, "n99.d0.example", A, 1), Err(TunnelReason::TreeBudget));
+        // Mixed case is the same name (the proxy lower-cases too).
+        assert_eq!(g.check(2, "N3.D3.Example", A, 1), Ok(()));
+    }
+
     #[test]
     fn tags_are_stable() {
+        assert_eq!(TunnelReason::TreeBudget.tag(), "tree-budget");
+        assert_eq!(TunnelReason::ExtraData.tag(), "extra-data");
         assert_eq!(TunnelReason::LongLabel { len: 1 }.tag(), "long-label");
         assert_eq!(TunnelReason::RecordType { qtype: 16 }.tag(), "record-type");
     }
