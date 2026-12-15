@@ -836,6 +836,7 @@ impl Worker {
                 let _ = self.ctx.runtime.maps().remove_trusted(&ev.obj);
             }
             self.audit.event(&ev, gov);
+            tell_refusal(&ev);
             self.registry.on_taint_event(&mut self.ctx, &ev);
         }
     }
@@ -1139,6 +1140,35 @@ impl B0Component<B0Context> for StopComponent {
         drop(self.worker.take());
         drop(self.runtime.take());
     }
+}
+
+/// A tier 1 refusal in the critical ring, told to the process's user.
+fn tell_refusal(ev: &prx_sd_realtime::taint::TaintEvent) {
+    use prx_sd_realtime::selfprot::{EV_SET_REFUSED, EV_SP_REFUSED, SelfRefusal, SetRefusal};
+    use prx_sd_realtime::taint::EventKind;
+    let EventKind::Unknown(kind) = ev.kind else { return };
+    let rule = match kind {
+        EV_SET_REFUSED => format!("A{}", SetRefusal::from_aux(ev.aux).rule),
+        EV_SP_REFUSED => match SelfRefusal::from_u32(ev.aux) {
+            SelfRefusal::KernelControl
+            | SelfRefusal::KernelCode
+            | SelfRefusal::Bpf
+            | SelfRefusal::Mount
+            | SelfRefusal::MountMove
+            | SelfRefusal::Remount => "A5".to_owned(),
+            SelfRefusal::Socket => "SVC".to_owned(),
+            // Inside the mirror lag the unlink is retried by the program.
+            SelfRefusal::MirrorLag => return,
+            _ => "A6".to_owned(),
+        },
+        _ => return,
+    };
+    let n = super::notices::Notice::new(super::notices::Kind::Refused, ev.tree_id).rule(&rule);
+    let n = match std::fs::read_link(format!("/proc/{}/exe", ev.tgid)) {
+        Ok(p) => n.program(&p),
+        Err(_) => n,
+    };
+    super::notices::post(ev.uid, &n);
 }
 
 /// One finished tree stop: logged, and told to the tree's users.

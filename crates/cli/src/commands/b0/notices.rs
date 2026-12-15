@@ -114,14 +114,22 @@ impl Notice {
                     "A3" => "make itself start automatically",
                     "A5" => "change the kernel or its settings",
                     "A6" => "change a security tool",
+                    "SVC" => "talk to a protected system service",
                     _ => "access a protected file",
+                };
+                let at = if self.path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", self.path)
+                };
+                let allow = if self.program.is_empty() {
+                    String::new()
+                } else {
+                    format!(" If you trust this program: sudo sd trust allow {}", self.program)
                 };
                 (
                     "PRX-SD blocked a program".to_owned(),
-                    format!(
-                        "{prog} tried to {what} ({}). If you trust this program: sudo sd trust allow {}",
-                        self.path, self.program
-                    ),
+                    format!("{prog} tried to {what}{at}.{allow}"),
                 )
             }
             Kind::Stopped => {
@@ -296,6 +304,8 @@ mod tests {
         assert!(body.contains("passwords, keys or other secrets"));
         assert!(body.ends_with("sudo sd trust allow /home/a/Downloads/tool"));
         assert!(s.text().1.contains("sudo sd recover --tree 7"));
+        let bare = Notice::new(Kind::Refused, 1).rule("A6").text().1;
+        assert_eq!(bare, "A program tried to change a security tool.");
     }
 
     #[test]
