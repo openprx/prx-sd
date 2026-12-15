@@ -6,7 +6,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use prx_sd_trust::objsets::CommandPattern;
+use prx_sd_trust::objsets::{CommandPattern, is_multi_call};
 
 /// Places a governed mount helper may mount on or unmount, with whether the
 /// place itself may be the target: none holds a protected file (an `AppImage`
@@ -48,9 +48,19 @@ const ARG_MAX: usize = 1024;
 /// the executable, `argv` the new argument vector, `cwd` the process's
 /// working directory (for relative mount targets).
 pub fn rule(patterns: &[CommandPattern], exe: &Path, argv: &[String], cwd: Option<&Path>) -> Option<u32> {
-    let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let invoked = argv.first().map_or_default(|a| a.rsplit('/').next().unwrap_or(a));
-    let rest = argv.get(1..).unwrap_or_default();
+    let base = |a: &str| a.rsplit('/').next().unwrap_or(a).to_owned();
+    let mut exe_name = exe.file_name().and_then(|n| n.to_str()).map_or_default(base);
+    let mut invoked = argv.first().map_or_default(|a| base(a));
+    let mut rest = argv.get(1..).unwrap_or_default();
+    if is_multi_call(&exe_name) {
+        // The applet: the name of the link it was run through, else the
+        // first argument (`busybox mount ...`).
+        if invoked.is_empty() || is_multi_call(&invoked) {
+            invoked = rest.first().map_or_default(|a| base(a));
+            rest = rest.get(1..).unwrap_or_default();
+        }
+        exe_name.clone_from(&invoked);
+    }
     for p in patterns {
         if p.binary != exe_name && p.binary != invoked {
             continue;
@@ -268,6 +278,28 @@ mod tests {
             Some(2)
         );
         assert_eq!(check("/usr/bin/borg", &["borg", "prune", "::"]), Some(2));
+    }
+
+    #[test]
+    fn multi_call_applets_are_read_from_the_argv() {
+        assert_eq!(
+            check(
+                "/usr/bin/busybox",
+                &["busybox", "mount", "--bind", "/tmp/a", "/home/u/.bashrc"]
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            check("/bin/busybox", &["mount", "--bind", "/tmp/a", "/home/u/.bashrc"]),
+            Some(3),
+            "run through a mount link"
+        );
+        assert_eq!(
+            check("/usr/bin/toybox", &["toybox", "mount", "/dev/sdb1", "/media/usb"]),
+            None
+        );
+        assert_eq!(check("/usr/bin/busybox", &["busybox", "ls", "/"]), None);
+        assert_eq!(check("/usr/bin/busybox", &["busybox"]), None);
     }
 
     #[test]

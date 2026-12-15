@@ -511,6 +511,13 @@ pub const COMPILED_FILES: [(&str, &str); 20] = [
     ),
 ];
 
+/// Whether `name` is a multi-call binary (`busybox`, `toybox`): its applets
+/// include the listed commands (`busybox mount`, a `mount` link to it), so
+/// it carries `CMDPAT` and the service reads the applet from its argv.
+pub fn is_multi_call(name: &str) -> bool {
+    matches!(name, "busybox" | "toybox") || name.starts_with("busybox.")
+}
+
 /// Package managers (TR-11), identity bit `PKGMGR`.
 ///
 /// `dpkg-deb`, `dpkg-split` and `rpm2archive` are the processes that actually
@@ -937,7 +944,7 @@ impl ObjectSets {
         if in_names(SetId::LocalAdmin) {
             out |= bits::LOCALADMIN;
         }
-        if self.command_patterns.iter().any(|c| c.binary == name) {
+        if self.command_patterns.iter().any(|c| c.binary == name) || is_multi_call(&name) {
             out |= bits::CMDPAT;
         }
         if PACKAGE_MANAGERS.contains(&name.as_ref()) {
@@ -1468,6 +1475,8 @@ mod tests {
         assert_ne!(b("/usr/bin/rpm2archive") & bits::PKGMGR, 0);
         assert_ne!(b("/usr/lib/apt/methods/http") & bits::PKGHELPER, 0);
         assert_ne!(b("/usr/bin/btrfs") & bits::CMDPAT, 0);
+        assert_ne!(b("/usr/bin/busybox") & bits::CMDPAT, 0, "its mount applet");
+        assert_ne!(b("/bin/toybox") & bits::CMDPAT, 0);
         assert_ne!(b("/usr/bin/ssh") & bits::FWD, 0);
         // Design 4.2 step 1a: the shipped forwarders.
         for fwd in [
