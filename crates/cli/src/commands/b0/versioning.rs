@@ -158,9 +158,27 @@ struct State {
     /// Persistence names a trusted process created, by object.
     fresh: Mutex<HashMap<(u64, u64), (PathBuf, Instant)>>,
     /// Kept persistence members a governed process wrote through a held
-    /// descriptor since their trusted open: put back again at the close.
-    gov_held: Mutex<HashSet<(u64, u64)>>,
+    /// descriptor, and when: put back again at the descriptor's close.
+    gov_held: Mutex<HashMap<(u64, u64), Instant>>,
+    /// Checks of reported governed writes still to run.
+    held_checks: Mutex<Vec<HeldCheck>>,
 }
+
+/// One check of a persistence member after a governed write was reported.
+#[derive(Debug, Clone)]
+struct HeldCheck {
+    due: Instant,
+    obj: (u64, u64),
+    path: PathBuf,
+    tree: u64,
+    tgid: u32,
+}
+
+/// When a reported governed write is checked again (it lands after the
+/// report).
+const HELD_RECHECK: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(1500)];
+/// How long a held write is put back again at the descriptor's close.
+const HELD_FOR: Duration = Duration::from_secs(60);
 
 /// Where a governed creation stands.
 #[derive(Debug, Clone)]
@@ -579,8 +597,20 @@ impl State {
             return;
         }
         let Some(path) = fd_path(&file) else { return };
-        let held = self.gov_held.lock().remove(&(md.dev(), md.ino()));
-        if !setview::reverts_network_writes(self.set_bits(&md, Some(&path))) || !(held || self.network_derived(&file)) {
+        let held = self
+            .gov_held
+            .lock()
+            .remove(&(md.dev(), md.ino()))
+            .is_some_and(|at| at.elapsed() < HELD_FOR);
+        if !setview::reverts_network_writes(self.set_bits(&md, Some(&path))) {
+            return;
+        }
+        if !held && !self.network_derived(&file) {
+            // A trusted change: what a later governed write is compared with.
+            if self.snapshots.lock().contains((md.dev(), md.ino())) && md.size() <= SNAP_FILE_MAX {
+                let content = read_head(&file, usize::try_from(md.size()).unwrap_or(0));
+                self.snapshots.lock().put((md.dev(), md.ino()), content);
+            }
             return;
         }
         let writer = std::fs::read_link(format!("/proc/{}/exe", c.pid)).unwrap_or_default();
@@ -623,10 +653,11 @@ impl State {
     /// A governed write through a descriptor the process did not open itself
     /// (a trusted shell's `prog >> ~/.bashrc`, or one opened before the
     /// process was governed), as the kernel reports it: tier 2 refuses only
-    /// opens. A persistence member whose content was kept at its trusted
-    /// open is put back and the writer's tree stopped; the close of the
-    /// descriptor puts it back again, after any write that landed before
-    /// the stop.
+    /// opens. The kernel reports a refused write-open the same way, so the
+    /// content of the persistence member is compared with what was kept at
+    /// its last trusted open or close, now and twice more shortly after
+    /// (the write lands after the report); only a change is put back, and
+    /// then the writer's tree is stopped.
     fn held_write(&self, ev: &TaintEvent) {
         if !self.enforce_sets || ev.obj.ino == 0 {
             return;
@@ -648,43 +679,96 @@ impl State {
             if !setview::reverts_network_writes(self.set_bits(&md, Some(&path))) {
                 return;
             }
-            let Some(content) = self.snapshots.lock().get(obj).map(<[u8]>::to_vec) else {
-                tracing::warn!(
+            if !self.snapshots.lock().contains(obj) {
+                tracing::debug!(
                     tree = ev.tree_id,
                     path = %path.display(),
-                    "a governed write through a held descriptor into a startup location; no earlier content was kept"
+                    "a governed write into a startup location; no earlier content was kept"
                 );
                 return;
-            };
-            self.gov_held.lock().insert(obj);
-            if ev.tree_id != 0 && self.stopped.lock().insert(ev.tree_id) {
-                tracing::warn!(
-                    tree = ev.tree_id,
-                    path = %path.display(),
-                    "a governed write through a held descriptor into a startup location; stopping the tree"
-                );
-                if let Some(h) = &self.stop
-                    && !h.request(ev.tree_id, StopCause::Persistence)
-                {
-                    tracing::error!(tree = ev.tree_id, "the stop could not be queued");
-                }
             }
-            match rewrite(&file, &content) {
-                Ok(()) => {
-                    tracing::warn!(
-                        tree = ev.tree_id,
-                        path = %path.display(),
-                        "the governed write into a startup location was reverted"
-                    );
-                    tell(ev.tgid, Notice::new(notices::Kind::Reverted, ev.tree_id).path(&path));
+            let check = HeldCheck {
+                due: Instant::now(),
+                obj,
+                path,
+                tree: ev.tree_id,
+                tgid: ev.tgid,
+            };
+            self.held_check(&check);
+            let later = HELD_RECHECK.iter().map(|d| HeldCheck {
+                due: check.due + *d,
+                ..check.clone()
+            });
+            {
+                let mut q = self.held_checks.lock();
+                if q.len() < MAP_MAX {
+                    q.extend(later);
                 }
-                Err(e) => tracing::error!(
-                    tree = ev.tree_id,
-                    path = %path.display(),
-                    "the governed write into a startup location was not reverted: {e:#}"
-                ),
             }
             return;
+        }
+    }
+
+    /// Runs the checks of [`Self::held_write`] that are due.
+    fn held_checks_due(&self) {
+        let now = Instant::now();
+        let due: Vec<HeldCheck> = {
+            let mut q = self.held_checks.lock();
+            if q.is_empty() {
+                return;
+            }
+            let (due, later): (Vec<HeldCheck>, Vec<HeldCheck>) = q.drain(..).partition(|c| c.due <= now);
+            *q = later;
+            due
+        };
+        for c in &due {
+            self.held_check(c);
+        }
+    }
+
+    /// Puts the kept content of a persistence member back when it changed
+    /// after a governed write was reported, and stops the writer's tree.
+    fn held_check(&self, c: &HeldCheck) {
+        let Some((file, md)) = open_path_regular(&c.path) else {
+            return;
+        };
+        if (md.dev(), md.ino()) != c.obj {
+            return;
+        }
+        let Some(content) = self.snapshots.lock().get(c.obj).map(<[u8]>::to_vec) else {
+            return;
+        };
+        let size = usize::try_from(md.size()).unwrap_or(usize::MAX);
+        if size == content.len() && read_head(&file, size) == content {
+            return;
+        }
+        self.gov_held.lock().insert(c.obj, Instant::now());
+        if c.tree != 0 && self.stopped.lock().insert(c.tree) {
+            tracing::warn!(
+                tree = c.tree,
+                path = %c.path.display(),
+                "a governed write through a held descriptor into a startup location; stopping the tree"
+            );
+            if let Some(h) = &self.stop
+                && !h.request(c.tree, StopCause::Persistence)
+            {
+                tracing::error!(tree = c.tree, "the stop could not be queued");
+            }
+        }
+        match rewrite(&file, &content) {
+            Ok(()) => {
+                tracing::warn!(
+                    tree = c.tree,
+                    path = %c.path.display(),
+                    "the governed write into a startup location was reverted"
+                );
+                tell(c.tgid, Notice::new(notices::Kind::Reverted, c.tree).path(&c.path));
+            }
+            Err(e) => tracing::error!(
+                tree = c.tree,
+                path = %c.path.display(),
+                "the governed write into a startup location was not reverted: {e:#}"
+            ),
         }
     }
 
@@ -1616,7 +1700,8 @@ impl B0Component<B0Context> for VersioningComponent {
             store_full: AtomicBool::new(false),
             snapshots: Mutex::new(Snapshots::new(32 << 20)),
             fresh: Mutex::new(HashMap::new()),
-            gov_held: Mutex::new(HashSet::new()),
+            gov_held: Mutex::new(HashMap::new()),
+            held_checks: Mutex::new(Vec::new()),
         });
         let perm = PermGroup::start(Arc::new(Policy(Arc::clone(&state))), COPY_WORKERS)?;
         let (notify, changes) = NotifyGroup::start()?;
@@ -1683,6 +1768,9 @@ impl B0Component<B0Context> for VersioningComponent {
     }
 
     fn tick(&mut self, ctx: &mut B0Context) {
+        if let Some(st) = &self.state {
+            st.held_checks_due();
+        }
         // A permission group nobody reads would hold every open on the
         // filesystem: close it the moment its reader is gone.
         if self.perm.as_ref().is_some_and(|p| p.liveness().is_dead()) {
