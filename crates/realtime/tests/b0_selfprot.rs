@@ -252,8 +252,11 @@ fn helper_service() {
     opts.pin_dir = PathBuf::from(std::env::var("PRXSD_SP_PIN").unwrap());
     opts.scope_cgroup = Some(PathBuf::from(std::env::var("PRXSD_SP_SCOPE").unwrap()));
     opts.arm = ArmAt::Start;
-    let rt = TaintRuntime::start(&opts).expect("service start");
-    assert!(rt.selfprot().is_some(), "self-protection loaded");
+    let mut rt = TaintRuntime::start(&opts).expect("service start");
+    if rt.selfprot().is_none() {
+        let _ = rt.unpin_all();
+        panic!("self-protection loaded");
+    }
     say("READY");
     loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -508,8 +511,13 @@ impl H {
         opts.scope_cgroup = Some(scope.dir.clone());
         opts.arm = ArmAt::Start;
         f(&mut opts);
-        let rt = TaintRuntime::start(&opts).expect("programs load (root and BTF needed)");
-        assert!(rt.selfprot().is_some(), "self-protection loaded");
+        let mut rt = TaintRuntime::start(&opts).expect("programs load (root and BTF needed)");
+        if rt.selfprot().is_none() {
+            // Unpinned before the failure: pinned maps outlive the process,
+            // and a run of failing tests would exhaust kernel memory.
+            let _ = rt.unpin_all();
+            panic!("self-protection loaded");
+        }
         let maps = rt.maps().clone();
         let dir = tempfile::Builder::new()
             .prefix("b0-l2s-")

@@ -80,6 +80,7 @@ static SERIAL: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
 const WAIT: Duration = Duration::from_secs(5);
+const HELPER_WAIT: Duration = Duration::from_secs(30);
 
 // ── Helper modes (a trusted copy of this test binary) ───────────────────────
 
@@ -445,7 +446,42 @@ impl E {
     fn wait_flags(&self, pid: u32, flags: u32) -> ProcTrust {
         self.wait_entry(pid, |e| e.flags & flags == flags)
             .filter(|e| e.flags & flags == flags)
-            .unwrap_or_else(|| panic!("process {pid} never had {flags:#x}: {:?}", self.entry(pid)))
+            .unwrap_or_else(|| {
+                panic!(
+                    "process {pid} never had {flags:#x}: {:?}\n{:?}\n{}",
+                    self.entry(pid),
+                    self.ep(pid),
+                    self.facts()
+                )
+            })
+    }
+
+    /// The entry-point state of `pid` (task storage only).
+    fn ep(&self, pid: u32) -> Option<prx_sd_realtime::taint_entry::EntryProc> {
+        use std::os::fd::{AsFd as _, FromRawFd as _};
+        // SAFETY: pidfd_open with no flags; the descriptor is owned right below.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::pid_t::try_from(pid).ok()?, 0) };
+        let fd = i32::try_from(fd).ok().filter(|f| *f >= 0)?;
+        // SAFETY: a fresh descriptor nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        self.maps.entry_proc_pidfd(fd.as_fd()).ok().flatten()
+    }
+
+    /// What a failed wait reports besides the entry: the entry counters, the
+    /// fail-closed count and the memory left (task storage and the mark
+    /// tables allocate atomically, so a short kernel fails them silently).
+    fn facts(&self) -> String {
+        let mem = fs::read_to_string("/proc/meminfo")
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("MemAvailable") || l.starts_with("VmallocUsed"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "entry counters {:?}, fail-closed {:?}, {mem}",
+            self.maps.entry_counters(),
+            self.maps.counter(taint::CNT_FAIL_CLOSED)
+        )
     }
 
     fn assert_not_governed(&self, pid: u32) {
@@ -502,7 +538,7 @@ impl Drop for E {
 }
 
 fn wait_pid(file: &Path) -> u32 {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + HELPER_WAIT;
     loop {
         if let Some(pid) = fs::read_to_string(file).ok().and_then(|s| s.trim().parse().ok()) {
             return pid;
@@ -1254,7 +1290,8 @@ impl E {
 
 /// Waits for the errno a helper wrote to `file`.
 fn wait_rc(file: &Path) -> i32 {
-    let deadline = Instant::now() + WAIT;
+    // A helper is a fresh exec of this (large) test binary: slow on a small, loaded VM.
+    let deadline = Instant::now() + HELPER_WAIT;
     loop {
         if let Some(rc) = fs::read_to_string(file).ok().and_then(|s| s.trim().parse().ok()) {
             return rc;

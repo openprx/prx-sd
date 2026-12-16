@@ -134,6 +134,38 @@ fn last_errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+/// Why a member was not killed: its state, its start time against the
+/// record, and a `SIGKILL` through the same handle the stop uses (sent: this
+/// runs only once a test has failed).
+fn kill_facts(m: &TreeMember) -> String {
+    use prx_sd_remediation::linux::{ExpectedStart, ProcSignal, ProcessRef, start_ticks, ticks_per_second};
+    let tps = ticks_per_second().max(1);
+    let record = m.start_boottime / (1_000_000_000 / tps).max(1);
+    let state = fs::read_to_string(format!("/proc/{}/stat", m.tgid)).ok().and_then(|s| {
+        s.rsplit_once(')')
+            .and_then(|(_, r)| r.split_whitespace().next().map(str::to_owned))
+    });
+    let kill = match ProcessRef::open(m.tgid, ExpectedStart::BootNs(m.start_boottime)) {
+        Ok(Some(p)) => format!("pidfd {}, kill {:?}", p.has_pidfd(), p.signal(ProcSignal::Kill)),
+        Ok(None) => "open: gone or another process".to_owned(),
+        Err(e) => format!("open: {e}"),
+    };
+    let fds = fs::read_dir("/proc/self/fd").map_or(0, Iterator::count);
+    format!(
+        "member {}: state {state:?}, start ticks {:?} (record {record}), {kill}, own fds {fds}",
+        m.tgid,
+        start_ticks(m.tgid)
+    )
+}
+
+fn members_facts(rep: &StopReport<std::os::fd::OwnedFd>) -> String {
+    rep.members
+        .iter()
+        .map(|s| kill_facts(&s.member))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The errno of a libc call that returns -1 on failure, 0 on success.
 fn rc_errno(rc: libc::c_int) -> i32 {
     if rc == -1 { last_errno() } else { 0 }
@@ -154,15 +186,35 @@ fn mmap_errno(fd: libc::c_int, prot: libc::c_int) -> i32 {
 /// `tree <n>`: forks `n` `sleep 30` children and one `sh -c 'sleep 30 & wait'`
 /// grandparent, prints their pids, then sleeps.
 fn helper_tree(args: &[String]) {
+    use std::os::unix::process::CommandExt as _;
     let n: usize = args.first().map_or(2, |a| a.parse().unwrap());
+    // The members ignore SIGHUP: when the stop kills this process first, the
+    // kernel sends SIGHUP and SIGCONT to its orphaned, stopped process group;
+    // members that outlive the SIGHUP leave the kill to the stop itself.
+    let ignore_hup = || {
+        // SAFETY: async-signal-safe; sets one disposition in the forked child before exec.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        Ok(())
+    };
     let mut kids = Vec::new();
     for _ in 0..n {
-        kids.push(Command::new(sleep_bin()).arg("30").spawn().unwrap());
+        // SAFETY: the closure only calls signal(2), which is async-signal-safe.
+        kids.push(unsafe { Command::new(sleep_bin()).arg("30").pre_exec(ignore_hup).spawn() }.unwrap());
     }
-    let sh = Command::new("/bin/sh")
-        .args(["-c", &format!("{} 30 & wait", sleep_bin())])
-        .spawn()
-        .unwrap();
+    // SAFETY: as above.
+    let sh = unsafe {
+        Command::new("/bin/sh")
+            .args(["-c", &format!("{} 30 & wait", sleep_bin())])
+            .pre_exec(ignore_hup)
+            .spawn()
+    }
+    .unwrap();
+    // READY once the shell has forked its child: the tree is whole before the test acts.
+    let children = format!("/proc/{0}/task/{0}/children", sh.id());
+    let deadline = Instant::now() + WAIT;
+    while fs::read_to_string(&children).unwrap_or_default().trim().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let pids: Vec<String> = kids.iter().chain([&sh]).map(|c| c.id().to_string()).collect();
     say(&format!("READY {} {}", std::process::id(), pids.join(" ")));
     loop {
@@ -508,6 +560,26 @@ impl Helper {
             }
         }
         panic!("helper {} never printed {prefix}", self.child.id());
+    }
+
+    /// Every line up to the one starting with `last` (that one excluded).
+    fn lines_until(&self, last: &str) -> Vec<String> {
+        const LIBTEST_LEAD: &str = "test helper_entry ... ";
+        let deadline = Instant::now() + WAIT;
+        let mut said = Vec::new();
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match self.lines.recv_timeout(left) {
+                Ok(l) => {
+                    let l = l.strip_prefix(LIBTEST_LEAD).unwrap_or(&l).to_owned();
+                    if l.starts_with(last) {
+                        return said;
+                    }
+                    said.push(l);
+                }
+                Err(_) => break,
+            }
+        }
+        panic!("helper {} never printed {last}: {said:?}", self.child.id());
     }
 
     fn go(&mut self) {
@@ -868,7 +940,7 @@ fn sigstop_fallback_without_cgroup() {
     assert_eq!(rep.freeze, FreezeOutcome::NoCgroup);
     assert_eq!(rep.cgroup_kill, CgroupKill::NoCgroup);
     assert!(rep.degraded.contains(&StopDegradation::FreezeBySigstop));
-    assert!(rep.sigstopped >= pids.len(), "{rep:?}");
+    assert!(rep.sigstopped >= pids.len(), "{rep:?}\n{}", members_facts(&rep));
     // Every member was stopped (state T) before the first SIGKILL.
     let states = ops.stopped_at_first_kill.unwrap();
     assert_ne!(states.len(), 0);
@@ -1041,7 +1113,8 @@ fn m_kill_sweeps_tree_id_after_cgroup_kill() {
     assert_eq!(rep.cgroup_kill, CgroupKill::Used, "cgroup.kill was used first");
     assert!(
         rep.killed >= 1,
-        "the sweep killed the member outside the cgroup: {rep:?}"
+        "the sweep killed the member outside the cgroup: {rep:?}\n{}",
+        members_facts(&rep)
     );
     assert!(!support::running(moved, moved_start));
     helper.reap();
@@ -1133,7 +1206,14 @@ fn kill_uses_pidfd_and_survives_pid_reuse() {
     );
     // The real member: killed through its pidfd.
     assert_eq!(ops.liveness(&root), Liveness::Running);
-    assert_eq!(ops.signal(&root, StopSignal::Kill), Delivery::Sent);
+    let d = ops.signal(&root, StopSignal::Kill);
+    assert_eq!(
+        d,
+        Delivery::Sent,
+        "{}; own entry {:?}",
+        kill_facts(&root),
+        h.maps.lookup_pid(std::process::id())
+    );
     wait_some(|| (ops.liveness(&root) == Liveness::Exited).then_some(()));
     helper.reap();
     // Reaped: the pid may be reused now; the record still never matches.
@@ -1196,11 +1276,18 @@ fn attempts(h: &mut H) -> Option<Attempts> {
         "MPROTECT",
         "PTRACE",
     ];
+    // The helper prints in its own order: gather every line up to DONE.
+    let said = helper.lines_until("DONE");
     let out = keys
         .iter()
-        .map(|k| ((*k).to_owned(), helper.expect(&format!("{k} ")).parse().unwrap()))
+        .map(|k| {
+            let v = said
+                .iter()
+                .find_map(|l| l.strip_prefix(&format!("{k} ")))
+                .unwrap_or_else(|| panic!("helper never printed {k}: {said:?}"));
+            ((*k).to_owned(), v.trim().parse().unwrap())
+        })
         .collect();
-    let _ = helper.expect("DONE");
     Some((out, before_sig, before_ptrace))
 }
 
