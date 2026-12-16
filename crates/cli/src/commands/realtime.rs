@@ -784,6 +784,14 @@ pub async fn run(
     // logged with the path and the reason, and monitoring continues.
     super::check_vault_at_start(&trust);
 
+    // Default protection's programs and fanotify's event descriptors outgrow
+    // a shell's soft limit of 1024 descriptors.
+    #[cfg(target_os = "linux")]
+    match prx_sd_realtime::linux::raise_fd_limit() {
+        Ok(limit) => tracing::debug!(limit, "open descriptor limit"),
+        Err(e) => tracing::warn!("could not raise the open descriptor limit: {e}"),
+    }
+
     // Default protection starts before any back end, so the monitor's
     // fanotify groups start after its programs (B0 design 1.3). Off unless
     // root on Linux with eBPF and a trusted data directory.

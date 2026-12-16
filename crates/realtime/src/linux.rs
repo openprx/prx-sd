@@ -348,6 +348,45 @@ impl ExecEvents for FanotifyEvents {
     }
 }
 
+// ── descriptor limit ────────────────────────────────────────────────────────
+
+/// The soft limit on open descriptors the monitor asks for.
+const FD_SOFT_WANTED: libc::rlim_t = 65_536;
+
+/// Raises this process's soft limit on open descriptors to the hard limit,
+/// at most [`FD_SOFT_WANTED`], and returns the soft limit in force.
+///
+/// Default protection holds a descriptor for every program, link and map of
+/// its objects (several hundred), and one fanotify read can return
+/// [`BATCH_EVENTS`] events with a descriptor each. A monitor started from a
+/// shell, whose soft limit is 1024, ran out (EMFILE on the fanotify read)
+/// within two minutes of its start. The shipped unit sets `LimitNOFILE`
+/// itself.
+///
+/// # Errors
+///
+/// The `getrlimit` or `setrlimit` error.
+pub fn raise_fd_limit() -> std::io::Result<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes the rlimit it is given, which lives on this stack.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let wanted = lim.rlim_max.min(FD_SOFT_WANTED);
+    if lim.rlim_cur >= wanted {
+        return Ok(lim.rlim_cur);
+    }
+    lim.rlim_cur = wanted;
+    // SAFETY: setrlimit reads the rlimit it is given, which lives on this stack.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lim) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(wanted)
+}
+
 // ── FanotifyMonitor ─────────────────────────────────────────────────────────
 
 /// Callback that receives a SHA-256 hash and returns `true` when the file is

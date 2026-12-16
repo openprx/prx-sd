@@ -79,11 +79,17 @@ struct {
     __type(value, struct sets_cfg);
 } sets_cfg SEC(".maps");
 
-/* Name buffers and hashes; per CPU, never pinned (LSM programs do not nest). */
+/*
+ * Name buffers, hashes, the object key of each of the three ancestors and
+ * the lookup key: per CPU, never pinned (LSM programs do not nest). Kept off
+ * set_bits_at's stack, which adds to its caller's in the 512-byte limit.
+ */
 struct sets_scratch {
     char head[SNAME_MAX];
     char tail[SNAME_MAX];
     struct sname h[3];
+    struct obj_key a[3];
+    struct set_name_key k;
 };
 
 struct {
@@ -200,23 +206,25 @@ static __always_inline void sname_hit(struct set_name_key *k, __u64 hash, __u32 
 }
 
 /* Every entry of name `h` at (anchor, depth, chain); exclusions removed at this level. */
-static __always_inline __u32 sname_level(const struct obj_key *anchor, __u32 depth, __u64 chain,
-                                         const struct sname *h, __u32 *exc)
+static __always_inline __u32 sname_level(struct sets_scratch *s, const struct obj_key *anchor, __u32 depth,
+                                         __u64 chain, const struct sname *h, __u32 *exc)
 {
     if (!h->ok)
         return 0;
-    struct set_name_key k = {};
-    k.anchor = *anchor;
-    k.depth = depth;
-    k.chain = chain;
+    struct set_name_key *k = &s->k;
+    k->anchor = *anchor;
+    k->depth = depth;
+    k->pad = 0;
+    k->chain = chain;
+    k->name = 0;
     __u32 inc = 0;
     __u32 x = 0;
-    sname_hit(&k, h->exact, &inc, &x);
-    sname_hit(&k, SNAME_WILD, &inc, &x);
+    sname_hit(k, h->exact, &inc, &x);
+    sname_hit(k, SNAME_WILD, &inc, &x);
 #pragma unroll
     for (int j = 0; j < SETS_LENS; j++) {
-        sname_hit(&k, h->prefix[j], &inc, &x);
-        sname_hit(&k, h->suffix[j], &inc, &x);
+        sname_hit(k, h->prefix[j], &inc, &x);
+        sname_hit(k, h->suffix[j], &inc, &x);
     }
     *exc |= x;
     return inc & ~x;
@@ -248,39 +256,37 @@ static __always_inline struct dentry *parent_of(struct dentry *d)
 }
 
 /* The set bits the names give dentry `d0` (`name_bits` in prx-sd-trust setmap.rs). */
-static __always_inline __u32 sets_name_bits(struct dentry *d0, __u32 *exc)
+static __always_inline __u32 sets_name_bits(struct sets_cfg *c, struct sets_scratch *s, struct dentry *d0,
+                                            __u32 *exc)
 {
-    struct sets_cfg *c = scfg();
-    __u32 z = 0;
-    struct sets_scratch *s = bpf_map_lookup_elem(&sets_scratch, &z);
-    if (!c || !s || !c->names)
+    if (!c->names)
         return 0;
     struct dentry *p1 = parent_of(d0);
     struct dentry *p2 = parent_of(p1);
     struct dentry *p3 = parent_of(p2);
-    struct obj_key a1 = {};
-    struct obj_key a2 = {};
-    struct obj_key a3 = {};
-    __u32 m1 = anchor_of(p1, &a1);
-    __u32 m2 = anchor_of(p2, &a2);
-    __u32 m3 = anchor_of(p3, &a3);
+    struct obj_key *a1 = &s->a[0];
+    struct obj_key *a2 = &s->a[1];
+    struct obj_key *a3 = &s->a[2];
+    __u32 m1 = anchor_of(p1, a1);
+    __u32 m2 = anchor_of(p2, a2);
+    __u32 m3 = anchor_of(p3, a3);
     if (!(m1 & 1) && !(m2 & 3) && !(m3 & 7))
         return 0;
     sname_of(d0, c, s, &s->h[0]);
     __u32 out = 0;
     if (m1 & 1)
-        out |= sname_level(&a1, 0, 0, &s->h[0], exc);
+        out |= sname_level(s, a1, 0, 0, &s->h[0], exc);
     if (!(m2 & 3) && !(m3 & 7))
         return out;
     sname_of(p1, c, s, &s->h[1]);
     __u64 e1 = s->h[1].exact;
     if (m2 & 2) {
         if (e1)
-            out |= sname_level(&a2, 1, chain_next(0, e1), &s->h[0], exc);
-        out |= sname_level(&a2, 1, chain_next(0, SNAME_WILD), &s->h[0], exc);
+            out |= sname_level(s, a2, 1, chain_next(0, e1), &s->h[0], exc);
+        out |= sname_level(s, a2, 1, chain_next(0, SNAME_WILD), &s->h[0], exc);
     }
     if (m2 & 1) {
-        __u32 v = sname_level(&a2, 0, 0, &s->h[1], exc);
+        __u32 v = sname_level(s, a2, 0, 0, &s->h[1], exc);
         if (v & NM_SUBTREE)
             out |= v;
     }
@@ -296,17 +302,17 @@ static __always_inline __u32 sets_name_bits(struct dentry *d0, __u32 *exc)
         __u64 ch2 = chain_next(0, c2);
         if (m3 & 4) {
             if (e1)
-                out |= sname_level(&a3, 2, chain_next(ch2, e1), &s->h[0], exc);
-            out |= sname_level(&a3, 2, chain_next(ch2, SNAME_WILD), &s->h[0], exc);
+                out |= sname_level(s, a3, 2, chain_next(ch2, e1), &s->h[0], exc);
+            out |= sname_level(s, a3, 2, chain_next(ch2, SNAME_WILD), &s->h[0], exc);
         }
         if (m3 & 2) {
-            __u32 v = sname_level(&a3, 1, ch2, &s->h[1], exc);
+            __u32 v = sname_level(s, a3, 1, ch2, &s->h[1], exc);
             if (v & NM_SUBTREE)
                 out |= v;
         }
     }
     if (m3 & 1) {
-        __u32 v = sname_level(&a3, 0, 0, &s->h[2], exc);
+        __u32 v = sname_level(s, a3, 0, 0, &s->h[2], exc);
         if (v & NM_SUBTREE)
             out |= v;
     }
@@ -314,23 +320,44 @@ static __always_inline __u32 sets_name_bits(struct dentry *d0, __u32 *exc)
 }
 
 /*
- * The set bits of dentry `d` (positive or negative): members, subtree
- * directories on the way up, names, minus exclusions; plus the object's own
- * HOLDING and ANCHOR_ANCESTOR flags. *key gets the object's key when it has
- * one (0 otherwise).
+ * The address `p` holds, as a scalar. A global function cannot take a kernel
+ * object as a pointer (a pointer argument must be memory of the type's
+ * size, and a trusted pointer is no scalar); one that only reads the object
+ * through BPF_CORE_READ takes its address this way, copied through the
+ * program's own stack.
  */
-static __always_inline __u32 set_bits(struct dentry *d, struct obj_key *key)
+static __always_inline __u64 kaddr(const void *p)
 {
+    __u64 v = 0;
+    bpf_probe_read_kernel(&v, sizeof(v), &p);
+    return v;
+}
+
+/*
+ * The set bits of the dentry at address `dv` (positive or negative):
+ * members, subtree directories on the way up, names, minus exclusions; plus
+ * the object's own HOLDING and ANCHOR_ANCESTOR flags. *key gets the object's
+ * key when it has one (0 otherwise). A global function, checked once per
+ * program: inlined, a rename's four checks walked the name lookups again on
+ * every path the check before left, and sp_t1_inode_rename_* went E2BIG on
+ * 6.12.
+ */
+__noinline __u32 set_bits_at(__u64 dv, struct obj_key *key)
+{
+    struct dentry *d = (struct dentry *)dv;
     struct sets_cfg *c = scfg();
-    if (!c || !c->loaded || !d)
+    __u32 z = 0;
+    struct sets_scratch *s = bpf_map_lookup_elem(&sets_scratch, &z);
+    if (!key || !c || !s || !c->loaded || !d)
         return 0;
     __u32 out = 0;
+    struct obj_key k = {};
     struct inode *inode = BPF_CORE_READ(d, d_inode);
-    if (inode && obj_key_of(inode, key, NULL)) {
-        __u32 *m = bpf_map_lookup_elem(&protected_inode, key);
+    if (inode && obj_key_of(inode, &k, NULL)) {
+        __u32 *m = bpf_map_lookup_elem(&protected_inode, &k);
         if (m)
             out |= *m;
-        struct set_dir_val *own = bpf_map_lookup_elem(&protected_dir, key);
+        struct set_dir_val *own = bpf_map_lookup_elem(&protected_dir, &k);
         if (own) {
             out |= own->subtree;
             if (own->flags & PD_HOLDING)
@@ -339,6 +366,7 @@ static __always_inline __u32 set_bits(struct dentry *d, struct obj_key *key)
                 out |= SM_ANCHOR_UP;
         }
     }
+    *key = k;
     struct dentry *a = parent_of(d);
     for (int i = 0; i < SETS_WALK; i++) {
         if (!a)
@@ -353,8 +381,13 @@ static __always_inline __u32 set_bits(struct dentry *d, struct obj_key *key)
         a = parent_of(a);
     }
     __u32 exc = 0;
-    out |= sets_name_bits(d, &exc);
+    out |= sets_name_bits(c, s, d, &exc);
     return out & ~exc & SM_BITS;
+}
+
+static __always_inline __u32 set_bits(struct dentry *d, struct obj_key *key)
+{
+    return d ? set_bits_at(kaddr(d), key) : 0;
 }
 
 /* The refusal rule (1 to 6 for A1 to A6) of a file operation on an object with set bits `s`; 0: none. */
