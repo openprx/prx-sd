@@ -375,7 +375,7 @@ pub const KEY_NEED_WRITE: u32 = 3;
 pub const KEY_NEED_SEARCH: u32 = 4;
 
 /// S15 and audit S-4: a governed read, write or (for a key that is not a keyring) search of a key its
-/// own tree did not create. Searching a key is the permission the public-key operations use.
+/// own tree did not create. Searching a key is the permission the asymmetric-key operations use.
 pub const fn key_use_refused(need: u32, keyring: bool, creator_tree: Option<u64>, own_tree: u64) -> bool {
     let checked = need == KEY_NEED_READ || need == KEY_NEED_WRITE || (need == KEY_NEED_SEARCH && !keyring);
     if !checked {
@@ -1666,7 +1666,7 @@ mod tests {
             "tree 0 is never a match"
         );
         assert!(!key_use_refused(1, false, None, 7), "view only");
-        // S-4: writes, and the search a public-key operation needs.
+        // S-4: writes, and the search an asymmetric-key operation needs.
         assert!(key_use_refused(KEY_NEED_WRITE, false, None, 7));
         assert!(
             key_use_refused(KEY_NEED_SEARCH, false, None, 7),
