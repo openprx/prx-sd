@@ -312,6 +312,13 @@ max_entries = "65536"
 type = "BPF_MAP_TYPE_HASH"
 value = "__u32"
 
+[maps.pipe_src]
+key = "__u64"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u64"
+
 [maps.pkg_dirs]
 key = "struct obj_key"
 max_entries = "4096"

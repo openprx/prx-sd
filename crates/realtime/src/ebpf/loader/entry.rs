@@ -130,6 +130,7 @@ pub(super) fn configure(open: &mut OpenTaintSkel<'_>, plan: &LoadPlan) -> Result
         ("implicit_tool", &mut m.implicit_tool),
         ("implicit_sub", &mut m.implicit_sub),
         ("pipe_mark", &mut m.pipe_mark),
+        ("pipe_src", &mut m.pipe_src),
         ("sock_mark", &mut m.sock_mark),
         ("obj_mark", &mut m.obj_mark),
         ("pkg_dirs", &mut m.pkg_dirs),
@@ -155,8 +156,11 @@ pub(super) fn configure(open: &mut OpenTaintSkel<'_>, plan: &LoadPlan) -> Result
     p.entry_inet_recv.set_autoload(f.inet_recv);
     p.entry_add_to_pipe.set_autoload(f.add_to_pipe);
     p.entry_splice_p2p.set_autoload(f.splice_p2p);
+    p.entry_splice_p2p_x.set_autoload(f.splice_p2p);
     p.entry_link_pipe.set_autoload(f.link_pipe);
+    p.entry_link_pipe_x.set_autoload(f.link_pipe);
     p.entry_splice_from_pipe.set_autoload(f.splice_from_pipe);
+    p.entry_splice_from_pipe_x.set_autoload(f.splice_from_pipe);
     p.entry_do_splice.set_autoload(f.do_splice);
     p.entry_unix_stream_sendpage.set_autoload(f.unix_stream_sendpage);
     p.entry_unix_may_send.set_autoload(f.unix_may_send);
@@ -187,8 +191,15 @@ pub(super) fn attach_list<'a, 'obj>(
         ("entry_pipe_read", &p.entry_pipe_read, f.pipe_read),
         ("entry_add_to_pipe", &p.entry_add_to_pipe, f.add_to_pipe),
         ("entry_splice_p2p", &p.entry_splice_p2p, f.splice_p2p),
+        ("entry_splice_p2p_x", &p.entry_splice_p2p_x, f.splice_p2p),
         ("entry_link_pipe", &p.entry_link_pipe, f.link_pipe),
+        ("entry_link_pipe_x", &p.entry_link_pipe_x, f.link_pipe),
         ("entry_splice_from_pipe", &p.entry_splice_from_pipe, f.splice_from_pipe),
+        (
+            "entry_splice_from_pipe_x",
+            &p.entry_splice_from_pipe_x,
+            f.splice_from_pipe,
+        ),
         ("entry_do_splice", &p.entry_do_splice, f.do_splice),
         ("entry_free_pipe", &p.entry_free_pipe, f.free_pipe),
         ("entry_unix_stream_send", &p.entry_unix_stream_send, f.unix_stream_send),
@@ -225,7 +236,7 @@ pub(super) fn attach_list<'a, 'obj>(
 /// Programs whose function the BTF lists but that may still fail to attach
 /// (a static function the compiler inlined or cloned, `notrace`): their
 /// failure is a degraded row, not a failed start (audit MF-10).
-const OPTIONAL: [&str; 17] = [
+const OPTIONAL: [&str; 20] = [
     "entry_inet_recv",
     "entry_inet6_recv",
     "entry_pipe_write",
@@ -234,6 +245,9 @@ const OPTIONAL: [&str; 17] = [
     "entry_splice_p2p",
     "entry_link_pipe",
     "entry_splice_from_pipe",
+    "entry_splice_from_pipe_x",
+    "entry_splice_p2p_x",
+    "entry_link_pipe_x",
     "entry_do_splice",
     "entry_free_pipe",
     "entry_unix_stream_send",

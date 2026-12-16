@@ -124,6 +124,19 @@ struct {
     __type(value, __u32);
 } pipe_mark SEC(".maps");
 
+/*
+ * The source a splice moves into a pipe, keyed by the pipe: another pipe, or
+ * a Unix socket (bit 0 set). Recorded before the move, so a reader of the
+ * pipe sees the source's bits even when it wakes before the mover returns.
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 65536);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, __u64);   /* struct pipe_inode_info * */
+    __type(value, __u64); /* struct pipe_inode_info *, or struct sock * | 1 */
+} pipe_src SEC(".maps");
+
 /* Writer bits of Unix sockets, on the receiving socket. */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -227,6 +240,32 @@ static __always_inline __u32 entry_flags(void)
 static __always_inline __u64 fnv_step(__u64 h, __u8 b)
 {
     return (h ^ b) * FNV_PRIME;
+}
+
+/*
+ * All ones when a < b (both below 2^63), else 0, without a branch. A loop
+ * that stops at an unknown length refines the length's bounds at every
+ * step and the verifier keeps each way out as a state of its own; masks
+ * keep one path (E2BIG on 6.12). The barriers keep clang from turning the
+ * mask back into a comparison.
+ */
+static __always_inline __u64 lt_mask(__u64 a, __u64 b)
+{
+    __u64 d = a - b;
+    barrier_var(d);
+    __u64 m = (__u64)0 - (d >> 63);
+    barrier_var(m);
+    return m;
+}
+
+/* All ones when byte `c` is `want`, else 0, without a branch. */
+static __always_inline __u64 eq_mask(__u8 c, __u8 want)
+{
+    __u64 x = (__u64)(__u8)(c ^ want);
+    barrier_var(x);
+    __u64 m = (__u64)0 - ((x - 1) >> 63);
+    barrier_var(m);
+    return m;
 }
 
 static __always_inline bool is_err_ptr(const void *p)
@@ -527,6 +566,47 @@ static __always_inline __u32 pipe_bits(void *pipe)
     return ecnt_get(ECNT_PIPE_LOST) > 0 ? W_NETDATA : 0;
 }
 
+#define PIPE_SRC_SOCK  1ULL
+#define PIPE_SRC_DEPTH 3
+
+/* The recorded bits of a Unix socket (no fall-back). */
+static __always_inline __u32 sock_bits_raw(__u64 sk)
+{
+    __u32 *v = bpf_map_lookup_elem(&sock_mark, &sk);
+    return v ? *v : 0;
+}
+
+/* The bits of the sources splices moved into `pipe`, up to PIPE_SRC_DEPTH links back. */
+static __always_inline __u32 pipe_src_bits(__u64 pipe)
+{
+    __u32 bits = 0;
+    __u64 at = pipe;
+#pragma unroll
+    for (int i = 0; i < PIPE_SRC_DEPTH; i++) {
+        __u64 *s = bpf_map_lookup_elem(&pipe_src, &at);
+        if (!s)
+            break;
+        __u64 src = *s;
+        if (src & PIPE_SRC_SOCK) {
+            bits |= sock_bits_raw(src & ~PIPE_SRC_SOCK);
+            break;
+        }
+        __u32 *v = bpf_map_lookup_elem(&pipe_mark, &src);
+        if (v)
+            bits |= *v;
+        at = src;
+    }
+    return bits;
+}
+
+static __always_inline void pipe_src_set(void *pipe, __u64 src)
+{
+    if (!pipe || !src)
+        return;
+    __u64 key = (__u64)pipe;
+    bpf_map_update_elem(&pipe_src, &key, &src, BPF_ANY);
+}
+
 static __always_inline void pipe_read_by_current(void *pipe)
 {
     if (!pipe)
@@ -535,7 +615,7 @@ static __always_inline void pipe_read_by_current(void *pipe)
     struct taint_cfg *c = active_for(cur);
     if (!c)
         return;
-    reader_take(cur, c, pipe_bits(pipe), (__u64)pipe);
+    reader_take(cur, c, pipe_bits(pipe) | pipe_src_bits((__u64)pipe), (__u64)pipe);
 }
 
 static __always_inline void *pipe_of_kiocb(struct kiocb *iocb)
@@ -551,10 +631,15 @@ int BPF_PROG(entry_pipe_write, struct kiocb *iocb)
     return 0;
 }
 
-SEC("fentry/pipe_read")
-int BPF_PROG(entry_pipe_read, struct kiocb *iocb)
+/*
+ * At exit: a reader that blocked on an empty pipe takes the bits its writer
+ * recorded while it waited (taken at entry, they would be missed).
+ */
+SEC("fexit/pipe_read")
+int BPF_PROG(entry_pipe_read, struct kiocb *iocb, struct iov_iter *to, ssize_t ret)
 {
-    pipe_read_by_current(pipe_of_kiocb(iocb));
+    if (ret > 0)
+        pipe_read_by_current(pipe_of_kiocb(iocb));
     return 0;
 }
 
@@ -565,21 +650,35 @@ int BPF_PROG(entry_add_to_pipe, struct pipe_inode_info *pipe)
     return 0;
 }
 
-/* splice and tee between pipes: the reader takes the input's bits, the output gets them and the mover's. */
+/*
+ * splice and tee between pipes: the mover takes the input's bits, the output
+ * gets them and the mover's. Run at entry (the link to the input is recorded
+ * before anything moves) and again at exit (bits the input's writer recorded
+ * while the mover waited).
+ */
 static __always_inline void pipe_to_pipe(struct pipe_inode_info *ipipe, struct pipe_inode_info *opipe)
 {
+    if (ipipe && opipe)
+        pipe_src_set(opipe, (__u64)ipipe);
     pipe_read_by_current(ipipe);
     __u32 carried = 0;
     if (ipipe) {
         __u64 k = (__u64)ipipe;
         __u32 *v = bpf_map_lookup_elem(&pipe_mark, &k);
-        carried = v ? *v : 0;
+        carried = (v ? *v : 0) | pipe_src_bits(k);
     }
     pipe_written(opipe, carried);
 }
 
 SEC("fentry/splice_pipe_to_pipe")
 int BPF_PROG(entry_splice_p2p, struct pipe_inode_info *ipipe, struct pipe_inode_info *opipe)
+{
+    pipe_to_pipe(ipipe, opipe);
+    return 0;
+}
+
+SEC("fexit/splice_pipe_to_pipe")
+int BPF_PROG(entry_splice_p2p_x, struct pipe_inode_info *ipipe, struct pipe_inode_info *opipe)
 {
     pipe_to_pipe(ipipe, opipe);
     return 0;
@@ -592,7 +691,18 @@ int BPF_PROG(entry_link_pipe, struct pipe_inode_info *ipipe, struct pipe_inode_i
     return 0;
 }
 
-/* Reads out of a pipe by splice (to a file, a socket or user memory). */
+SEC("fexit/link_pipe")
+int BPF_PROG(entry_link_pipe_x, struct pipe_inode_info *ipipe, struct pipe_inode_info *opipe)
+{
+    pipe_to_pipe(ipipe, opipe);
+    return 0;
+}
+
+/*
+ * Reads out of a pipe by splice (to a file, a socket or user memory): at
+ * entry, so what the mover passes on during the call carries the bits
+ * already there, and at exit, for bits recorded while it waited.
+ */
 SEC("fentry/__splice_from_pipe")
 int BPF_PROG(entry_splice_from_pipe, struct pipe_inode_info *pipe)
 {
@@ -600,15 +710,40 @@ int BPF_PROG(entry_splice_from_pipe, struct pipe_inode_info *pipe)
     return 0;
 }
 
-/* splice(2) of a file or socket into a pipe fills it outside add_to_pipe on newer kernels. */
+SEC("fexit/__splice_from_pipe")
+int BPF_PROG(entry_splice_from_pipe_x, struct pipe_inode_info *pipe)
+{
+    pipe_read_by_current(pipe);
+    return 0;
+}
+
+/*
+ * splice(2) of a file or socket into a pipe fills it outside add_to_pipe on
+ * newer kernels. A socket read by splice passes neither inet_recvmsg nor the
+ * Unix recvmsg hooks: an inet socket is network I/O of the mover here, and a
+ * Unix socket is linked as the pipe's source.
+ */
 SEC("fentry/do_splice")
 int BPF_PROG(entry_do_splice, struct file *in, loff_t *off_in, struct file *out)
 {
     if (!out)
         return 0;
     struct inode *inode = BPF_CORE_READ(out, f_inode);
-    if (inode && inode_type(inode) == S_IFIFO)
-        pipe_written(BPF_CORE_READ(out, private_data), 0);
+    if (!inode || inode_type(inode) != S_IFIFO)
+        return 0;
+    void *pipe = BPF_CORE_READ(out, private_data);
+    struct inode *iin = in ? BPF_CORE_READ(in, f_inode) : NULL;
+    if (iin && inode_type(iin) == S_IFSOCK) {
+        struct socket *sock = BPF_CORE_READ(in, private_data);
+        if (sock_inet(sock)) {
+            net_io();
+        } else if (sock) {
+            struct sock *sk = BPF_CORE_READ(sock, sk);
+            if (sk && BPF_CORE_READ(sk, __sk_common.skc_family) == AF_UNIX)
+                pipe_src_set(pipe, (__u64)sk | PIPE_SRC_SOCK);
+        }
+    }
+    pipe_written(pipe, 0);
     return 0;
 }
 
@@ -619,6 +754,7 @@ int BPF_PROG(entry_free_pipe, struct pipe_inode_info *pipe)
         return 0;
     __u64 key = (__u64)pipe;
     bpf_map_delete_elem(&pipe_mark, &key);
+    bpf_map_delete_elem(&pipe_src, &key);
     return 0;
 }
 
@@ -700,17 +836,20 @@ int BPF_PROG(entry_unix_may_send, struct socket *sock, struct socket *other)
     return 0;
 }
 
-SEC("fentry/unix_stream_recvmsg")
-int BPF_PROG(entry_unix_stream_recv, struct socket *sock)
+/* At exit, as pipe_read: a receiver that blocked takes what the sender recorded meanwhile. */
+SEC("fexit/unix_stream_recvmsg")
+int BPF_PROG(entry_unix_stream_recv, struct socket *sock, struct msghdr *msg, size_t size, int flags, int ret)
 {
-    sock_read(sock);
+    if (ret > 0)
+        sock_read(sock);
     return 0;
 }
 
-SEC("fentry/unix_dgram_recvmsg")
-int BPF_PROG(entry_unix_dgram_recv, struct socket *sock)
+SEC("fexit/unix_dgram_recvmsg")
+int BPF_PROG(entry_unix_dgram_recv, struct socket *sock, struct msghdr *msg, size_t size, int flags, int ret)
 {
-    sock_read(sock);
+    if (ret >= 0)
+        sock_read(sock);
     return 0;
 }
 
@@ -835,6 +974,19 @@ static __always_inline bool chain_match(struct task_struct *cur, struct file *fi
         if (!d || dname_hash(d) != p->operand_chain[i & (CHAIN_MAX - 1)])
             return false;
         d = BPF_CORE_READ(d, d_parent);
+    }
+    if (!d)
+        return false;
+    /*
+     * A relative operand: the cwd captured at exec is the directory itself,
+     * also when it is the root of a mount, so it is compared before the
+     * crossing below turns a mount root into its mount point.
+     */
+    if ((ep->eflags & EP_CWD) && !(ep->eflags & EP_CHAIN_ABS)) {
+        struct obj_key k = {};
+        struct inode *inode = BPF_CORE_READ(d, d_inode);
+        if (inode && obj_key_of(inode, &k, NULL) && key_eq(&k, &ep->cwd))
+            return true;
     }
     ascend_mounts(&d, &mnt);
     if (!d)
@@ -1435,18 +1587,17 @@ static __always_inline void parse_fallback(struct task_struct *p, struct linux_b
     if (gfl & GF_APPLET) {
         if (n0 <= 1)
             return;
+        /* The basename's hash and start, every byte visited (lt_mask). */
         __u64 b = FNV_OFF;
-        __u32 bst = 0;
-        for (__u32 j = 0; j < FB_ARG0_MAX; j++) {
-            if (j >= (__u32)n0 - 1)
-                break;
+        __u64 bst = 0;
+        __u64 last = (__u64)(n0 - 1);
+        for (__u32 j = 0; j < FB_ARG0_MAX - 1; j++) {
+            __u64 in = lt_mask(j, last);
             __u8 ch = s->buf[j & ARGV_MASK];
-            if (ch == '/') {
-                b = FNV_OFF;
-                bst = j + 1;
-            } else {
-                b = fnv_step(b, ch);
-            }
+            __u64 sl = eq_mask(ch, '/') & in;
+            __u64 keep = in & ~sl;
+            b = (FNV_OFF & sl) | (fnv_step(b, ch) & keep) | (b & ~in);
+            bst = ((__u64)(j + 1) & sl) | (bst & ~sl);
         }
         __u32 a = name_grammar(b);
         struct argv_tok t0 = {};
@@ -1473,10 +1624,11 @@ static __always_inline void parse_fallback(struct task_struct *p, struct linux_b
     if (n1 <= 1 || n1 > LIT_MAX + 1)
         return;
     __u64 h = FNV_OFF;
+    __u64 last1 = (__u64)(n1 - 1);
     for (__u32 j = 0; j < LIT_MAX; j++) {
-        if (j >= (__u32)n1 - 1)
-            break;
-        h = fnv_step(h, s->buf[(FB_ARG1_OFF + j) & ARGV_MASK]);
+        __u64 in = lt_mask(j, last1);
+        __u64 step = fnv_step(h, s->buf[(FB_ARG1_OFF + j) & ARGV_MASK]);
+        h = (step & in) | (h & ~in);
     }
     __u32 len = (__u32)n1 - 1;
     __u8 c0 = s->buf[FB_ARG1_OFF];
@@ -1905,6 +2057,13 @@ int BPF_PROG(entry_open_marks, struct file *file)
     __u32 m = obj_mark_of(&k);
 
     if (entry_open_writes(file)) {
+        /*
+         * This program runs before the LSM hooks: in tier 1, entry_t1_file_open
+         * refuses a governed write-open of these objects, and it must still
+         * find their marks.
+         */
+        if (c->tier == TIER_1 && governed(flags) && (m & (OM_PKGMGR_WRITTEN | OM_PKGFILE_OK)))
+            return 0;
         bool fam = ep && (ep->eflags & EP_FAMILY) && !governed(flags);
         /* A write ends a verification and a family creation's standing (pkgfile: removed on any write). */
         if (m & (OM_PKGFILE_OK | OM_PKGMGR_WRITTEN))
