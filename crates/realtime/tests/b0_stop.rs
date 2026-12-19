@@ -1207,12 +1207,26 @@ fn kill_uses_pidfd_and_survives_pid_reuse() {
     // The real member: killed through its pidfd.
     assert_eq!(ops.liveness(&root), Liveness::Running);
     let d = ops.signal(&root, StopSignal::Kill);
+    let pidfd_diag = if d == Delivery::Sent {
+        String::new()
+    } else {
+        // SAFETY: SYS_pidfd_open with a positive pid and flags = 0.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, root.tgid, 0u32) };
+        if fd >= 0 {
+            // SAFETY: closing the valid descriptor returned by SYS_pidfd_open.
+            unsafe { libc::close(fd as libc::c_int) };
+            "direct pidfd_open=ok".to_owned()
+        } else {
+            format!("direct pidfd_open={}", std::io::Error::last_os_error())
+        }
+    };
     assert_eq!(
         d,
         Delivery::Sent,
-        "{}; own entry {:?}",
+        "{}; own entry {:?}; {}",
         kill_facts(&root),
-        h.maps.lookup_pid(std::process::id())
+        h.maps.lookup_pid(std::process::id()),
+        pidfd_diag
     );
     wait_some(|| (ops.liveness(&root) == Liveness::Exited).then_some(()));
     helper.reap();

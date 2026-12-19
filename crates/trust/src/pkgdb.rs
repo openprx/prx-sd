@@ -872,6 +872,7 @@ pub fn index_packages(
     opts: &IndexOptions,
     mode: &IndexMode<'_>,
 ) -> Result<IndexCounts, IndexError> {
+    const FD_BATCH: usize = 64;
     let now = crate::now_ms();
     let mut counts = IndexCounts::default();
     let known: HashSet<(String, String, String)> = match mode {
@@ -886,18 +887,16 @@ pub fn index_packages(
             None => (true, None),
             Some(record) => record_state(store, table, record)?.map_or((false, None), |ctime| (true, Some(ctime))),
         };
-        let opened: Vec<OpenedFile> = pkg
-            .files
-            .iter()
-            .filter_map(|(path, digest)| open_owned(table, &opts.root, path, *digest))
-            .collect();
-        let (writer, origin_ok) = package_origin(store, pkg, &known, mode, &opened, record_ok, record_ctime)?;
+        let (writer, origin_ok) = package_origin(store, table, &opts.root, pkg, &known, mode, record_ok, record_ctime)?;
         let mut provs = Vec::new();
         let mut pkgs = Vec::new();
         let mut inserted = Vec::new();
         let mut releases = Releases::default();
         let mut sources = Vec::new();
-        for f in opened {
+        for (path, digest) in &pkg.files {
+            let Some(f) = open_owned(table, &opts.root, path, *digest) else {
+                continue;
+            };
             // The write generation before the content is read (TR-7, G1);
             // a file open for writing is not verified now.
             // A failed read (the kernel's generation table is full) counts
@@ -912,11 +911,17 @@ pub fn index_packages(
             let reserved = gen_read.is_some();
             let Ok(found) = inspect(&f.file) else {
                 releases.unused(reserved, f.id.obj, f.file);
+                if releases.unused.len() >= FD_BATCH {
+                    releases.flush_unused(&*opts.write_gen);
+                }
                 continue;
             };
             if table.identity(&f.file).ok() != Some(f.id) {
                 // Changed while it was read: nothing is recorded for it.
                 releases.unused(reserved, f.id.obj, f.file);
+                if releases.unused.len() >= FD_BATCH {
+                    releases.flush_unused(&*opts.write_gen);
+                }
                 continue;
             }
             counts.files += 1;
@@ -966,6 +971,18 @@ pub fn index_packages(
                     record_ctime_ns: record_ctime,
                 },
             ));
+            if inserted.len() >= FD_BATCH {
+                store.put_provenance_batch(&provs)?;
+                provs.clear();
+                let batch = std::mem::take(&mut inserted);
+                counts.verified =
+                    counts
+                        .verified
+                        .saturating_sub(recheck_generations(store, &*opts.write_gen, batch, &mut releases)?);
+            }
+            if releases.unused.len() >= FD_BATCH {
+                releases.flush_unused(&*opts.write_gen);
+            }
         }
         for (py, meta) in &sources {
             for pyc in bytecode_candidates(&opts.root, py) {
@@ -983,6 +1000,9 @@ pub fn index_packages(
                 let found = if ok { inspect(&f.file).ok() } else { None };
                 let Some(found) = found.filter(|_| table.identity(&f.file).ok() == Some(f.id)) else {
                     releases.unused(reserved, f.id.obj, f.file);
+                    if releases.unused.len() >= FD_BATCH {
+                        releases.flush_unused(&*opts.write_gen);
+                    }
                     continue;
                 };
                 let mut p = Provenance::untrusted(
@@ -1001,10 +1021,23 @@ pub fn index_packages(
                 counts.bytecode += 1;
                 provs.push((f.id, p.clone()));
                 inserted.push((f.file, f.id, p, gen_read.flatten()));
+                if inserted.len() >= FD_BATCH {
+                    store.put_provenance_batch(&provs)?;
+                    provs.clear();
+                    let batch = std::mem::take(&mut inserted);
+                    counts.verified = counts.verified.saturating_sub(recheck_generations(
+                        store,
+                        &*opts.write_gen,
+                        batch,
+                        &mut releases,
+                    )?);
+                }
             }
         }
         let scripts = package_scripts(pkg, origin_ok);
-        store.put_provenance_batch(&provs)?;
+        if !provs.is_empty() {
+            store.put_provenance_batch(&provs)?;
+        }
         counts.verified =
             counts
                 .verified
@@ -1031,10 +1064,11 @@ pub fn index_packages(
 /// opened by that dpkg (R3-5, F-4).
 fn package_origin(
     store: &TrustStore,
+    table: &FsTable,
+    root: &Path,
     pkg: &InstalledPackage,
     known: &HashSet<(String, String, String)>,
     mode: &IndexMode<'_>,
-    opened: &[OpenedFile],
     record_ok: bool,
     record_ctime: Option<i64>,
 ) -> Result<(DbWriter, bool), IndexError> {
@@ -1047,11 +1081,15 @@ fn package_origin(
         return Ok((DbWriter::Trusted, pkg.signed_origin && record_ok));
     };
     let key = (pkg.name.clone(), pkg.version.clone(), pkg.arch.clone());
-    let mut changed = !known.contains(&key) || opened.len() < pkg.files.len();
-    for f in opened {
+    let mut changed = !known.contains(&key);
+    for (path, digest) in &pkg.files {
         if changed {
             break;
         }
+        let Some(f) = open_owned(table, root, path, *digest) else {
+            changed = true;
+            break;
+        };
         changed = !store.pkg(f.id.obj)?.is_some_and(|row| {
             row.manager == pkg.manager
                 && row.package.as_str() == pkg.name
@@ -1122,14 +1160,20 @@ impl Releases {
         self.kept.insert(obj);
     }
 
-    /// Releases every unused reservation of an object no entry kept.
-    fn finish(self, source: &dyn crate::writegen::WriteGenSource) {
-        let Self { unused, kept } = self;
+    /// Releases buffered unused reservations so a large package does not hold
+    /// file descriptors open across batches.
+    fn flush_unused(&mut self, source: &dyn crate::writegen::WriteGenSource) {
+        let unused = std::mem::take(&mut self.unused);
         for (obj, file) in unused {
-            if !kept.contains(&obj) {
+            if !self.kept.contains(&obj) {
                 source.release_unused(&file, obj);
             }
         }
+    }
+
+    /// Releases every unused reservation of an object no entry kept.
+    fn finish(mut self, source: &dyn crate::writegen::WriteGenSource) {
+        self.flush_unused(source);
     }
 }
 

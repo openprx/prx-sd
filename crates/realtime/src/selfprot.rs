@@ -2777,7 +2777,7 @@ mod tests {
 
     #[test]
     fn newer_layouts_are_listed_and_left_alone() {
-        let entries = ["v1", "v3", "v4", "v6", "probe", ".probe-v3"];
+        let entries = ["v1", "v3", "v4", "v6", "probe", "probe-v3"];
         assert_eq!(newer_layouts(&entries, 3, |n| n != "v6"), vec![4]);
         assert_eq!(newer_layouts(&entries, 3, |_| true), vec![4, 6]);
         assert_eq!(migration_source(&entries, 3, |_| true), Some(1));

@@ -623,6 +623,116 @@ fn load_one(
     }
 }
 
+/// Checks a small set of base system binaries right after activation and logs
+/// the first failing field if root would treat any of them as untrusted.
+fn self_check_system_trust(ctx: &B0Context) {
+    let maps = ctx.runtime.maps();
+    let mut ok_count = 0usize;
+    let mut checked = 0usize;
+    for path in ["/usr/bin/true", "/bin/sh", "/usr/bin/date"] {
+        let p = Path::new(path);
+        if !p.exists() {
+            continue;
+        }
+        checked += 1;
+        let file = match File::open(p) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(path, "post-activation trust self-check: open failed: {e}");
+                continue;
+            }
+        };
+        match maps.file_trusted(&file, 0) {
+            Ok(true) => {
+                ok_count += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(path, "post-activation trust self-check: file_trusted error: {e:#}");
+                continue;
+            }
+        }
+        let Ok(md) = file.metadata() else {
+            tracing::warn!(path, "post-activation trust self-check: fstat failed");
+            continue;
+        };
+        let (major, minor) = taint::dev_major_minor(md.dev());
+        let kdev = taint::kernel_dev(major, minor);
+        let fs_entry = maps.fs_entry(kdev).ok().flatten();
+        let notrust = maps.notrust_reason(kdev).map(taint::NotrustReason::code);
+        let key = maps.object_key(&file).ok().flatten();
+        let stored_prov = ctx
+            .table
+            .identity(&file)
+            .ok()
+            .and_then(|id| ctx.store.provenance(&id).ok().flatten());
+        let Some(key) = key else {
+            tracing::warn!(
+                path,
+                kdev,
+                ?fs_entry,
+                ?notrust,
+                stored_trust = ?stored_prov.as_ref().map(|r| (r.trust, r.reason)),
+                "post-activation trust self-check: untrusted (no kernel object_key)"
+            );
+            continue;
+        };
+        if fs_entry.is_none_or(|e| e.flags & taint::FS_NOTRUST != 0) {
+            tracing::warn!(
+                path,
+                %key,
+                kdev,
+                ?fs_entry,
+                ?notrust,
+                "post-activation trust self-check: untrusted (FS_NOTRUST or missing fs_entry)"
+            );
+            continue;
+        }
+        let tv = maps.trusted(&key).ok().flatten();
+        let Some(tv) = tv else {
+            tracing::warn!(
+                path,
+                %key,
+                stored_trust = ?stored_prov.as_ref().map(|r| (r.trust, r.reason)),
+                "post-activation trust self-check: untrusted (absent from trusted_inode)"
+            );
+            continue;
+        };
+        let ctime_ns = md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec());
+        let size = md.size();
+        let wgen_state = maps.wgen_state().ok();
+        let current_wgen = maps.write_gen_of(&key).ok();
+        let reason = if tv.class == taint::TrustClass::Untrusted {
+            "tv.class == Untrusted"
+        } else if tv.ctime_ns != ctime_ns {
+            "ctime_ns mismatch"
+        } else if tv.size != size {
+            "size mismatch"
+        } else if wgen_state.is_none_or(|st| tv.wgen < st.floor) {
+            "wgen below floor"
+        } else if current_wgen != Some(tv.wgen) {
+            "wgen mismatch"
+        } else {
+            "uid or image_mark mismatch"
+        };
+        tracing::warn!(
+            path,
+            %key,
+            reason,
+            ?tv,
+            fstat_ctime_ns = ctime_ns,
+            fstat_size = size,
+            ?wgen_state,
+            ?current_wgen,
+            "post-activation trust self-check: untrusted"
+        );
+    }
+    if ok_count == checked && checked > 0 {
+        tracing::info!(checked, "post-activation trust self-check passed");
+    }
+}
+
 // ── The worker ─────────────────────────────────────────────────────────────
 
 #[expect(
@@ -806,6 +916,7 @@ impl Worker {
         self.ctx.trust_loaded = Some((baseline, held));
         self.after_sync(&out, "fill");
         self.ctx.runtime.activate().context("activate the taint programs")?;
+        self_check_system_trust(&self.ctx);
         self.phase = Phase::Active;
         self.last_resync = Instant::now();
         self.audit.service("active", json!({ "trusted": held }));

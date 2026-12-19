@@ -1900,14 +1900,16 @@ SEC("lsm/inode_rename")
 int BPF_PROG(mem_t1_irename_lsm, struct inode *old_dir, struct dentry *old_dentry, struct inode *new_dir,
              struct dentry *new_dentry)
 {
-    return mem_name_op(new_dentry, true);
+    int rc = mem_name_op(old_dentry, true);
+    return rc ? rc : mem_name_op(new_dentry, true);
 }
 
 SEC("fmod_ret/security_inode_rename")
 int BPF_PROG(mem_t1_irename_fmod, struct inode *old_dir, struct dentry *old_dentry, struct inode *new_dir,
              struct dentry *new_dentry)
 {
-    return mem_name_op(new_dentry, true);
+    int rc = mem_name_op(old_dentry, true);
+    return rc ? rc : mem_name_op(new_dentry, true);
 }
 
 /* ── Mounts (M7, 3.4.1) ──────────────────────────────────────────────── */
@@ -2186,7 +2188,7 @@ int BPF_PROG(mem_mprotect_exit, struct vm_area_struct *vma, unsigned long reqpro
     if (!file || mem_file_memonly(file)) {
         if (file && !gov)
             map_exec_memonly(cur, file);
-        __u32 kind = ((prot & PROT_WRITE) || (vm_flags & VM_WRITE)) ? MEV_RWX : MEV_WX;
+        __u32 kind = (prot & PROT_WRITE) ? MEV_RWX : MEV_WX;
         anon_exec(cur, p, gov, kind, BPF_CORE_READ(vma, vm_start), BPF_CORE_READ(vma, vm_end), (__u32)prot);
         return 0;
     }

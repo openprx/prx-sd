@@ -90,7 +90,7 @@ impl EntryFuncs {
         if !self.add_to_pipe {
             v.push("add_to_pipe");
         }
-        if !self.splice_p2p {
+        if !self.splice_p2p && !self.do_splice {
             v.push("splice_pipe_to_pipe");
         }
         if !self.link_pipe {
@@ -162,6 +162,7 @@ pub(super) fn configure(open: &mut OpenTaintSkel<'_>, plan: &LoadPlan) -> Result
     p.entry_splice_from_pipe.set_autoload(f.splice_from_pipe);
     p.entry_splice_from_pipe_x.set_autoload(f.splice_from_pipe);
     p.entry_do_splice.set_autoload(f.do_splice);
+    p.entry_do_splice_x.set_autoload(f.do_splice);
     p.entry_unix_stream_sendpage.set_autoload(f.unix_stream_sendpage);
     p.entry_unix_may_send.set_autoload(f.unix_may_send);
     p.entry_inet6_recv.set_autoload(f.inet6_recv);
@@ -201,6 +202,7 @@ pub(super) fn attach_list<'a, 'obj>(
             f.splice_from_pipe,
         ),
         ("entry_do_splice", &p.entry_do_splice, f.do_splice),
+        ("entry_do_splice_x", &p.entry_do_splice_x, f.do_splice),
         ("entry_free_pipe", &p.entry_free_pipe, f.free_pipe),
         ("entry_unix_stream_send", &p.entry_unix_stream_send, f.unix_stream_send),
         (
@@ -236,7 +238,7 @@ pub(super) fn attach_list<'a, 'obj>(
 /// Programs whose function the BTF lists but that may still fail to attach
 /// (a static function the compiler inlined or cloned, `notrace`): their
 /// failure is a degraded row, not a failed start (audit MF-10).
-const OPTIONAL: [&str; 20] = [
+const OPTIONAL: [&str; 21] = [
     "entry_inet_recv",
     "entry_inet6_recv",
     "entry_pipe_write",
@@ -249,6 +251,7 @@ const OPTIONAL: [&str; 20] = [
     "entry_splice_p2p_x",
     "entry_link_pipe_x",
     "entry_do_splice",
+    "entry_do_splice_x",
     "entry_free_pipe",
     "entry_unix_stream_send",
     "entry_unix_stream_sendpage",

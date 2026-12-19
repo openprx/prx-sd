@@ -700,6 +700,8 @@ impl H {
         // filesystem (overlay) is not.
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
+        // Setuid/drop-uid tests execute helpers under `dir` as uid 65534 (nobody).
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let tool = |name: &str| {
             let p = bin.join(name);
             fs::copy(which(name), &p).unwrap();
@@ -726,6 +728,25 @@ impl H {
                 0
             };
             h.trust(&p, bits);
+        }
+        // System tools spawned by harness setup/cleanup (loop devices, mkfs, mount).
+        for name in [
+            "losetup",
+            "mkfs.ext4",
+            "mkfs.btrfs",
+            "sfdisk",
+            "udevadm",
+            "mount",
+            "umount",
+        ] {
+            if let Some(p) = which_opt(name)
+                && let Ok(f) = fs::File::open(&p)
+                && let Ok(snap) = h.maps.write_snapshot(&f)
+            {
+                let _ = h
+                    .maps
+                    .trust_file(&f, &snap, TrustClass::PackageVerified, 0, TRUST_ANY_UID);
+            }
         }
         let exe = std::env::current_exe().unwrap();
         h.trust(&exe, 0);

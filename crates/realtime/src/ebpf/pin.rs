@@ -2181,12 +2181,13 @@ pub(super) fn retire_layout(dir: &Path) {
     tracing::info!(layout = %dir.display(), "older map layout retired without migration (D-MIGRATE)");
 }
 
-/// The scratch directory of the probe load: `<root>/.probe-v<L>`.
+/// The scratch directory of the probe load: `<root>/probe-v<L>` (bpffs rejects
+/// `.` in directory names with `EPERM`).
 pub(super) fn probe_dir(pin_dir: &Path) -> PathBuf {
     let name = pin_dir
         .file_name()
         .map_or_else(|| "v".to_owned(), |n| n.to_string_lossy().into_owned());
-    pin_dir.parent().unwrap_or(pin_dir).join(format!(".probe-{name}"))
+    pin_dir.parent().unwrap_or(pin_dir).join(format!("probe-{name}"))
 }
 
 /// Creates a pin directory (mode 0700).

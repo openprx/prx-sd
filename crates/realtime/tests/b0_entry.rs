@@ -91,12 +91,10 @@ fn entry_helper() {
     let Ok(mode) = std::env::var("PRXSD_ENTRY_HELPER") else {
         return;
     };
-    let args: Vec<String> = std::env::var("PRXSD_ENTRY_ARGS")
-        .unwrap_or_default()
-        .split('\u{1f}')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let args: Vec<String> = match std::env::var("PRXSD_ENTRY_ARGS") {
+        Ok(s) if !s.is_empty() => s.split('\u{1f}').map(str::to_owned).collect(),
+        _ => Vec::new(),
+    };
     match mode.as_str() {
         "splice_to_fifo" => helper_splice_to_fifo(&args),
         "dgram_send" => helper_dgram_send(&args),

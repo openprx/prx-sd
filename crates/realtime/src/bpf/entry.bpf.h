@@ -718,10 +718,13 @@ int BPF_PROG(entry_splice_from_pipe_x, struct pipe_inode_info *pipe)
 }
 
 /*
- * splice(2) of a file or socket into a pipe fills it outside add_to_pipe on
- * newer kernels. A socket read by splice passes neither inet_recvmsg nor the
- * Unix recvmsg hooks: an inet socket is network I/O of the mover here, and a
- * Unix socket is linked as the pipe's source.
+ * splice(2) into a pipe fills it outside add_to_pipe on newer kernels, and
+ * kernels that inline splice_pipe_to_pipe also go through do_splice without
+ * hitting entry_splice_p2p. A socket read by splice passes neither
+ * inet_recvmsg nor the Unix recvmsg hooks: an inet socket is network I/O of
+ * the mover here, and a Unix socket is linked as the pipe's source. A pipe
+ * spliced into a pipe carries the source pipe's marks at entry and at exit
+ * (for marks recorded while waiting).
  */
 SEC("fentry/do_splice")
 int BPF_PROG(entry_do_splice, struct file *in, loff_t *off_in, struct file *out)
@@ -733,6 +736,10 @@ int BPF_PROG(entry_do_splice, struct file *in, loff_t *off_in, struct file *out)
         return 0;
     void *pipe = BPF_CORE_READ(out, private_data);
     struct inode *iin = in ? BPF_CORE_READ(in, f_inode) : NULL;
+    if (iin && inode_type(iin) == S_IFIFO) {
+        pipe_to_pipe(BPF_CORE_READ(in, private_data), pipe);
+        return 0;
+    }
     if (iin && inode_type(iin) == S_IFSOCK) {
         struct socket *sock = BPF_CORE_READ(in, private_data);
         if (sock_inet(sock)) {
@@ -744,6 +751,19 @@ int BPF_PROG(entry_do_splice, struct file *in, loff_t *off_in, struct file *out)
         }
     }
     pipe_written(pipe, 0);
+    return 0;
+}
+
+SEC("fexit/do_splice")
+int BPF_PROG(entry_do_splice_x, struct file *in, loff_t *off_in, struct file *out)
+{
+    if (!in || !out)
+        return 0;
+    struct inode *oin = BPF_CORE_READ(out, f_inode);
+    struct inode *iin = BPF_CORE_READ(in, f_inode);
+    if (!oin || !iin || inode_type(oin) != S_IFIFO || inode_type(iin) != S_IFIFO)
+        return 0;
+    pipe_to_pipe(BPF_CORE_READ(in, private_data), BPF_CORE_READ(out, private_data));
     return 0;
 }
 

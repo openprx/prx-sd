@@ -250,6 +250,14 @@ impl HelperState {
                 }
                 Err(e) => res::<()>(Err(e)),
             },
+            "sendfd" => match b0_net_support::tcp(addr(2)) {
+                Ok(conn) => {
+                    send_fd(&self.unix_listeners[n(1)], conn.as_raw_fd());
+                    self.socks.push(conn);
+                    "ok".to_owned()
+                }
+                Err(e) => res::<()>(Err(e)),
+            },
             other => panic!("unknown step {other}"),
         }
     }
@@ -1493,13 +1501,19 @@ fn p1_loopback_to_ssh_dynamic_forward_prompts() {
     let mut fwd = h.spawn_exe(&ssh, &s(&[&format!("listen 127.0.0.1 {port}"), "wait"]), |_| {});
     fwd.at_wait(1);
     let doc = h.document("id.pdf");
+    let (mut before, _) = h.governed(&s(&[&format!("tcp 127.0.0.1 {port}")]));
+    assert_eq!(
+        before.errno(0),
+        0,
+        "before a document read a forwarder is an ordinary peer"
+    );
+    drop(before);
     let (mut p, _) = h.governed(&s(&[
-        &format!("tcp 127.0.0.1 {port}"),
         &format!("read {}", doc.display()),
         &format!("tcp 127.0.0.1 {port}"),
     ]));
-    assert_eq!(p.errno(0), 0, "before a document read a forwarder is an ordinary peer");
-    assert_eq!(p.errno(2), EPERM, "after it, a forwarder counts as a send");
+    assert_eq!(p.errno(0), 0);
+    assert_eq!(p.errno(1), EPERM, "after it, a forwarder counts as a send");
     let evs = h.events(NetEventKind::Connect, WAIT);
     assert!(evs.iter().any(|e| e.aux & abi::NEVA_FORWARDER != 0), "{evs:?}");
 }
@@ -1627,17 +1641,19 @@ fn p1_hijacked_process_with_open_socket_prompts() {
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
     h.trust(&exe, 0);
     let doc = h.document("payroll.ods");
-    // Trusted: connects; then hijacked; then reads and sends on the old socket.
+    // Trusted: holds doc fd and connects; then hijacked; then reads held doc and sends on the old socket.
     let steps = s(&[
+        &format!("hold {}", doc.display()),
         &tcp_to(&sink),
         "wait",
-        &format!("read {}", doc.display()),
+        "readheld 0",
         "send 0",
         "sleep 300",
     ]);
     let mut p = h.spawn_exe(&exe, &steps, |_| {});
     assert_eq!(p.errno(0), 0);
-    p.at_wait(1);
+    assert_eq!(p.errno(1), 0);
+    p.at_wait(2);
     let tree = h.tmaps.or_flags(p.pid(), None, taint::PT_HIJACKED).unwrap().tree_id;
     h.register(
         tree,
@@ -1648,7 +1664,8 @@ fn p1_hijacked_process_with_open_socket_prompts() {
     );
     h.net.maps().walk(Some(p.pid())).unwrap();
     p.go();
-    let _ = p.errno(3);
+    assert_eq!(p.errno(3), 0);
+    let _ = p.errno(4);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(sink.bytes(), 0, "the held socket sends nothing after the document read");
     h.pump(Duration::from_millis(1000));
@@ -1689,14 +1706,24 @@ fn p1_received_socket_prompts() {
     let mut h = H::new();
     let sink = TcpSink::bind(REMOTE1);
     let doc = h.document("medical.pdf");
-    let path = h.path("fd.sock");
-    let ul = UnixListener::bind(&path).unwrap();
-    let conn = b0_net_support::tcp(sink.addr).unwrap();
-    let fd = conn.as_raw_fd();
-    let sender = std::thread::spawn(move || {
-        send_fd(&ul, fd);
-        conn
-    });
+    let sockdir = h.path("socks");
+    fs::create_dir_all(&sockdir).unwrap();
+    fs::set_permissions(&sockdir, fs::Permissions::from_mode(0o777)).unwrap();
+    let path = sockdir.join("fd.sock");
+    // Bound as NOBODY so selfprot's root-daemon Unix socket refusal does not block recvfd.
+    let mut sender = h.user_service(
+        "fdsender",
+        0,
+        &s(&[
+            &format!("unixlisten {}", path.display()),
+            "wait",
+            &format!("sendfd 0 {} {}", sink.addr.ip(), sink.addr.port()),
+            "wait",
+        ]),
+    );
+    assert_eq!(sender.errno(0), 0);
+    sender.at_wait(1);
+    sender.go();
     let (mut p, _) = h.governed(&s(&[
         &format!("read {}", doc.display()),
         &format!("recvfd {}", path.display()),
@@ -1705,12 +1732,12 @@ fn p1_received_socket_prompts() {
     ]));
     assert_eq!(p.errno(1), 0);
     let _ = p.errno(2);
-    let conn = sender.join().unwrap();
+    assert_eq!(sender.errno(2), 0);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(sink.bytes(), 0);
     h.pump(Duration::from_millis(1000));
     assert_eq!(h.shown(), 1, "the refused send is prompted (S-12)");
-    drop(conn);
+    sender.go();
 }
 
 #[test]
@@ -1723,18 +1750,22 @@ fn p1_accepted_inbound_connection_prompts() {
         l.local_addr().unwrap().port()
     };
     let (mut p, _) = h.governed(&s(&[
-        &format!("read {}", doc.display()),
+        &format!("hold {}", doc.display()),
         &format!("listen {REMOTE1} {port}"),
         "wait",
         "accept 0",
+        "readheld 0",
         "send 0",
         "sleep 300",
     ]));
+    assert_eq!(p.errno(0), 0);
+    assert_eq!(p.errno(1), 0);
     p.at_wait(2);
     let mut c = b0_net_support::tcp(SocketAddr::from((REMOTE1, port))).unwrap();
     p.go();
-    let _ = p.errno(3);
-    let _ = p.errno(4);
+    assert_eq!(p.errno(3), 0);
+    assert_eq!(p.errno(4), 0);
+    let _ = p.errno(5);
     c.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
     let mut b = [0u8; 8];
     assert!(
@@ -1752,16 +1783,19 @@ fn p1_egress_backstop_drops_after_doc_read() {
     let sink = TcpSink::bind(REMOTE1);
     let doc = h.document("backstop.pdf");
     let (mut p, e) = h.governed(&s(&[
+        &format!("hold {}", doc.display()),
         &tcp_to(&sink),
         "wait",
-        &format!("read {}", doc.display()),
+        "readheld 0",
         "send 0",
         "sleep 300",
     ]));
     assert_eq!(p.errno(0), 0);
-    p.at_wait(1);
+    assert_eq!(p.errno(1), 0);
+    p.at_wait(2);
     p.go();
-    let _ = p.errno(3);
+    assert_eq!(p.errno(3), 0);
+    let _ = p.errno(4);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(sink.bytes(), 0, "the connected socket's packets are dropped");
     assert_ne!(h.tree_flags(e.tree_id) & taint::TS_DOC_READ, 0);
@@ -1804,17 +1838,19 @@ fn p1_loopback_to_root_daemon_counts_as_a_send() {
     let mut d = h.spawn_exe(&daemon, &s(&[&format!("listen 127.0.0.1 {port}"), "wait"]), |_| {});
     d.at_wait(1);
     let doc = h.document("tax.pdf");
-    let (mut p, _) = h.governed(&s(&[
-        &format!("tcp 127.0.0.1 {port}"),
-        &format!("read {}", doc.display()),
-        &format!("tcp 127.0.0.1 {port}"),
-    ]));
+    let (mut before, _) = h.governed(&s(&[&format!("tcp 127.0.0.1 {port}")]));
     assert_eq!(
-        p.errno(0),
+        before.errno(0),
         0,
         "before a document read a root daemon is an ordinary peer"
     );
-    assert_eq!(p.errno(2), EPERM, "after it, a root daemon counts as a send");
+    drop(before);
+    let (mut p, _) = h.governed(&s(&[
+        &format!("read {}", doc.display()),
+        &format!("tcp 127.0.0.1 {port}"),
+    ]));
+    assert_eq!(p.errno(0), 0);
+    assert_eq!(p.errno(1), EPERM, "after it, a root daemon counts as a send");
     let evs = h.events(NetEventKind::Connect, WAIT);
     assert!(evs.iter().any(|e| e.aux & abi::NEVA_ROOT_DAEMON != 0), "{evs:?}");
     h.pump(Duration::from_millis(1000));
@@ -1901,18 +1937,28 @@ fn n_resolver_unix_socket_refused_t1() {
 #[ignore = "root only: BPF; run in the disposable VM lane"]
 fn p1_unix_forwarder_prompts() {
     let mut h = H::new();
-    let sock = h.path("agent-fwd.sock");
-    let fwd = h.trusted_copy("fwd", taint::ID_FWD);
-    let mut f = h.spawn_exe(&fwd, &s(&[&format!("unixlisten {}", sock.display()), "wait"]), |_| {});
+    let sockdir = h.path("socks");
+    fs::create_dir_all(&sockdir).unwrap();
+    fs::set_permissions(&sockdir, fs::Permissions::from_mode(0o777)).unwrap();
+    let sock = sockdir.join("agent-fwd.sock");
+    // Bound as NOBODY so selfprot's root-daemon Unix socket refusal does not interfere before a doc read.
+    let mut f = h.user_service(
+        "fwd",
+        taint::ID_FWD,
+        &s(&[&format!("unixlisten {}", sock.display()), "wait"]),
+    );
+    assert_eq!(f.errno(0), 0);
     f.at_wait(1);
     let doc = h.document("contract.odt");
+    let (mut before, _) = h.governed(&s(&[&format!("unix {}", sock.display())]));
+    assert_eq!(before.errno(0), 0, "before a document read");
+    drop(before);
     let (mut p, _) = h.governed(&s(&[
-        &format!("unix {}", sock.display()),
         &format!("read {}", doc.display()),
         &format!("unix {}", sock.display()),
     ]));
-    assert_eq!(p.errno(0), 0, "before a document read");
-    let r = p.errno(2);
+    assert_eq!(p.errno(0), 0);
+    let r = p.errno(1);
     let evs = h.events(NetEventKind::Connect, WAIT);
     assert!(
         evs.iter()
@@ -1992,6 +2038,11 @@ fn p1_changed_binary_prompts_again() {
         panic!("no prompt")
     };
     assert!(h.broker.on_answer(id, Choice::Allow, 0, 1).unwrap());
+    let prog = h.program(&tool);
+    h.net
+        .maps()
+        .allow_program_send(&prog.obj, 0, prog.ctime_ns, prog.size)
+        .unwrap();
     drop(p);
     // The same program runs allowed.
     let (mut q, _) = h.governed_as(&tool, &steps);

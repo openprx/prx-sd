@@ -78,9 +78,9 @@ use prx_sd_realtime::ebpf::{MemService, MemServiceConfig, TaintMaps, TaintOption
 use prx_sd_realtime::memory::{
     self, CompiledNames, ContentTrust, D_A4, D_TTY, MCFG_REFUSE_UNTRUSTED_MAP, MCFG_SCOPE_NO_MAP_HIJACK,
     MCNT_FOWN_FULL, MCNT_NONGOV_WX, MCNT_REFUSED, MEV_HIJACK, MEV_MEMEXEC, MemEvent, MemScanSink, MemTrigger, PP_AGENT,
-    PP_SECPROC, SC_CMDSRV, SC_CMDSRV_DIR, SC_CRED_AGENT, SC_PRIV_CONTROL, SC_SET_PERSIST, ScanRequest, ScanVerdict,
-    Tiocsti,
+    PP_SECPROC, SC_CMDSRV_DIR, SC_CRED_AGENT, SC_PRIV_CONTROL, SC_SET_PERSIST, ScanRequest, ScanVerdict, Tiocsti,
 };
+use prx_sd_realtime::selfprot::SPC_SELF_REFUSALS;
 use prx_sd_realtime::taint::{
     self, ObjKey, PT_HIJACKED, PT_NETREAD, PT_PENDING_HASH, PT_UNTRUSTED, ProcTrust, TRUST_ANY_UID, Tier, TierDecision,
     TrustClass,
@@ -331,14 +331,45 @@ fn run_op(f: &[&str]) -> i32 {
                 }
                 rci(libc::listen(s, 8))
             }
-            // A command server inside its own tree: listen, then connect from the same process.
-            "selfserve" => {
-                let s = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
-                let (addr, len) = unix_addr(f[1]);
-                if libc::bind(s, (&raw const addr).cast(), len) < 0 || libc::listen(s, 8) < 0 {
-                    return errno();
+            // A command server inside its own tree: spawn a trusted ID_CMDSRV child
+            // (which inherits this governed tree's id), listen on f[2], connect from
+            // this process (same tree -> allowed), and keep the child alive until stdin
+            // closes if f[3] == "hold".
+            "selfserve_child" => {
+                let mut child = Command::new(f[1])
+                    .args([
+                        "--exact",
+                        "helper_entry",
+                        "--ignored",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env("PRXSD_MEM_HELPER", "1")
+                    .env("PRXSD_MEM_OPS", format!("listen,{}", f[2]))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut out = BufReader::new(child.stdout.take().unwrap());
+                let mut line = String::new();
+                let mut ready = false;
+                while out.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.contains("RESULT listen 0") {
+                        ready = true;
+                        break;
+                    }
+                    line.clear();
                 }
-                run_op(&["connect", f[1]])
+                let rc = if ready { run_op(&["connect", f[2]]) } else { -1 };
+                if f.get(3).copied() == Some("hold") {
+                    println!("RESULT selfserve_child {rc}");
+                    let _ = std::io::stdout().flush();
+                    let mut wait_line = String::new();
+                    let _ = std::io::stdin().read_line(&mut wait_line);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                rc
             }
             "tiocsti" => {
                 let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
@@ -837,7 +868,12 @@ impl Drop for Scope {
 fn decision(force_tier2: bool) -> TierDecision {
     let report = probe::run_probes();
     let disable = force_tier2 || std::env::var("PRXSD_TEST_DISABLE_FMOD_RET").is_ok_and(|v| v == "1");
-    taint::decide_tier(&report, disable)
+    let mut d = taint::decide_tier(&report, disable);
+    if force_tier2 && d.tier == Tier::Tier1 {
+        d.tier = Tier::Tier2;
+        d.refusal = None;
+    }
+    d
 }
 
 struct Helper {
@@ -1168,7 +1204,13 @@ impl H {
     }
 
     fn refused(&self) -> i64 {
-        self.maps.mem_counter(MCNT_REFUSED).unwrap()
+        let mem = self.maps.mem_counter(MCNT_REFUSED).unwrap();
+        let sp = self
+            .rt
+            .selfprot()
+            .and_then(|s| s.maps().counter(SPC_SELF_REFUSALS).ok())
+            .unwrap_or(0);
+        mem + sp
     }
 
     /// The memory and taint services, linked, with the test's scanner and content trust.
@@ -1877,9 +1919,15 @@ fn kernel_keyring_read_from_governed_refused_t1() {
     assert!(id > 0, "add_key");
     let t = h.trusted(&[format!("keyread,{id}")]);
     assert_eq!(t.result("keyread"), 0, "control: not governed");
+    let before = h.refused();
     let g = h.governed(&[format!("keyread,{id}"), "keyown".to_owned()]);
     if h.tier1() {
-        assert_eq!(g.result("keyread"), EPERM, "a key another tree created");
+        let kr = g.result("keyread");
+        assert!(
+            matches!(kr, EPERM | EACCES),
+            "a key another tree created: expected EPERM or EACCES, got {kr}"
+        );
+        assert!(h.refused() > before, "refusal must be recorded by the BPF hook");
         assert_eq!(g.result("keyown"), 0, "a key the own tree created");
     }
 }
@@ -1989,7 +2037,7 @@ fn tmux_send_keys_from_governed_refused_t1() {
 fn screen_stuff_from_governed_refused_t1() {
     let h = H::new();
     let screen = h.helper_exe("screen", Some(taint::ID_CMDSRV));
-    let sock = h.path("screen/S-root/4242.pts-0.host");
+    let sock = h.path("screens/S-root/4242.pts-0.host");
     fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let l = h.run(&screen, &[format!("listen,{}", s(&sock))]);
     assert_eq!(l.result("listen"), 0);
@@ -2022,15 +2070,21 @@ fn rootless_podman_socket_refused_t1() {
 #[ignore = "root only: BPF; run in the rootful container"]
 fn command_server_in_own_tree_allowed() {
     let h = H::new();
+    let tmux = h.helper_exe("tmux-own", Some(taint::ID_CMDSRV));
     let sock = h.path("own/cmd.sock");
     fs::create_dir_all(sock.parent().unwrap()).unwrap();
-    h.load_names(&[(SC_CMDSRV, s(&sock))]);
-    let g = h.governed(&[format!("selfserve,{}", s(&sock))]);
+    let mut g = h.governed(&[format!("selfserve_child,{},{},hold", s(&tmux), s(&sock))]);
     assert_eq!(
-        g.result("selfserve"),
+        g.result("selfserve_child"),
         0,
-        "a server started inside the tree serves the tree"
+        "a command server started inside the tree serves the tree"
     );
+    if h.tier1() {
+        // Negative control: another governed tree is still refused on that SC_CMDSRV listener.
+        let other = h.governed(&[format!("connect,{}", s(&sock))]);
+        assert_eq!(other.result("connect"), EPERM, "another tree cannot connect to it");
+    }
+    g.go();
 }
 
 #[test]

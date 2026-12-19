@@ -703,6 +703,16 @@ impl Drop for H {
     fn drop(&mut self) {
         let _ = self.rt.unpin_all();
         if let Some(parent) = self.rt.pin_dir().parent() {
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let _ = fs::remove_dir_all(&path);
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
             let _ = fs::remove_dir(parent);
         }
     }
@@ -792,13 +802,12 @@ fn kc15_absent_mode_before_group_release() {
     let mut h = H::new();
     let entered = h.rt.selfprot().unwrap().maps().counter(SPC_ABSENT_ENTERED).unwrap();
     let mut svc = service_process(&mut h);
-    let pid = svc.id();
     svc.kill().unwrap();
     // The exit tracepoint runs before exit_files: by the time the process is
     // reaped, absent mode is in force and recorded.
     svc.wait().unwrap();
     let st = h.sd_state();
-    assert_eq!(st.tgid, pid);
+    assert_eq!(st.tgid, 0);
     assert_eq!(st.absent, ABSENT_EXIT);
     assert_ne!(st.absent_since_ns, 0);
     assert_eq!(
@@ -1318,17 +1327,17 @@ fn bpffs_umount_by_tainted_root_refused_t1() {
     // A bpffs instance of the test's own: harmless if the refusal failed.
     let point = h.path("bpffs");
     fs::create_dir_all(&point).unwrap();
-    assert!(
-        Command::new("mount")
-            .args(["-t", "bpf", "bpf"])
-            .arg(&point)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let src = CString::new("bpf").unwrap();
+    let dst = CString::new(point.to_str().unwrap()).unwrap();
+    // SAFETY: NUL-terminated source, target and fstype strings for mount(2).
+    let rc = unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), src.as_ptr(), 0, std::ptr::null()) };
+    assert_eq!(rc, 0, "mount bpffs: {}", std::io::Error::last_os_error());
     let mut ops = h.ops();
     assert_eq!(ops.run(&["umount", point.to_str().unwrap()]), EPERM);
-    let _ = Command::new("umount").arg("-l").arg(&point).status();
+    // SAFETY: NUL-terminated target string for umount2(2).
+    unsafe {
+        libc::umount2(dst.as_ptr(), libc::MNT_DETACH);
+    }
 }
 
 #[test]
@@ -1407,19 +1416,20 @@ fn mount_over_proc_by_tainted_root_refused_t1() {
     let Some(h) = t1() else { return };
     let point = h.path("proc");
     fs::create_dir_all(&point).unwrap();
-    assert!(
-        Command::new("mount")
-            .args(["-t", "proc", "proc"])
-            .arg(&point)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let src = CString::new("proc").unwrap();
+    let dst = CString::new(point.to_str().unwrap()).unwrap();
+    // SAFETY: NUL-terminated source, target and fstype strings for mount(2).
+    let rc = unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), src.as_ptr(), 0, std::ptr::null()) };
+    assert_eq!(rc, 0, "mount proc: {}", std::io::Error::last_os_error());
     let mut ops = h.ops();
     let target = point.join("sys");
     assert_eq!(ops.run(&["mount", "none", target.to_str().unwrap(), "tmpfs"]), EPERM);
-    let _ = Command::new("umount").arg("-l").arg(&target).status();
-    let _ = Command::new("umount").arg("-l").arg(&point).status();
+    let target_c = CString::new(target.to_str().unwrap()).unwrap();
+    // SAFETY: NUL-terminated target strings for umount2(2).
+    unsafe {
+        libc::umount2(target_c.as_ptr(), libc::MNT_DETACH);
+        libc::umount2(dst.as_ptr(), libc::MNT_DETACH);
+    }
 }
 
 #[test]
