@@ -689,6 +689,17 @@ pub struct AddReport {
     /// removed (design 14.3); its content stays reachable through them.
     /// Always 0 on platforms without link counts.
     pub other_links: u64,
+    /// SHA-256 digest of the exact bytes read from the opened descriptor and
+    /// sealed into the vault.
+    pub sha256: [u8; 32],
+}
+
+impl AddReport {
+    /// Lowercase hexadecimal SHA-256 digest of the quarantined bytes.
+    #[must_use]
+    pub fn sha256_hex(&self) -> String {
+        crypto_v2::to_hex(&self.sha256)
+    }
 }
 
 /// The free-space floor for a file system of `total` bytes: 5 % of it, at
@@ -872,7 +883,8 @@ impl Quarantine {
 
         let mut hasher = Hasher::new();
         hasher.update(&buffer);
-        let sha256 = crypto_v2::to_hex(&hasher.finish().context("failed to hash the file")?);
+        let sha256_bytes = hasher.finish().context("failed to hash the file")?;
+        let sha256 = crypto_v2::to_hex(&sha256_bytes);
         let file_size = buffer.len() as u64;
 
         let meta = QuarantineMeta {
@@ -935,7 +947,11 @@ impl Quarantine {
                 "quarantined one name of a file that has other names; its content is still on disk under them"
             );
         }
-        Ok(AddReport { id, other_links })
+        Ok(AddReport {
+            id,
+            other_links,
+            sha256: sha256_bytes,
+        })
     }
 
     /// Serialise the format-3 record `meta` of entry `id`, parse it back and

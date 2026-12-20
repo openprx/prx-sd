@@ -5,13 +5,16 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use colored::Colorize;
 
-use prx_sd_core::{DataDirTrust, FileStamp, ScanConfig, ScanEngine, ThreatLevel};
+#[cfg(test)]
+use prx_sd_core::FileStamp;
+use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ThreatLevel};
 use prx_sd_realtime::event::FileEvent;
 use prx_sd_realtime::protected_dirs::{ProtectedDirsConfig, ProtectedDirsEnforcer, ProtectionVerdict};
 use prx_sd_realtime::ransomware::{RansomwareConfig, RansomwareDetector, RansomwareVerdict};
 
 use notify::{RecursiveMode, Watcher};
 use prx_sd_realtime::liveness::{SourceLiveness, source_liveness};
+#[cfg(test)]
 use prx_sd_safefs::ops::{self, Expect};
 use prx_sd_sdk::{B0Cell, BeaconBackend, BeaconInfo, DetectOnlyReason, EnforcementCell, Heartbeat, ServiceBeacon};
 
@@ -756,7 +759,8 @@ fn report_ransomware(verdict: &RansomwareVerdict) {
     }
 }
 
-/// What `--block` did with one detected file.
+/// What safe stamp-bound file removal did with one detected file.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BlockOutcome {
     /// Removed; how many other names of the file remain (`None` where link
@@ -771,11 +775,10 @@ enum BlockOutcome {
     NotRemoved(String),
 }
 
-/// Remove the detected file for `--block` (P002 batch 1e design 14.2 items 4
-/// and 5, 14.3, 14.6): the path is made absolute against the physical working
-/// directory and removed only while it still carries `stamp`, the identity of
-/// the scanned file. On Unix a missing stamp refuses; a symbolic link at the
-/// path is never followed.
+/// Remove the detected file only while it still carries `stamp`, the identity
+/// of the scanned file. On Unix a missing stamp refuses; a symbolic link at
+/// the path is never followed.
+#[cfg(test)]
 fn block_file(path: &Path, stamp: Option<FileStamp>) -> BlockOutcome {
     #[cfg(unix)]
     let Some(stamp) = stamp else {
@@ -794,40 +797,17 @@ fn block_file(path: &Path, stamp: Option<FileStamp>) -> BlockOutcome {
     }
 }
 
-/// `--block` on the notify path: remove `path` when block mode is on and the
-/// result permits an automatic action, only if it is still the file that was
-/// scanned ([`block_file`]). Returns whether it tried.
+/// `--block` on the notify path: blocking requires an execution-authorizing
+/// backend (`fanotify`). Never downgrade a refused or unsupported block into
+/// deleting the file on disk. Returns `false` because no block was enforced.
 fn block_if_permitted(block_mode: bool, result: &prx_sd_core::ScanResult, path: &Path) -> bool {
     if !(block_mode && result.permits_automatic_action()) {
         return false;
     }
-    // Best-effort removal -- true blocking requires fanotify.
-    match block_file(path, result.file_stamp) {
-        BlockOutcome::Removed { other_links } => {
-            println!("  {} removed {}", "BLOCKED:".red().bold(), path.display());
-            if let Some(n) = other_links.filter(|&n| n > 0) {
-                if let Some(note) = super::other_links_note(n) {
-                    println!("    {} {note}", "note:".yellow());
-                }
-                tracing::warn!(
-                    path = ?path,
-                    other_links = n,
-                    "removed one name of a file that has other names; its content is still on disk under them"
-                );
-            }
-        }
-        #[cfg(unix)]
-        BlockOutcome::NoIdentity => {
-            let reason = "no identity for the scanned file (it changed while it was scanned); not removed";
-            println!("  {} {}: {reason}", "NOT BLOCKED:".yellow().bold(), path.display());
-            tracing::warn!(path = ?path, "--block: {reason}");
-        }
-        BlockOutcome::NotRemoved(reason) => {
-            println!("  {} {}: {reason}", "NOT BLOCKED:".yellow().bold(), path.display());
-            tracing::warn!(path = ?path, error = %reason, "--block: could not remove malicious file");
-        }
-    }
-    true
+    let reason = "notify backend cannot enforce blocking (requires fanotify); not downgraded to delete";
+    println!("  {} {}: {reason}", "NOT BLOCKED:".yellow().bold(), path.display());
+    tracing::warn!(path = ?path, "--block: {reason}");
+    false
 }
 
 /// Back ends `--backend auto` tries, in order (P002 batch 4g-F1 round 2,
@@ -1818,27 +1798,26 @@ mod tests {
     use prx_sd_core::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
 
     #[test]
-    fn monitor_block_removes_only_where_the_gate_permits() {
+    fn monitor_block_never_downgrades_to_delete_on_notify() {
         let dir = tempfile::tempdir().unwrap();
         let info = Detection::new(DetectionType::YaraRule, Severity::Info, LevelSource::RuleSeverity, "P");
         let malicious = || ScanResult::detected("/x", ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0);
         let cases = [
-            ("info.bin", ScanResult::clean("/x", 0).with_detection(info), true, true),
+            ("info.bin", ScanResult::clean("/x", 0).with_detection(info), true),
             (
                 "suspicious.bin",
                 ScanResult::detected("/x", ThreatLevel::Suspicious, DetectionType::YaraRule, "S", vec![], 0),
                 true,
-                true,
             ),
-            ("malicious_block_off.bin", malicious(), false, true),
-            ("malicious.bin", malicious(), true, false),
+            ("malicious_block_off.bin", malicious(), false),
+            ("malicious.bin", malicious(), true),
         ];
-        for (name, mut result, block, stays) in cases {
+        for (name, mut result, block) in cases {
             let path = dir.path().join(name);
             std::fs::write(&path, b"inert test content").unwrap();
             result.file_stamp = stamp_of(&path);
-            assert_eq!(block_if_permitted(block, &result, &path), !stays, "{name}");
-            assert_eq!(path.exists(), stays, "{name}");
+            assert!(!block_if_permitted(block, &result, &path), "{name}");
+            assert!(path.exists(), "notify --block must never delete {name}");
         }
     }
 
@@ -2028,9 +2007,9 @@ mod tests {
         std::fs::write(&path, b"inert test content").unwrap();
         assert_eq!(block_file(&path, None), BlockOutcome::NoIdentity);
         assert!(path.exists());
-        // Through the gate as well: tried, the file stays.
+        // Through the notify path as well: unsupported, the file stays.
         let result = ScanResult::detected(&path, ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0);
-        assert!(block_if_permitted(true, &result, &path));
+        assert!(!block_if_permitted(true, &result, &path));
         assert!(path.exists());
     }
 

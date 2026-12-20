@@ -31,7 +31,7 @@ pub struct RemediationPolicy {
 }
 
 /// Type of remediation action in a policy.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionType {
     Report,
     Quarantine,
@@ -222,10 +222,10 @@ mod tests {
     fn actions_for_unknown_returns_empty() {
         let policy = RemediationPolicy::default();
         let actions = policy.actions_for_threat_level("unknown");
-        assert!(actions.is_empty());
+        assert_eq!(actions, []);
 
         let actions = policy.actions_for_threat_level("clean");
-        assert!(actions.is_empty());
+        assert_eq!(actions, []);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use prx_sd_safefs::ops::{self, Expect};
 use crate::audit::AuditLogger;
 use crate::common::find_processes_using_file;
 use crate::policy::{ActionType, RemediationPolicy};
+use crate::receipt::{ActionReceipt, ActionState, BlockProof, ThreatContext};
 use crate::{RemediationAction, RemediationResult, ThreatAuditRecord};
 
 /// Main remediation engine that coordinates all post-detection actions.
@@ -86,26 +87,57 @@ impl RemediationEngine {
         threat_level: &str,
         detection_type: &str,
     ) -> Vec<RemediationResult> {
+        self.handle_threat_with_context(
+            file_path,
+            file_stamp,
+            threat_name,
+            threat_level,
+            detection_type,
+            ThreatContext::default(),
+        )
+        .await
+    }
+
+    /// Execute the remediation pipeline with explicit execution context and
+    /// proof receipts.
+    ///
+    /// Captures the target's SHA-256 digest before any destructive step so
+    /// subsequent steps (such as `AddToBlocklist` after `Quarantine`) operate
+    /// on the verified pre-quarantine digest instead of re-reading a moved
+    /// path. `ActionType::Block` succeeds only when `ctx.block_proof` carries a
+    /// verified execution-authorizing backend receipt; it is never fabricated
+    /// and never downgraded into file deletion.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn handle_threat_with_context(
+        &self,
+        file_path: &Path,
+        file_stamp: Option<FileStamp>,
+        threat_name: &str,
+        threat_level: &str,
+        detection_type: &str,
+        ctx: ThreatContext,
+    ) -> Vec<RemediationResult> {
         let mut results = Vec::new();
 
-        // 1. Check whitelist
-        // Compute hash for whitelist check
-        let hash = compute_sha256(file_path);
-        if self.policy.is_whitelisted(file_path, hash.as_deref()) {
+        // 1. Capture pre-action digest from the target before any move/delete.
+        let mut captured_hash = ctx.captured_sha256.clone().or_else(|| compute_sha256(file_path));
+        if self.policy.is_whitelisted(file_path, captured_hash.as_deref()) {
             tracing::info!(
                 path = %file_path.display(),
                 "file is whitelisted, skipping remediation"
             );
-            results.push(RemediationResult::success(RemediationAction::Whitelisted));
+            let mut res = RemediationResult::success(RemediationAction::Whitelisted);
+            res = attach_receipt(res, ActionType::Report, &ctx, file_path, captured_hash.as_deref(), None);
+            results.push(res);
             return results;
         }
 
         // 2. Get actions for threat level
         let actions = self.policy.actions_for_threat_level(threat_level);
 
-        // 3. Execute each action in order
-        for action_type in actions {
-            let result = match action_type {
+        // 3. Execute each action in order, preserving completed steps on partial failure.
+        for &action_type in actions {
+            match action_type {
                 ActionType::Report => {
                     tracing::info!(
                         path = %file_path.display(),
@@ -113,35 +145,123 @@ impl RemediationEngine {
                         level = threat_level,
                         "threat detected (report only)"
                     );
-                    RemediationResult::success(RemediationAction::ReportOnly)
+                    let res = attach_receipt(
+                        RemediationResult::success(RemediationAction::ReportOnly),
+                        action_type,
+                        &ctx,
+                        file_path,
+                        captured_hash.as_deref(),
+                        None,
+                    );
+                    results.push(res);
                 }
                 ActionType::KillProcess => {
                     if self.policy.kill_processes {
-                        self.kill_processes_using_file(file_path)
-                    } else {
-                        continue;
+                        let res = self.kill_processes_using_file(file_path);
+                        let proof = match &res.action {
+                            RemediationAction::ProcessKilled { pid, .. } if res.state.is_succeeded() => {
+                                Some(format!("pid:{pid}"))
+                            }
+                            _ => None,
+                        };
+                        results.push(attach_receipt(
+                            res,
+                            action_type,
+                            &ctx,
+                            file_path,
+                            captured_hash.as_deref(),
+                            proof,
+                        ));
                     }
                 }
-                ActionType::Quarantine => self.quarantine_file(file_path, file_stamp, threat_name),
+                ActionType::Quarantine => {
+                    let (res, vault_hash) = self.quarantine_file_with_digest(file_path, file_stamp, threat_name);
+                    if let Some(h) = vault_hash {
+                        captured_hash = Some(h);
+                    }
+                    let proof = match &res.action {
+                        RemediationAction::Quarantined { quarantine_id }
+                            if res.state.is_succeeded() && !quarantine_id.is_empty() =>
+                        {
+                            Some(format!("quarantine:{quarantine_id}"))
+                        }
+                        _ => None,
+                    };
+                    results.push(attach_receipt(
+                        res,
+                        action_type,
+                        &ctx,
+                        file_path,
+                        captured_hash.as_deref(),
+                        proof,
+                    ));
+                }
                 ActionType::CleanPersistence => {
                     if self.policy.clean_persistence {
-                        let persistence_results = self.clean_persistence(file_path);
-                        results.extend(persistence_results);
+                        for res in self.clean_persistence(file_path) {
+                            results.push(attach_receipt(
+                                res,
+                                action_type,
+                                &ctx,
+                                file_path,
+                                captured_hash.as_deref(),
+                                None,
+                            ));
+                        }
                     }
-                    continue;
                 }
-                ActionType::Delete => self.delete_file(file_path, file_stamp),
-                ActionType::Block => RemediationResult::success(RemediationAction::Blocked),
+                ActionType::Delete => {
+                    let res = self.delete_file(file_path, file_stamp);
+                    let proof = res
+                        .state
+                        .is_succeeded()
+                        .then(|| format!("unlinked:{}", file_path.display()));
+                    results.push(attach_receipt(
+                        res,
+                        action_type,
+                        &ctx,
+                        file_path,
+                        captured_hash.as_deref(),
+                        proof,
+                    ));
+                }
+                ActionType::Block => {
+                    let (res, proof) = block_result_from_proof(ctx.block_proof.as_ref());
+                    results.push(attach_receipt(
+                        res,
+                        action_type,
+                        &ctx,
+                        file_path,
+                        captured_hash.as_deref(),
+                        proof,
+                    ));
+                }
                 ActionType::NetworkIsolate => {
                     if self.policy.network_isolation {
-                        self.isolate_network()
-                    } else {
-                        continue;
+                        let res = self.isolate_network();
+                        results.push(attach_receipt(
+                            res,
+                            action_type,
+                            &ctx,
+                            file_path,
+                            captured_hash.as_deref(),
+                            None,
+                        ));
                     }
                 }
-                ActionType::AddToBlocklist => self.add_to_blocklist(file_path),
-            };
-            results.push(result);
+                ActionType::AddToBlocklist => {
+                    let (res, digest) = self.add_to_blocklist_with_hash(file_path, captured_hash.as_deref());
+                    let proof = digest.map(|h| format!("blocklist:sha256:{h}"));
+                    results.push(attach_receipt(
+                        res,
+                        action_type,
+                        &ctx,
+                        file_path,
+                        captured_hash.as_deref(),
+                        proof,
+                    ));
+                }
+            }
         }
 
         // 4. Log to audit
@@ -214,37 +334,50 @@ impl RemediationEngine {
     /// file that still carries it (design 14.2 item 6), and never a file
     /// larger than [`Self::with_quarantine_max_len`] allows.
     pub fn quarantine_file(&self, path: &Path, file_stamp: Option<FileStamp>, threat_name: &str) -> RemediationResult {
+        self.quarantine_file_with_digest(path, file_stamp, threat_name).0
+    }
+
+    fn quarantine_file_with_digest(
+        &self,
+        path: &Path,
+        file_stamp: Option<FileStamp>,
+        threat_name: &str,
+    ) -> (RemediationResult, Option<String>) {
         let mut options = AddOptions::new().expect_if(file_stamp);
         if let Some(max_len) = self.quarantine_max_len {
             options = options.max_len(max_len);
         }
         match self.quarantine.add(path, threat_name, options) {
             Ok(report) => {
+                let sha256_hex = report.sha256_hex();
                 tracing::info!(path = ?path, quarantine_id = %report.id, "file quarantined");
-                RemediationResult::success(RemediationAction::Quarantined {
+                let res = RemediationResult::success(RemediationAction::Quarantined {
                     quarantine_id: report.id.to_string(),
                 })
-                .with_other_links(Some(report.other_links))
+                .with_other_links(Some(report.other_links));
+                (res, Some(sha256_hex))
             }
             Err(e) => {
                 // A refused add leaves the file in place and is never retried
                 // with another method (P002 batch 1e design 2.5).
-                let error = e.downcast_ref::<QuarantineDenied>().map_or_else(
+                let (state, error) = e.downcast_ref::<QuarantineDenied>().map_or_else(
                     || {
                         tracing::warn!(path = ?path, threat = threat_name, error = %format!("{e:#}"), "quarantine failed");
-                        format!("quarantine failed: {e:#}")
+                        (ActionState::Failed, format!("quarantine failed: {e:#}"))
                     },
                     |denied| {
                         tracing::warn!(path = ?path, threat = threat_name, refusal = denied.kind(), "quarantine refused");
-                        denied.to_string()
+                        (ActionState::Refused, denied.to_string())
                     },
                 );
-                RemediationResult::failure(
+                let res = RemediationResult::with_state(
                     RemediationAction::Quarantined {
                         quarantine_id: String::new(),
                     },
-                    error,
-                )
+                    state,
+                    Some(error),
+                );
+                (res, None)
             }
         }
     }
@@ -329,14 +462,39 @@ impl RemediationEngine {
     /// FIFO or another non-regular file, never into a file with other hard
     /// links, and as root never into a file another user owns.
     pub fn add_to_blocklist(&self, path: &Path) -> RemediationResult {
-        let failure = |message: String| RemediationResult::failure(RemediationAction::AddedToBlocklist, message);
-        let Some(hash) = compute_sha256(path) else {
-            return failure(format!("failed to compute hash of {}", path.display()));
+        self.add_to_blocklist_with_hash(path, None).0
+    }
+
+    /// Add `path` to the local blocklist using a pre-captured SHA-256 digest
+    /// when available, avoiding a re-read of a file that was already moved to
+    /// quarantine.
+    pub fn add_to_blocklist_with_hash(
+        &self,
+        path: &Path,
+        precomputed_hash: Option<&str>,
+    ) -> (RemediationResult, Option<String>) {
+        let failure = |state: ActionState, message: String| {
+            (
+                RemediationResult::with_state(RemediationAction::AddedToBlocklist, state, Some(message)),
+                None,
+            )
+        };
+        let hash = match precomputed_hash {
+            Some(h) if !h.is_empty() => h.to_lowercase(),
+            _ => match compute_sha256(path) {
+                Some(h) => h,
+                None => {
+                    return failure(
+                        ActionState::Failed,
+                        format!("failed to compute hash of {}", path.display()),
+                    );
+                }
+            },
         };
         if let Some(dir) = self.blocklist_path.parent()
             && let Err(e) = crate::audit::ensure_audit_dir(dir)
         {
-            return failure(format!("failed to open audit log dir: {e:#}"));
+            return failure(ActionState::Failed, format!("failed to open audit log dir: {e:#}"));
         }
         let entry = format!("{}  {}", hash, path.display());
         match ops::append_line_no_follow(&self.blocklist_path, &entry, 0o600) {
@@ -346,19 +504,49 @@ impl RemediationEngine {
                     path = %path.display(),
                     "added to blocklist"
                 );
-                RemediationResult::success(RemediationAction::AddedToBlocklist)
+                (
+                    RemediationResult::success(RemediationAction::AddedToBlocklist),
+                    Some(hash),
+                )
             }
-            Ok(ops::AppendOutcome::SkippedHardLinked { links }) => failure(format!(
-                "blocklist not written: {} has {links} names",
-                self.blocklist_path.display()
-            )),
-            Ok(ops::AppendOutcome::SkippedForeignOwner { uid }) => failure(format!(
-                "blocklist not written: {} is owned by uid {uid}, not by root",
-                self.blocklist_path.display()
-            )),
-            Ok(_) => failure(format!("blocklist not written: {}", self.blocklist_path.display())),
-            Err(e) => failure(format!("failed to write blocklist: {e}")),
+            Ok(ops::AppendOutcome::SkippedHardLinked { links }) => failure(
+                ActionState::Refused,
+                format!(
+                    "blocklist not written: {} has {links} names",
+                    self.blocklist_path.display()
+                ),
+            ),
+            Ok(ops::AppendOutcome::SkippedForeignOwner { uid }) => failure(
+                ActionState::Refused,
+                format!(
+                    "blocklist not written: {} is owned by uid {uid}, not by root",
+                    self.blocklist_path.display()
+                ),
+            ),
+            Ok(_) => failure(
+                ActionState::Refused,
+                format!("blocklist not written: {}", self.blocklist_path.display()),
+            ),
+            Err(e) => failure(ActionState::Failed, format!("failed to write blocklist: {e}")),
         }
+    }
+
+    /// Read back the SHA-256 digests recorded in `blocklist.txt`.
+    pub fn read_blocklist_hashes(&self) -> Result<Vec<String>> {
+        if !self.blocklist_path.exists() {
+            return Ok(Vec::new());
+        }
+        let content = std::fs::read_to_string(&self.blocklist_path)
+            .with_context(|| format!("failed to read blocklist: {}", self.blocklist_path.display()))?;
+        let mut hashes = Vec::new();
+        for line in content.lines() {
+            if let Some(hash) = line.split_whitespace().next()
+                && !hash.is_empty()
+            {
+                hashes.push(hash.to_lowercase());
+            }
+        }
+        Ok(hashes)
     }
 
     /// Mark a file as whitelisted (false positive).
@@ -388,7 +576,7 @@ impl RemediationEngine {
         #[cfg(unix)]
         let Some(stamp) = file_stamp else {
             tracing::warn!(path = ?path, "file not deleted: no identity for the scanned file");
-            return RemediationResult::failure(
+            return RemediationResult::refused(
                 RemediationAction::Deleted,
                 "no identity for the scanned file (it changed while it was scanned); not deleted".to_string(),
             );
@@ -417,6 +605,46 @@ impl RemediationEngine {
             }
         }
     }
+}
+
+fn block_result_from_proof(proof: Option<&BlockProof>) -> (RemediationResult, Option<String>) {
+    if let Some(p) = proof
+        && p.is_valid()
+    {
+        let proof_ref = format!("{}:{}:{}", p.backend, p.verdict, p.proof_ref);
+        return (RemediationResult::success(RemediationAction::Blocked), Some(proof_ref));
+    }
+    (
+        RemediationResult::unsupported(
+            RemediationAction::Blocked,
+            "block requires an execution-authorizing backend receipt; not downgraded to delete".to_string(),
+        ),
+        None,
+    )
+}
+
+fn attach_receipt(
+    res: RemediationResult,
+    intent: ActionType,
+    ctx: &ThreatContext,
+    file_path: &Path,
+    captured_hash: Option<&str>,
+    proof_ref: Option<String>,
+) -> RemediationResult {
+    let object_id = captured_hash.map_or_else(|| format!("path:{}", file_path.display()), |h| format!("sha256:{h}"));
+    let receipt = ActionReceipt {
+        action_id: uuid::Uuid::new_v4().to_string(),
+        run_id: ctx.run_id.clone(),
+        object_id,
+        attempt: ctx.attempt.max(1),
+        intent,
+        state: res.state,
+        reason: res.error.clone(),
+        actor: ctx.actor.clone(),
+        proof_ref,
+        timestamp: res.timestamp,
+    };
+    res.with_receipt(receipt)
 }
 
 /// Why [`RemediationEngine::restore_network`] refuses.
@@ -935,5 +1163,125 @@ mod tests {
     fn compute_sha256_nonexistent_returns_none() {
         let hash = compute_sha256(Path::new("/nonexistent/file"));
         assert!(hash.is_none());
+    }
+
+    #[tokio::test]
+    async fn block_without_execution_proof_is_unsupported_and_never_deletes() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let base = dir.path().canonicalize().expect("canonicalize");
+        let quarantine = Arc::new(Quarantine::new(base.join("vault")).expect("create quarantine"));
+        let policy = RemediationPolicy {
+            on_malicious: vec![ActionType::Block],
+            kill_processes: false,
+            clean_persistence: false,
+            audit_logging: false,
+            ..RemediationPolicy::default()
+        };
+        let engine = RemediationEngine::new(policy, quarantine, base.join("audit")).expect("create engine");
+        let sample = base.join("sample.bin");
+        std::fs::write(&sample, b"inert sample payload").expect("write");
+
+        let results = engine
+            .handle_threat(&sample, None, "Test.Threat", "malicious", "Yara")
+            .await;
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].success, "block without proof must not report success");
+        assert_eq!(results[0].state, ActionState::Unsupported);
+        assert!(sample.exists(), "unsupported block must never downgrade to delete");
+        let receipt = results[0].receipt.as_ref().expect("receipt");
+        assert_eq!(receipt.intent, ActionType::Block);
+        assert_eq!(receipt.state, ActionState::Unsupported);
+        assert!(receipt.proof_ref.is_none());
+
+        // Control: with a real execution-authorizing proof, Block succeeds with proof_ref.
+        let ctx = ThreatContext::default()
+            .with_actor("fanotify")
+            .with_block_proof(BlockProof::new("fanotify", "FAN_DENY", "pid=42:ino=99"));
+        let proven = engine
+            .handle_threat_with_context(&sample, None, "Test.Threat", "malicious", "Yara", ctx)
+            .await;
+        assert_eq!(proven.len(), 1);
+        assert!(proven[0].success);
+        assert_eq!(proven[0].state, ActionState::Succeeded);
+        let receipt = proven[0].receipt.as_ref().expect("receipt");
+        assert_eq!(receipt.proof_ref.as_deref(), Some("fanotify:FAN_DENY:pid=42:ino=99"));
+    }
+
+    #[tokio::test]
+    async fn quarantine_then_blocklist_reuses_captured_digest_and_restores_identically() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let base = dir.path().canonicalize().expect("canonicalize");
+        let quarantine = Arc::new(Quarantine::new(base.join("vault")).expect("create quarantine"));
+        let policy = RemediationPolicy {
+            on_malicious: vec![ActionType::Quarantine, ActionType::AddToBlocklist],
+            kill_processes: false,
+            clean_persistence: false,
+            audit_logging: true,
+            ..RemediationPolicy::default()
+        };
+        let engine = RemediationEngine::new(policy, Arc::clone(&quarantine), base.join("audit")).expect("engine");
+        let sample = base.join("threat.bin");
+        let payload = b"quarantine-and-blocklist-byte-identity-payload";
+        std::fs::write(&sample, payload).expect("write");
+        let expected_hash = compute_sha256(&sample).expect("sha256");
+
+        let results = engine
+            .handle_threat(&sample, None, "Test.Payload", "malicious", "Yara")
+            .await;
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(results[0].success, "quarantine failed: {:?}", results[0].error);
+        assert_eq!(results[0].state, ActionState::Succeeded);
+        assert!(!sample.exists(), "original should have moved into vault");
+
+        // Blocklist MUST succeed using the pre-quarantine / vault digest even though `sample` is gone.
+        assert!(
+            results[1].success,
+            "blocklist after quarantine failed: {:?}",
+            results[1].error
+        );
+        assert_eq!(results[1].state, ActionState::Succeeded);
+        let blocklisted = engine.read_blocklist_hashes().expect("read blocklist");
+        assert_eq!(blocklisted, vec![expected_hash.clone()]);
+
+        // Verify vault inventory and byte-for-byte restore identity.
+        let entries = quarantine.list().expect("list vault");
+        assert_eq!(entries.len(), 1);
+        let id = entries[0].0;
+        let restored_path = base.join("restored.bin");
+        quarantine.restore(id, &restored_path).expect("restore");
+        assert_eq!(std::fs::read(&restored_path).expect("read restored"), payload);
+        assert_eq!(compute_sha256(&restored_path).as_deref(), Some(expected_hash.as_str()));
+        // Restore preserves the vault entry until explicitly deleted.
+        assert_eq!(quarantine.list().expect("list after restore").len(), 1);
+        quarantine.delete(id).expect("delete vault entry");
+        assert_eq!(quarantine.list().expect("list after delete").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn multi_step_partial_failure_preserves_completed_receipts() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let base = dir.path().canonicalize().expect("canonicalize");
+        let quarantine = Arc::new(Quarantine::new(base.join("vault")).expect("create quarantine"));
+        let policy = RemediationPolicy {
+            on_malicious: vec![ActionType::Quarantine, ActionType::Block, ActionType::AddToBlocklist],
+            kill_processes: false,
+            clean_persistence: false,
+            audit_logging: false,
+            ..RemediationPolicy::default()
+        };
+        let engine = RemediationEngine::new(policy, Arc::clone(&quarantine), base.join("audit")).expect("engine");
+        let sample = base.join("partial.bin");
+        std::fs::write(&sample, b"partial-step-payload").expect("write");
+        let expected_hash = compute_sha256(&sample).expect("sha256");
+
+        let results = engine
+            .handle_threat(&sample, None, "Test.Partial", "malicious", "Yara")
+            .await;
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].state, ActionState::Succeeded);
+        assert_eq!(results[1].state, ActionState::Unsupported);
+        assert_eq!(results[2].state, ActionState::Succeeded);
+        assert_eq!(quarantine.list().expect("vault").len(), 1);
+        assert_eq!(engine.read_blocklist_hashes().expect("hashes"), vec![expected_hash]);
     }
 }

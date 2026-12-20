@@ -15,8 +15,11 @@ pub mod macos;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod persistence;
 pub mod policy;
+pub mod receipt;
 #[cfg(target_os = "windows")]
 pub mod windows;
+
+pub use receipt::{ActionReceipt, ActionState, BlockProof, ThreatContext};
 
 use serde::{Deserialize, Serialize};
 
@@ -75,7 +78,11 @@ pub enum PersistenceType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemediationResult {
     pub action: RemediationAction,
+    /// Legacy boolean derived strictly from `state == ActionState::Succeeded`.
     pub success: bool,
+    /// Structured lifecycle state of the action.
+    #[serde(default)]
+    pub state: ActionState,
     pub error: Option<String>,
     pub timestamp: chrono::DateTime<chrono::Utc>,
     pub requires_reboot: bool,
@@ -85,31 +92,61 @@ pub struct RemediationResult {
     /// those names. `None` otherwise and in records written before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_links: Option<u64>,
+    /// Structured execution receipt carrying action ID, object ID, proof
+    /// reference, and actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<ActionReceipt>,
 }
 
 impl RemediationResult {
-    /// Create a successful remediation result.
-    pub fn success(action: RemediationAction) -> Self {
+    /// Create a remediation result in a specific [`ActionState`].
+    ///
+    /// Legacy `success` is strictly derived from `state.is_succeeded()`.
+    pub fn with_state(action: RemediationAction, state: ActionState, reason: Option<String>) -> Self {
         Self {
             action,
-            success: true,
-            error: None,
+            success: state.is_succeeded(),
+            state,
+            error: reason,
             timestamp: chrono::Utc::now(),
             requires_reboot: false,
             other_links: None,
+            receipt: None,
         }
+    }
+
+    /// Create a successful remediation result.
+    pub fn success(action: RemediationAction) -> Self {
+        Self::with_state(action, ActionState::Succeeded, None)
     }
 
     /// Create a failed remediation result.
     pub fn failure(action: RemediationAction, error: String) -> Self {
-        Self {
-            action,
-            success: false,
-            error: Some(error),
-            timestamp: chrono::Utc::now(),
-            requires_reboot: false,
-            other_links: None,
+        Self::with_state(action, ActionState::Failed, Some(error))
+    }
+
+    /// Create a refused remediation result (safety gate, trust boundary, or
+    /// file identity mismatch).
+    pub fn refused(action: RemediationAction, reason: String) -> Self {
+        Self::with_state(action, ActionState::Refused, Some(reason))
+    }
+
+    /// Create an unsupported remediation result (backend lacks authority or
+    /// capability to enforce the action).
+    pub fn unsupported(action: RemediationAction, reason: String) -> Self {
+        Self::with_state(action, ActionState::Unsupported, Some(reason))
+    }
+
+    /// Attach a structured [`ActionReceipt`] to this result.
+    #[must_use]
+    pub fn with_receipt(mut self, receipt: ActionReceipt) -> Self {
+        self.state = receipt.state;
+        self.success = receipt.state.is_succeeded();
+        if self.error.is_none() {
+            self.error.clone_from(&receipt.reason);
         }
+        self.receipt = Some(receipt);
+        self
     }
 
     /// Builder: record `other_links` other names of the file, when there are
