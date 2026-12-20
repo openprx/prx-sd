@@ -1,0 +1,13 @@
+[Unit]
+Description=Run PRX-SD signature updates periodically (single host writer)
+Documentation=https://github.com/openprx/prx-sd
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=4h
+RandomizedDelaySec=10min
+Persistent=true
+Unit=prx-sd-update.service
+
+[Install]
+WantedBy=timers.target

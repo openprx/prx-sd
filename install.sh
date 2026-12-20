@@ -34,6 +34,7 @@ die()     { error "$*"; exit 1; }
 # --- Argument parsing --------------------------------------------------------
 
 PREFIX=""
+INSTALL_MODE="auto"
 UNINSTALL=0
 DATA_DIR="${PRX_SD_DATA_DIR:-}"
 VERSION="${PRX_SD_VERSION:-latest}"
@@ -44,6 +45,10 @@ PROTECTION_STATE="not installed"
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --user)
+            INSTALL_MODE="user"; shift ;;
+        --system)
+            INSTALL_MODE="system"; shift ;;
         --prefix)
             PREFIX="$2"; shift 2 ;;
         --prefix=*)
@@ -106,13 +111,19 @@ read -r OS ARCH <<< "$(detect_platform)"
 # --- Resolve paths -----------------------------------------------------------
 
 HAS_SUDO=0
-if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+if [ "$INSTALL_MODE" != "user" ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
     HAS_SUDO=1
+fi
+
+if [ "$INSTALL_MODE" = "system" ] && [ "$(id -u)" != "0" ] && [ "$HAS_SUDO" != "1" ]; then
+    die "--system install requires root or passwordless sudo; refusing to write system units without privilege."
 fi
 
 if [ -z "$PREFIX" ]; then
     if [ "${PRX_SD_PREFIX:-}" != "" ]; then
         PREFIX="$PRX_SD_PREFIX"
+    elif [ "$INSTALL_MODE" = "user" ]; then
+        PREFIX="${HOME}/.local"
     elif [ "$(id -u)" = "0" ] || [ "$HAS_SUDO" = "1" ]; then
         PREFIX="/usr/local"
     else
@@ -122,14 +133,14 @@ if [ -z "$PREFIX" ]; then
 fi
 
 BIN_DIR="${PREFIX}/bin"
-# As root, sd's own default is the service's directory (as packaged).
-if [ -z "$DATA_DIR" ] && [ "$(id -u)" = "0" ] && [ "$(uname -s)" = "Linux" ]; then
+# As root in system/auto mode, sd's own default is the service's directory.
+if [ -z "$DATA_DIR" ] && [ "$INSTALL_MODE" != "user" ] && [ "$(id -u)" = "0" ] && [ "$(uname -s)" = "Linux" ]; then
     DATA_DIR="$SERVICE_DATA_DIR"
 fi
 DATA_DIR="${DATA_DIR:-${HOME}/.prx-sd}"
 
 MAYBE_SUDO=""
-if [ "$(id -u)" != "0" ] && [ "$HAS_SUDO" = "1" ]; then
+if [ "$INSTALL_MODE" != "user" ] && [ "$(id -u)" != "0" ] && [ "$HAS_SUDO" = "1" ]; then
     # Only use sudo for system directories
     case "$PREFIX" in
         /usr/*|/opt/*)

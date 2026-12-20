@@ -1,0 +1,56 @@
+{
+  "schema": "prx-sd-qa-matrix/1",
+  "lanes": [
+    {
+      "id": "v00_release_no_hooks",
+      "description": "Candidate freeze, lockfile check, lints, release binary without test-hooks",
+      "privileged": false,
+      "trusted_tmp_required": false,
+      "commands": [
+        "cargo fmt --all -- --check",
+        "cargo check --workspace --locked",
+        "cargo clippy --workspace --all-targets --locked -- -D warnings",
+        "cargo build --locked -p sd"
+      ]
+    },
+    {
+      "id": "v01_restricted_mount",
+      "description": "Unprivileged restricted/untrusted data-dir refusal, report-only mode, and B-01..B-14 regression suite",
+      "privileged": false,
+      "trusted_tmp_required": false,
+      "commands": [
+        "cargo test --locked -p sd --test data_dir_trust",
+        "cargo test --locked -p sd --test cli_integration strict_exit_",
+        "cargo test --locked -p sd --test cli_integration report_accepts_json_object",
+        "cargo test --locked -p sd --test cli_integration daemon_update_hours_zero"
+      ]
+    },
+    {
+      "id": "v02_trusted_non_root",
+      "description": "Trusted non-root workspace tests and V02 named baseline tests",
+      "privileged": false,
+      "trusted_tmp_required": true,
+      "preflight": "cargo test --locked -p prx-sd-core --lib datadir::tests::test_environment_temporary_directory_is_trusted",
+      "named_tests": [
+        "datadir::tests::test_environment_temporary_directory_is_trusted",
+        "limits::tests::region_scan_uses_the_per_file_limits",
+        "orchestrator_tests::hash_engine_finds_sha1_and_sized_md5_entries",
+        "orchestrator_tests::hash_short_circuit_policy",
+        "orchestrator_tests::oversized_known_bad_object_is_malicious"
+      ],
+      "commands": [
+        "cargo test --workspace --locked --no-fail-fast"
+      ]
+    },
+    {
+      "id": "v04_privileged_linux",
+      "description": "Linux root / eBPF / fanotify VM lane (explicit opt-in on dedicated test VM only)",
+      "privileged": true,
+      "trusted_tmp_required": true,
+      "features": ["ebpf"],
+      "commands": [
+        "cargo build --release --locked -p sd --features ebpf"
+      ]
+    }
+  ]
+}

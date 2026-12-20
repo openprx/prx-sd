@@ -54,6 +54,7 @@ pub mod keras_tf;
 pub mod onnx;
 pub mod pickle;
 mod proto;
+pub mod reconcile;
 pub mod repo;
 pub mod report;
 pub mod safetensors;

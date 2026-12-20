@@ -67,11 +67,44 @@ struct QueryLogEntry {
 
 // ── DNS proxy ────────────────────────────────────────────────────────────────
 
+/// Per-source status for network / DNS protection feeds (R4).
+///
+/// Separates unavailable (`loaded_count: None`) from an empty loaded source
+/// (`loaded_count: Some(0)`), and tracks timestamps and load errors per source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NetworkSourceStatus {
+    pub source: String,
+    pub loaded_count: Option<usize>,
+    pub last_loaded_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_error: Option<String>,
+}
+
+/// Complete inventory of network/DNS filtering feeds (R4).
+///
+/// Domain protection (`domain_protection_active`) is true only when at least
+/// one domain-capable source (`adblock`, `dns_blocklist`, or `ioc_domains`)
+/// has loaded entries; IP-only or URL-only IOC lists never report domain
+/// protection active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NetworkFilterInventory {
+    pub adblock_rules: Option<usize>,
+    pub dns_domains: Option<usize>,
+    pub ioc_domains: Option<usize>,
+    pub ioc_ips: Option<usize>,
+    pub ioc_urls: Option<usize>,
+    pub domain_protection_active: bool,
+    pub sources: Vec<NetworkSourceStatus>,
+}
+
 /// The filter engines of the proxies: adblock, `dns_filter` and `ioc_filter`.
 pub struct DnsFilters {
     adblock: Option<AdblockFilterManager>,
     dns_filter: DnsFilter,
     ioc_filter: IocFilter,
+    adblock_error: Option<String>,
+    dns_error: Option<String>,
+    ioc_error: Option<String>,
+    loaded_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl DnsFilters {
@@ -81,27 +114,36 @@ impl DnsFilters {
             adblock: None,
             dns_filter: DnsFilter::new(),
             ioc_filter: IocFilter::new(),
+            adblock_error: None,
+            dns_error: None,
+            ioc_error: None,
+            loaded_at: chrono::Utc::now(),
         }
     }
 
     /// Filters from the given engines.
-    pub const fn from_parts(
-        adblock: Option<AdblockFilterManager>,
-        dns_filter: DnsFilter,
-        ioc_filter: IocFilter,
-    ) -> Self {
+    pub fn from_parts(adblock: Option<AdblockFilterManager>, dns_filter: DnsFilter, ioc_filter: IocFilter) -> Self {
         Self {
             adblock,
             dns_filter,
             ioc_filter,
+            adblock_error: None,
+            dns_error: None,
+            ioc_error: None,
+            loaded_at: chrono::Utc::now(),
         }
     }
 
     /// Loads the filter data from `data_dir`.
     ///
     /// Missing filter files are tolerated: the corresponding engine simply
-    /// starts empty and will not block anything.
+    /// starts empty and will not block anything. Load errors are retained for
+    /// [`Self::inventory`] so unavailable sources stay distinct from zero.
     pub fn load(data_dir: &Path) -> Self {
+        let mut adblock_error = None;
+        let mut dns_error = None;
+        let mut ioc_error = None;
+
         // Adblock engine
         let adblock_dir = data_dir.join("adblock");
         let adblock = match AdblockFilterManager::init(&adblock_dir) {
@@ -111,6 +153,7 @@ impl DnsFilters {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "adblock filter unavailable, continuing without it");
+                adblock_error = Some(e.to_string());
                 None
             }
         };
@@ -125,6 +168,7 @@ impl DnsFilters {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "failed to load dns blocklist, using empty");
+                    dns_error = Some(e.to_string());
                     DnsFilter::new()
                 }
             }
@@ -133,13 +177,25 @@ impl DnsFilters {
             DnsFilter::new()
         };
 
-        // IOC domain blocklist
-        let ioc_domains_path = data_dir.join("ioc_domains.txt");
+        // IOC domain/IP/URL blocklists
         let mut ioc_filter = IocFilter::new();
+        let ioc_domains_path = data_dir.join("ioc_domains.txt");
         if ioc_domains_path.exists() {
             match ioc_filter.load_domain_blocklist(&ioc_domains_path) {
                 Ok(n) => tracing::info!(count = n, "ioc domain blocklist loaded"),
-                Err(e) => tracing::warn!(error = %e, "failed to load ioc domains"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to load ioc domains");
+                    ioc_error = Some(e.to_string());
+                }
+            }
+        }
+        let ioc_urls_path = data_dir.join("ioc_urls.txt");
+        if ioc_urls_path.exists()
+            && let Err(e) = ioc_filter.load_url_blocklist(&ioc_urls_path)
+        {
+            tracing::warn!(error = %e, "failed to load ioc urls");
+            if ioc_error.is_none() {
+                ioc_error = Some(e.to_string());
             }
         }
 
@@ -147,6 +203,67 @@ impl DnsFilters {
             adblock,
             dns_filter,
             ioc_filter,
+            adblock_error,
+            dns_error,
+            ioc_error,
+            loaded_at: chrono::Utc::now(),
+        }
+    }
+
+    /// Separate inventory of adblock, DNS domain, IOC domain, IOC IP, and IOC
+    /// URL feeds (R4).
+    #[must_use]
+    pub fn inventory(&self) -> NetworkFilterInventory {
+        let adblock_rules = self.adblock.as_ref().map(|m| m.stats().total_rules);
+        let dns_domains = self.dns_error.is_none().then(|| self.dns_filter.domain_count());
+        let ioc_stats = self.ioc_filter.stats();
+        let ioc_domains = self.ioc_error.is_none().then_some(ioc_stats.domain_count);
+        let ioc_ips = Some(ioc_stats.ip_count);
+        let ioc_urls = Some(ioc_stats.url_count);
+        let domain_protection_active =
+            adblock_rules.unwrap_or(0) > 0 || dns_domains.unwrap_or(0) > 0 || ioc_domains.unwrap_or(0) > 0;
+
+        let sources = vec![
+            NetworkSourceStatus {
+                source: "adblock".to_string(),
+                loaded_count: adblock_rules,
+                last_loaded_at: adblock_rules.map(|_| self.loaded_at),
+                last_error: self.adblock_error.clone(),
+            },
+            NetworkSourceStatus {
+                source: "dns_blocklist".to_string(),
+                loaded_count: dns_domains,
+                last_loaded_at: dns_domains.map(|_| self.loaded_at),
+                last_error: self.dns_error.clone(),
+            },
+            NetworkSourceStatus {
+                source: "ioc_domains".to_string(),
+                loaded_count: ioc_domains,
+                last_loaded_at: ioc_domains.map(|_| self.loaded_at),
+                last_error: self.ioc_error.clone(),
+            },
+            NetworkSourceStatus {
+                source: "ioc_ips".to_string(),
+                loaded_count: ioc_ips,
+                last_loaded_at: Some(self.loaded_at),
+                last_error: None,
+            },
+            NetworkSourceStatus {
+                source: "ioc_urls".to_string(),
+                loaded_count: ioc_urls,
+                last_loaded_at: Some(self.loaded_at),
+                last_error: None,
+            },
+        ];
+
+        NetworkFilterInventory {
+            adblock_rules,
+            dns_domains,
+            ioc_domains,
+            ioc_ips,
+            ioc_urls,
+            domain_protection_active,
+            sources,
         }
     }
 
@@ -521,5 +638,34 @@ mod tests {
         assert_ne!(resp[2] & 0x80, 0);
         // RCODE=2 (SERVFAIL)
         assert_eq!(resp[3] & 0x0F, 2);
+    }
+
+    #[test]
+    fn inventory_never_reports_domain_protection_from_url_only_iocs() {
+        let dir = tempfile::tempdir().unwrap();
+        let url_file = dir.path().join("ioc_urls.txt");
+        std::fs::write(&url_file, "http://malicious.example/payload.bin\n").unwrap();
+        let mut ioc = IocFilter::new();
+        ioc.load_url_blocklist(&url_file).unwrap();
+
+        let filters = DnsFilters::from_parts(None, DnsFilter::new(), ioc);
+        let inv = filters.inventory();
+        assert_eq!(inv.adblock_rules, None);
+        assert_eq!(inv.ioc_urls, Some(1));
+        assert_eq!(inv.ioc_domains, Some(0));
+        assert_eq!(inv.dns_domains, Some(0));
+        assert!(
+            !inv.domain_protection_active,
+            "URL-only IOCs must never mark domain protection active: {inv:?}"
+        );
+
+        // Adding a real domain blocklist activates domain protection.
+        let dns_file = dir.path().join("dns_blocklist.txt");
+        std::fs::write(&dns_file, "evil.example\n").unwrap();
+        let dns = DnsFilter::load_blocklist(&dns_file).unwrap();
+        let filters2 = DnsFilters::from_parts(None, dns, IocFilter::new());
+        let inv2 = filters2.inventory();
+        assert_eq!(inv2.dns_domains, Some(1));
+        assert!(inv2.domain_protection_active);
     }
 }

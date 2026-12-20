@@ -6,12 +6,14 @@
 //! and Windows.
 
 pub mod actions;
+pub mod approval;
 pub mod audit;
 pub mod common;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod outbox;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod persistence;
 pub mod policy;
@@ -19,6 +21,8 @@ pub mod receipt;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+pub use approval::{ApprovalRecord, ApprovalRefusal, ApprovalState, BaselineDecision, TrustBaseline, TrustEntry};
+pub use outbox::{DeliveryOutbox, OutboxConfig, OutboxDeliveryReceipt, OutboxEntry};
 pub use receipt::{ActionReceipt, ActionState, BlockProof, ThreatContext};
 
 use serde::{Deserialize, Serialize};
