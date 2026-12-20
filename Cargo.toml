@@ -161,6 +161,7 @@ prx-sd-updater = { path = "crates/updater" }
 prx-sd-sdk = { path = "crates/sdk" }
 prx-sd-tui = { path = "crates/tui" }
 prx-sd-trust = { path = "crates/trust" }
+prx-sd-models = { path = "crates/models" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

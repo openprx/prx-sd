@@ -38,6 +38,7 @@ mod manifest;
 mod migrate;
 mod net;
 mod open;
+pub mod release;
 pub mod reload;
 mod rollback;
 mod state;
@@ -56,6 +57,9 @@ pub use manifest::Manifest;
 pub use migrate::{Migration, migrate_legacy};
 pub use net::{ClientInfo, UpdateSource};
 pub use open::{OpenSet, SignedSet, open_current, role_floors};
+pub use release::{
+    RELEASE_MANIFEST_SCHEMA, RELEASE_TARGETS, ReleaseAsset, ReleaseManifest, verify_signed_release_manifest,
+};
 pub use reload::{ConsumerAck, ConsumerKind, ReloadLedger, ReloadState};
 pub use rollback::{RollbackOptions, recover, rollback};
 pub use store::DataDir;

@@ -55,6 +55,7 @@ pub mod onnx;
 pub mod pickle;
 mod proto;
 pub mod repo;
+pub mod report;
 pub mod safetensors;
 pub mod source;
 pub mod template;

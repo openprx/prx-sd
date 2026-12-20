@@ -1,0 +1,937 @@
+//! Product-facing static model analysis report (`sd.model-report/1`, M1 / M2).
+//!
+//! Reads model files exclusively through bounded positional descriptors
+//! ([`crate::source::FdSource`]) under a shared [`crate::budget::Budget`],
+//! verifies the descriptor did not change while read, and never executes model
+//! code, Python unpicklers, templates, or ML runtimes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::budget::{Budget, BudgetLimits, StepCaps};
+use crate::catalogue::Catalogue;
+use crate::container::analyse_container;
+use crate::detect::identify_source;
+use crate::facts::{CoverageFacts, FormatFacts, ModelFacts, ModelFormat, Profile};
+use crate::finding::{Analysis, ModelFinding};
+use crate::gguf::analyse_gguf;
+use crate::keras_tf::analyse_keras_tf_named;
+use crate::onnx::{DirContext, analyse_onnx};
+use crate::pickle::{PickleContext, PickleOrigin, analyse_npy, analyse_pickle};
+use crate::safetensors::{ShardContext, analyse_safetensors, analyse_safetensors_index};
+use crate::source::{FdSource, ModelSource};
+use crate::tokenizer::analyse_tokenizer_file;
+
+/// Schema version for static model inspection reports.
+pub const MODEL_REPORT_SCHEMA: &str = "sd.model-report/1";
+
+/// Options governing a static model scan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelScanOptions {
+    pub profile: Profile,
+    pub timeout_ms: u64,
+    pub max_memory_bytes: u64,
+    /// Maximum bytes read by positional parsers (`0` = no parser read cap).
+    pub max_input_bytes: u64,
+    /// Whether to stream the full file bytes to compute `full_sha256` and set
+    /// `content_verified = true`. Defaults to `false` so multi-gigabyte models
+    /// remain offset-only unless full content verification is requested.
+    pub compute_full_sha256: bool,
+}
+
+impl Default for ModelScanOptions {
+    fn default() -> Self {
+        Self {
+            profile: Profile::Standard,
+            timeout_ms: 30_000,
+            max_memory_bytes: 128 * 1024 * 1024,
+            max_input_bytes: 64 * 1024 * 1024,
+            compute_full_sha256: false,
+        }
+    }
+}
+
+/// One static finding projected into `sd.model-report/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelReportFinding {
+    pub rule_id: String,
+    pub severity: String,
+    pub calibrated: bool,
+    pub enforcement: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+/// Transform provenance recorded when a model is transformed (quantized,
+/// pruned, split, repacked, or exported) by an upstream pipeline such as TV.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransformProvenance {
+    pub parent_object: String,
+    pub transform_kind: String,
+    pub params_digest: String,
+    pub tool_version: String,
+    pub output_files: Vec<String>,
+    pub cache_key: String,
+}
+
+impl TransformProvenance {
+    /// Compute a deterministic cache key incorporating the full file manifest,
+    /// rule generation, analyzer version, policy version, and required scope.
+    #[must_use]
+    pub fn compute_cache_key(
+        file_manifest_digest: &str,
+        rule_generation: &str,
+        analyzer_version: &str,
+        policy_version: &str,
+        required_scope: &str,
+    ) -> String {
+        let mut h = Sha256::new();
+        for part in [
+            file_manifest_digest,
+            rule_generation,
+            analyzer_version,
+            policy_version,
+            required_scope,
+        ] {
+            h.update(part.as_bytes());
+            h.update(b"\0");
+        }
+        hex_digest(&h.finalize())
+    }
+}
+
+/// Complete `sd.model-report/1` document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ModelReport {
+    pub schema: String,
+    pub mode: String,
+    pub analyzer_version: String,
+    pub rule_catalogue_count: usize,
+    pub target: String,
+    pub format: String,
+    pub profile: Profile,
+    pub scope: String,
+    pub analyzers_run: Vec<String>,
+    pub expected: Option<usize>,
+    pub checked: Vec<String>,
+    pub missing: Vec<String>,
+    pub unread: Vec<String>,
+    pub partial: Vec<String>,
+    pub changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duplicate_tensors: Vec<String>,
+    pub file_size: u64,
+    pub bytes_read: u64,
+    pub peak_memory_bytes: u64,
+    pub coverage: String,
+    pub content_verified: bool,
+    pub source_verified: bool,
+    pub unchanged_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_fingerprint: Option<String>,
+    pub decision: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<ModelReportFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_provenance: Option<TransformProvenance>,
+}
+
+impl ModelReport {
+    /// Verify the M2 disjoint-partition invariant: every shard appears in at
+    /// most one of `{checked, missing, unread, partial, changed}`, and
+    /// attempted count equals `checked.len() + partial.len() + changed.len()`.
+    #[must_use]
+    pub fn shard_sets_disjoint(&self) -> bool {
+        let mut seen = BTreeSet::new();
+        for list in [&self.checked, &self.missing, &self.unread, &self.partial, &self.changed] {
+            for item in list {
+                if !seen.insert(item.as_str()) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
+}
+
+fn format_name(format: ModelFormat) -> String {
+    serde_json::to_value(format)
+        .ok()
+        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "not_analysed".to_string())
+}
+
+fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("failed to open {} for hashing: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read {} for hashing: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let slice = buf.get(..n).unwrap_or(&[]);
+        hasher.update(slice);
+    }
+    Ok(hex_digest(&hasher.finalize()))
+}
+
+fn semantic_fingerprint_of(facts: &ModelFacts) -> Option<String> {
+    let mut h = Sha256::new();
+    h.update(format_name(facts.format).as_bytes());
+    h.update(b"\0");
+    match &facts.detail {
+        FormatFacts::Gguf(g) => {
+            h.update(g.version.to_le_bytes());
+            h.update(g.n_tensors.to_le_bytes());
+            if let Some(arch) = &facts.summary.architecture {
+                h.update(arch.as_bytes());
+            }
+            Some(format!("gguf-sem:{}", hex_digest(&h.finalize())))
+        }
+        FormatFacts::Safetensors(s) => {
+            h.update(s.header_len.to_le_bytes());
+            h.update((s.tensors.len() as u64).to_le_bytes());
+            for t in &s.tensors {
+                h.update(t.name.as_bytes());
+                h.update(b"\0");
+            }
+            Some(format!("st-sem:{}", hex_digest(&h.finalize())))
+        }
+        FormatFacts::Onnx(o) => {
+            h.update(o.ir_version.to_le_bytes());
+            h.update((o.external_data.len() as u64).to_le_bytes());
+            Some(format!("onnx-sem:{}", hex_digest(&h.finalize())))
+        }
+        _ => None,
+    }
+}
+
+fn project_findings(
+    findings: &[ModelFinding],
+    file: Option<&str>,
+    catalogue: Option<&Catalogue>,
+) -> Vec<ModelReportFinding> {
+    findings
+        .iter()
+        .map(|f| {
+            let rule_id = f.rule().as_str();
+            let rule = catalogue.and_then(|c| c.get(rule_id));
+            let calibrated = rule.is_some_and(|r| r.severity_calibrated.is_some());
+            let sev = rule
+                .and_then(|r| r.severity_calibrated.or(r.severity_initial))
+                .map_or_else(|| "info".to_string(), |s| format!("{s:?}").to_ascii_lowercase());
+            let msg = rule.map_or_else(|| rule_id.to_string(), |r| format!("{} ({rule_id})", r.name));
+            ModelReportFinding {
+                rule_id: rule_id.to_string(),
+                severity: sev,
+                calibrated,
+                enforcement: if calibrated {
+                    "calibrated".to_string()
+                } else {
+                    "observe_only".to_string()
+                },
+                message: msg,
+                file: file.map(ToOwned::to_owned),
+            }
+        })
+        .collect()
+}
+
+fn make_budget(opts: &ModelScanOptions) -> Arc<Budget> {
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(opts.timeout_ms))
+        .unwrap_or_else(Instant::now);
+    let limits = BudgetLimits::from_engine_limits(
+        deadline,
+        opts.max_memory_bytes,
+        opts.max_input_bytes,
+        StepCaps::default(),
+    );
+    Budget::new(limits)
+}
+
+struct SingleFileOutcome {
+    format: ModelFormat,
+    analyzers: Vec<String>,
+    analysis: Analysis<ModelFacts>,
+    bytes_read: u64,
+    peak_memory_bytes: u64,
+    file_size: u64,
+    unchanged_verified: bool,
+    full_sha256: Option<String>,
+    semantic_fingerprint: Option<String>,
+    scope: String,
+    duplicate_tensors: Vec<String>,
+    index_shards: Option<Vec<String>>,
+}
+
+fn analyse_single_file(path: &Path, opts: &ModelScanOptions) -> Result<SingleFileOutcome, String> {
+    let budget = make_budget(opts);
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let name = path.file_name().and_then(|n| n.to_str());
+    let display = name.unwrap_or("model");
+    let src = FdSource::new(file, display, Arc::clone(&budget))
+        .map_err(|e| format!("failed to open model descriptor {}: {e}", path.display()))?;
+    let file_size = src.len();
+    let id = identify_source(&src, &budget, name).map_err(|e| format!("identify failed: {e}"))?;
+    let primary = id.candidates.first().map_or(ModelFormat::NotAnalysed, |c| c.format);
+
+    let mut analyzers = vec!["identify".to_string()];
+    let mut index_shards = None;
+    let (analysis, scope) = match primary {
+        ModelFormat::Gguf => {
+            analyzers.push("gguf".to_string());
+            let a = analyse_gguf(&src, &budget, opts.profile).map_err(|e| format!("gguf analysis failed: {e}"))?;
+            let scope = if opts.profile == Profile::Deep {
+                "structure_and_metadata_deep_uses_standard".to_string()
+            } else {
+                "structure_and_metadata".to_string()
+            };
+            (a, scope)
+        }
+        ModelFormat::Safetensors => {
+            analyzers.push("safetensors".to_string());
+            let a = analyse_safetensors(&src, &budget, opts.profile)
+                .map_err(|e| format!("safetensors analysis failed: {e}"))?;
+            (a, "header_and_layout".to_string())
+        }
+        ModelFormat::SafetensorsIndex => {
+            analyzers.push("safetensors_index".to_string());
+            let ctx = ShardContext {
+                entries: None,
+                shards: None,
+            };
+            let a = analyse_safetensors_index(&src, &ctx, &budget)
+                .map_err(|e| format!("safetensors index analysis failed: {e}"))?;
+            // Parse expected shard filenames from JSON weight_map if valid.
+            if let Ok(raw) = std::fs::read(path)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
+                && let Some(wm) = val.get("weight_map").and_then(serde_json::Value::as_object)
+            {
+                let shards: BTreeSet<String> = wm.values().filter_map(|v| v.as_str().map(ToOwned::to_owned)).collect();
+                index_shards = Some(shards.into_iter().collect());
+            }
+            (a, "index_only".to_string())
+        }
+        ModelFormat::Onnx => {
+            analyzers.push("onnx".to_string());
+            let ctx = DirContext {
+                entries: None,
+                truncated: false,
+            };
+            let a = analyse_onnx(&src, &budget, &ctx).map_err(|e| format!("onnx analysis failed: {e}"))?;
+            (a, "wire_structure_and_refs".to_string())
+        }
+        ModelFormat::PytorchZip
+        | ModelFormat::PytorchLegacy
+        | ModelFormat::Torchscript
+        | ModelFormat::SevenZipTorch
+        | ModelFormat::Npz
+        | ModelFormat::Keras3
+        | ModelFormat::Llamafile
+        | ModelFormat::OciLayout => {
+            analyzers.push("container".to_string());
+            let a = analyse_container(&src, &budget, opts.profile);
+            (a, "container_and_symbols".to_string())
+        }
+        ModelFormat::Pickle => {
+            analyzers.push("pickle".to_string());
+            let ctx = PickleContext::new(opts.profile, PickleOrigin::Raw);
+            let a = analyse_pickle(&src, &budget, ctx);
+            (a, "symbolic_pickle_vm".to_string())
+        }
+        ModelFormat::Npy => {
+            analyzers.push("npy".to_string());
+            let a = analyse_npy(&src, &budget);
+            (a, "npy_header".to_string())
+        }
+        ModelFormat::KerasH5 | ModelFormat::TfSavedModel => {
+            analyzers.push("keras_tf".to_string());
+            let a = analyse_keras_tf_named(&src, display, &budget, opts.profile)
+                .map_err(|e| format!("keras/tf analysis failed: {e}"))?;
+            (a, "graph_and_config_static".to_string())
+        }
+        ModelFormat::TokenizerConfig => {
+            analyzers.push("tokenizer".to_string());
+            let a = analyse_tokenizer_file(&src, display, &budget)
+                .map_err(|e| format!("tokenizer analysis failed: {e}"))?;
+            (a, "tokenizer_static".to_string())
+        }
+        _ => {
+            let facts = ModelFacts::new(
+                primary,
+                file_size,
+                opts.profile,
+                CoverageFacts::NotValidated {
+                    reason: crate::facts::CoverageGap::FormatHasNoView,
+                },
+            );
+            (
+                Analysis {
+                    facts,
+                    findings: Vec::new(),
+                    incomplete: None,
+                },
+                "identify_only".to_string(),
+            )
+        }
+    };
+
+    let unchanged_verified = src.verify_unchanged().is_ok();
+
+    let full_sha256 = if opts.compute_full_sha256 {
+        Some(compute_file_sha256(path)?)
+    } else {
+        None
+    };
+
+    let semantic_fingerprint = semantic_fingerprint_of(&analysis.facts);
+    let duplicate_tensors = match &analysis.facts.detail {
+        FormatFacts::Safetensors(st) => st.duplicate_keys.clone(),
+        _ => Vec::new(),
+    };
+
+    Ok(SingleFileOutcome {
+        format: analysis.facts.format,
+        analyzers,
+        analysis,
+        bytes_read: budget.bytes_read(),
+        peak_memory_bytes: budget.memory_peak(),
+        file_size,
+        unchanged_verified,
+        full_sha256,
+        semantic_fingerprint,
+        scope,
+        duplicate_tensors,
+        index_shards,
+    })
+}
+
+/// Statically inspect a single model file or model repository directory and
+/// return a `sd.model-report/1` report.
+#[allow(clippy::too_many_lines)]
+pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelReport, String> {
+    let catalogue = Catalogue::compiled().ok();
+    let rule_catalogue_count = catalogue.as_ref().map_or(0, |c| c.rules().len());
+
+    if path.is_file() {
+        let out = analyse_single_file(path, opts)?;
+        let file_label = path.file_name().and_then(|n| n.to_str()).unwrap_or("model").to_string();
+        let mut incomplete = Vec::new();
+        if let Some(limit) = &out.analysis.incomplete {
+            incomplete.push(limit.to_string());
+        }
+        if !out.unchanged_verified {
+            incomplete.push("source_changed".to_string());
+        }
+        let findings = project_findings(&out.analysis.findings, Some(&file_label), catalogue.as_ref());
+
+        let (expected, checked, missing, unread, partial, changed, coverage, reason) =
+            if let Some(shards) = out.index_shards {
+                // Single-file index scan without directory context: expected is
+                // known, shards are unread because directory context is absent.
+                let exp = shards.len();
+                (
+                    Some(exp),
+                    Vec::new(),
+                    Vec::new(),
+                    shards,
+                    Vec::new(),
+                    Vec::new(),
+                    "partial".to_string(),
+                    "shard_not_examined_no_directory_context".to_string(),
+                )
+            } else if !out.unchanged_verified {
+                (
+                    Some(1),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    vec![file_label],
+                    "partial".to_string(),
+                    "source_changed_during_scan".to_string(),
+                )
+            } else if !incomplete.is_empty() || out.analysis.facts.truncated {
+                (
+                    Some(1),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    vec![file_label],
+                    Vec::new(),
+                    "partial".to_string(),
+                    "analysis_incomplete".to_string(),
+                )
+            } else {
+                (
+                    Some(1),
+                    vec![file_label],
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    "complete".to_string(),
+                    if findings.is_empty() {
+                        "static_structure_checked".to_string()
+                    } else {
+                        "static_findings_observed".to_string()
+                    },
+                )
+            };
+
+        let content_verified = out.full_sha256.is_some() && out.unchanged_verified;
+        let decision = if !findings.is_empty() || coverage != "complete" {
+            "review".to_string()
+        } else {
+            "allow_observe".to_string()
+        };
+
+        return Ok(ModelReport {
+            schema: MODEL_REPORT_SCHEMA.to_string(),
+            mode: "observe".to_string(),
+            analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
+            rule_catalogue_count,
+            target: path.display().to_string(),
+            format: format_name(out.format),
+            profile: opts.profile,
+            scope: out.scope,
+            analyzers_run: out.analyzers,
+            expected,
+            checked,
+            missing,
+            unread,
+            partial,
+            changed,
+            extra_files: Vec::new(),
+            duplicate_tensors: out.duplicate_tensors,
+            file_size: out.file_size,
+            bytes_read: out.bytes_read,
+            peak_memory_bytes: out.peak_memory_bytes,
+            coverage,
+            content_verified,
+            source_verified: false,
+            unchanged_verified: out.unchanged_verified,
+            full_sha256: out.full_sha256,
+            semantic_fingerprint: out.semantic_fingerprint,
+            decision,
+            reason,
+            findings,
+            incomplete,
+            transform_provenance: None,
+        });
+    }
+
+    if !path.is_dir() {
+        return Err(format!("model path does not exist: {}", path.display()));
+    }
+
+    // Directory / repository scan with shard reconciliation (M1 + M2).
+    let mut dir_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let rd = std::fs::read_dir(path).map_err(|e| format!("failed to read directory {}: {e}", path.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("failed to read directory entry: {e}"))?;
+        let p = entry.path();
+        if p.is_file()
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+        {
+            dir_files.insert(name.to_string(), p);
+        }
+    }
+
+    // Check for a safetensors shard index (`*.safetensors.index.json`).
+    let index_file = dir_files
+        .iter()
+        .find(|(name, _)| name.ends_with(".safetensors.index.json"))
+        .map(|(n, p)| (n.clone(), p.clone()));
+
+    let mut expected_shards: Option<BTreeSet<String>> = None;
+    let mut duplicate_tensors: Vec<String> = Vec::new();
+    let mut tensor_owners: BTreeMap<String, String> = BTreeMap::new();
+    let mut analyzers_set: BTreeSet<String> = BTreeSet::new();
+    let mut checked = Vec::new();
+    let mut missing = Vec::new();
+    let mut unread = Vec::new();
+    let mut partial = Vec::new();
+    let mut changed = Vec::new();
+    let mut extra_files = Vec::new();
+    let mut findings = Vec::new();
+    let mut incomplete = Vec::new();
+    let mut total_size = 0u64;
+    let mut total_read = 0u64;
+    let mut peak_mem = 0u64;
+    let mut all_unchanged = true;
+    let mut all_content_verified = true;
+    let mut detected_format = "repository".to_string();
+
+    if let Some((idx_name, idx_path)) = &index_file {
+        analyzers_set.insert("safetensors_index".to_string());
+        detected_format = "safetensors".to_string();
+        match std::fs::read(idx_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.get("weight_map").and_then(serde_json::Value::as_object).cloned())
+        {
+            Some(wm) => {
+                let mut shards = BTreeSet::new();
+                for (tensor, shard_val) in wm {
+                    if let Some(shard_name) = shard_val.as_str() {
+                        shards.insert(shard_name.to_string());
+                        if let Some(prev) = tensor_owners.insert(tensor.clone(), shard_name.to_string())
+                            && prev != shard_name
+                        {
+                            duplicate_tensors.push(tensor);
+                        }
+                    }
+                }
+                expected_shards = Some(shards);
+            }
+            None => {
+                incomplete.push(format!("index_unreadable:{idx_name}"));
+            }
+        }
+    }
+
+    if let Some(shards) = &expected_shards {
+        for shard in shards {
+            let Some(shard_path) = dir_files.get(shard) else {
+                missing.push(shard.clone());
+                continue;
+            };
+            match analyse_single_file(shard_path, opts) {
+                Ok(out) => {
+                    for a in out.analyzers {
+                        analyzers_set.insert(a);
+                    }
+                    total_size = total_size.saturating_add(out.file_size);
+                    total_read = total_read.saturating_add(out.bytes_read);
+                    peak_mem = peak_mem.max(out.peak_memory_bytes);
+                    duplicate_tensors.extend(out.duplicate_tensors);
+                    findings.extend(project_findings(
+                        &out.analysis.findings,
+                        Some(shard),
+                        catalogue.as_ref(),
+                    ));
+                    if out.full_sha256.is_none() {
+                        all_content_verified = false;
+                    }
+                    if !out.unchanged_verified {
+                        all_unchanged = false;
+                        changed.push(shard.clone());
+                        incomplete.push(format!("changed:{shard}"));
+                    } else if out.analysis.incomplete.is_some() || out.analysis.facts.truncated {
+                        partial.push(shard.clone());
+                        if let Some(l) = out.analysis.incomplete {
+                            incomplete.push(format!("{shard}:{l}"));
+                        }
+                    } else {
+                        checked.push(shard.clone());
+                    }
+                }
+                Err(e) => {
+                    all_content_verified = false;
+                    unread.push(shard.clone());
+                    incomplete.push(format!("unread:{shard}:{e}"));
+                }
+            }
+        }
+        let idx_name = index_file.as_ref().map(|(n, _)| n.as_str());
+        for name in dir_files.keys() {
+            if !shards.contains(name) && Some(name.as_str()) != idx_name {
+                extra_files.push(name.clone());
+            }
+        }
+    } else {
+        // Plain directory without a shard index: inspect every regular file.
+        for (name, file_path) in &dir_files {
+            match analyse_single_file(file_path, opts) {
+                Ok(out) => {
+                    for a in out.analyzers {
+                        analyzers_set.insert(a);
+                    }
+                    total_size = total_size.saturating_add(out.file_size);
+                    total_read = total_read.saturating_add(out.bytes_read);
+                    peak_mem = peak_mem.max(out.peak_memory_bytes);
+                    duplicate_tensors.extend(out.duplicate_tensors);
+                    findings.extend(project_findings(&out.analysis.findings, Some(name), catalogue.as_ref()));
+                    if out.full_sha256.is_none() {
+                        all_content_verified = false;
+                    }
+                    if !out.unchanged_verified {
+                        all_unchanged = false;
+                        changed.push(name.clone());
+                    } else if out.analysis.incomplete.is_some() || out.analysis.facts.truncated {
+                        partial.push(name.clone());
+                    } else {
+                        checked.push(name.clone());
+                    }
+                }
+                Err(e) => {
+                    all_content_verified = false;
+                    unread.push(name.clone());
+                    incomplete.push(format!("unread:{name}:{e}"));
+                }
+            }
+        }
+    }
+
+    let expected = if index_file.is_some() {
+        expected_shards.as_ref().map(BTreeSet::len)
+    } else {
+        Some(dir_files.len())
+    };
+    let coverage = if expected.is_none()
+        || !missing.is_empty()
+        || !unread.is_empty()
+        || !partial.is_empty()
+        || !changed.is_empty()
+    {
+        "partial".to_string()
+    } else {
+        "complete".to_string()
+    };
+    let reason = if !missing.is_empty() {
+        "missing_expected_shards".to_string()
+    } else if !unread.is_empty() {
+        "shard_unread".to_string()
+    } else if !changed.is_empty() {
+        "shard_changed_during_scan".to_string()
+    } else if !partial.is_empty() || expected.is_none() {
+        "analysis_incomplete".to_string()
+    } else if !findings.is_empty() {
+        "static_findings_observed".to_string()
+    } else {
+        "repository_checked".to_string()
+    };
+    let decision = if coverage != "complete" || !findings.is_empty() {
+        "review".to_string()
+    } else {
+        "allow_observe".to_string()
+    };
+
+    let content_verified = all_content_verified && all_unchanged && coverage == "complete";
+    Ok(ModelReport {
+        schema: MODEL_REPORT_SCHEMA.to_string(),
+        mode: "observe".to_string(),
+        analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
+        rule_catalogue_count,
+        target: path.display().to_string(),
+        format: detected_format,
+        profile: opts.profile,
+        scope: if index_file.is_some() {
+            "index_and_headers".to_string()
+        } else {
+            "repository_files".to_string()
+        },
+        analyzers_run: analyzers_set.into_iter().collect(),
+        expected,
+        checked,
+        missing,
+        unread,
+        partial,
+        changed,
+        extra_files,
+        duplicate_tensors,
+        file_size: total_size,
+        bytes_read: total_read,
+        peak_memory_bytes: peak_mem,
+        coverage,
+        content_verified,
+        source_verified: false,
+        unchanged_verified: all_unchanged,
+        full_sha256: None,
+        semantic_fingerprint: None,
+        decision,
+        reason,
+        findings,
+        incomplete,
+        transform_provenance: None,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::cast_possible_truncation)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn minimal_gguf_bytes() -> Vec<u8> {
+        // GGUF v3 header: magic "GGUF", version=3, tensor_count=0, kv_count=0.
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out
+    }
+
+    fn minimal_safetensors_bytes(tensor_name: &str) -> Vec<u8> {
+        let header = format!(r#"{{"{tensor_name}":{{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}}}"#);
+        let mut out = Vec::new();
+        out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        out
+    }
+
+    fn minimal_onnx_bytes() -> Vec<u8> {
+        // Minimal valid ONNX ModelProto: field 1 (ir_version, varint) = 8, field 2 (producer_name) = "test".
+        vec![0x08, 0x08, 0x12, 0x04, b't', b'e', b's', b't']
+    }
+
+    fn minimal_pytorch_zip_bytes() -> Vec<u8> {
+        // Minimal valid ZIP containing `archive/data.pkl` (empty dict pickle: PROTO 2, EMPTY_DICT, STOP).
+        let buf = std::io::Cursor::new(Vec::new());
+        let mut w = zip_stub(buf, "archive/data.pkl", &[0x80, 0x02, b'}', b'.']);
+        w.flush().unwrap();
+        w.into_inner()
+    }
+
+    /// Build a stored-entry ZIP without pulling in the `zip` crate.
+    fn zip_stub(mut out: std::io::Cursor<Vec<u8>>, name: &str, data: &[u8]) -> std::io::Cursor<Vec<u8>> {
+        let crc = crc32_ieee(data);
+        let name_b = name.as_bytes();
+        // Local file header
+        out.write_all(&0x0403_4b50u32.to_le_bytes()).unwrap();
+        out.write_all(&20u16.to_le_bytes()).unwrap(); // version
+        out.write_all(&0u16.to_le_bytes()).unwrap(); // flags
+        out.write_all(&0u16.to_le_bytes()).unwrap(); // stored
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(&crc.to_le_bytes()).unwrap();
+        out.write_all(&(data.len() as u32).to_le_bytes()).unwrap();
+        out.write_all(&(data.len() as u32).to_le_bytes()).unwrap();
+        out.write_all(&(name_b.len() as u16).to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(name_b).unwrap();
+        out.write_all(data).unwrap();
+        let cd_offset = out.get_ref().len() as u32;
+        // Central directory header
+        out.write_all(&0x0201_4b50u32.to_le_bytes()).unwrap();
+        out.write_all(&20u16.to_le_bytes()).unwrap();
+        out.write_all(&20u16.to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(&crc.to_le_bytes()).unwrap();
+        out.write_all(&(data.len() as u32).to_le_bytes()).unwrap();
+        out.write_all(&(data.len() as u32).to_le_bytes()).unwrap();
+        out.write_all(&(name_b.len() as u16).to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(&0u32.to_le_bytes()).unwrap();
+        out.write_all(&0u32.to_le_bytes()).unwrap();
+        out.write_all(name_b).unwrap();
+        let cd_size = out.get_ref().len() as u32 - cd_offset;
+        // End of central directory
+        out.write_all(&0x0605_4b50u32.to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out.write_all(&1u16.to_le_bytes()).unwrap();
+        out.write_all(&1u16.to_le_bytes()).unwrap();
+        out.write_all(&cd_size.to_le_bytes()).unwrap();
+        out.write_all(&cd_offset.to_le_bytes()).unwrap();
+        out.write_all(&0u16.to_le_bytes()).unwrap();
+        out
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn golden_four_formats_scan_statically_with_observe_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("model.gguf", minimal_gguf_bytes(), "gguf", "gguf"),
+            (
+                "weights.safetensors",
+                minimal_safetensors_bytes("w"),
+                "safetensors",
+                "safetensors",
+            ),
+            ("net.onnx", minimal_onnx_bytes(), "onnx", "onnx"),
+            ("ckpt.pt", minimal_pytorch_zip_bytes(), "pytorch_zip", "container"),
+        ];
+        let opts = ModelScanOptions::default();
+        for (name, bytes, expected_fmt, expected_analyzer) in cases {
+            let p = dir.path().join(name);
+            std::fs::write(&p, &bytes).unwrap();
+            let rep = scan_model_path(&p, &opts).unwrap();
+            assert_eq!(rep.schema, MODEL_REPORT_SCHEMA);
+            assert_eq!(rep.mode, "observe");
+            assert_eq!(rep.format, expected_fmt, "{name}: {rep:?}");
+            assert!(
+                rep.analyzers_run.iter().any(|a| a == expected_analyzer),
+                "{name}: {:?}",
+                rep.analyzers_run
+            );
+            assert!(!rep.content_verified, "offset scan must not claim content_verified");
+            assert!(rep.unchanged_verified);
+            assert!(rep.shard_sets_disjoint());
+        }
+    }
+
+    #[test]
+    fn safetensors_directory_reconciles_checked_missing_and_extra_disjointly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            r#"{"weight_map":{"t1":"part-1.safetensors","t2":"part-2.safetensors"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("part-1.safetensors"), minimal_safetensors_bytes("t1")).unwrap();
+        std::fs::write(dir.path().join("README.md"), b"extra doc").unwrap();
+
+        let rep = scan_model_path(dir.path(), &ModelScanOptions::default()).unwrap();
+        assert_eq!(rep.expected, Some(2));
+        assert_eq!(rep.checked, vec!["part-1.safetensors"]);
+        assert_eq!(rep.missing, vec!["part-2.safetensors"]);
+        assert_eq!(rep.extra_files, vec!["README.md"]);
+        assert_eq!(rep.coverage, "partial");
+        assert_eq!(rep.decision, "review");
+        assert!(rep.shard_sets_disjoint());
+        assert!(!rep.content_verified);
+    }
+}

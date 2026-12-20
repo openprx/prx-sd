@@ -14,6 +14,7 @@ pub mod install_modes;
 pub mod integration;
 #[cfg(target_os = "linux")]
 pub mod memscan;
+pub mod model;
 pub mod policy;
 pub mod quarantine;
 pub mod realtime;

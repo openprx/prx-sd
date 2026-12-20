@@ -3498,3 +3498,77 @@ fn monitor_explicit_block_refuses_notify_fallback() {
         "expected explicit refusal message: {stderr}"
     );
 }
+
+#[test]
+fn model_scan_json_outputs_sd_model_report_1_for_gguf_and_safetensors() {
+    let data_dir = setup_data_dir();
+    let dir = tempfile::tempdir().unwrap();
+
+    // Minimal valid GGUF v3 header.
+    let mut gguf = Vec::new();
+    gguf.extend_from_slice(b"GGUF");
+    gguf.extend_from_slice(&3u32.to_le_bytes());
+    gguf.extend_from_slice(&0u64.to_le_bytes());
+    gguf.extend_from_slice(&0u64.to_le_bytes());
+    let gguf_path = dir.path().join("demo.gguf");
+    fs::write(&gguf_path, &gguf).unwrap();
+
+    let out = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "model",
+            "scan",
+            "--json",
+            gguf_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sd model scan failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["schema"], "sd.model-report/1");
+    assert_eq!(doc["mode"], "observe");
+    assert_eq!(doc["format"], "gguf");
+    assert_eq!(doc["content_verified"], false);
+    assert_eq!(doc["unchanged_verified"], true);
+
+    // With --verify-content, full_sha256 is computed and content_verified becomes true.
+    let out_verified = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "model",
+            "scan",
+            "--json",
+            "--verify-content",
+            gguf_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_verified.status.success());
+    let doc_v: serde_json::Value = serde_json::from_slice(&out_verified.stdout).unwrap();
+    assert_eq!(doc_v["content_verified"], true);
+    assert_eq!(doc_v["full_sha256"], sha256_hex(&gguf));
+}
+
+#[test]
+fn release_five_target_asset_names_aligned_across_workflow_installer_and_self_update() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let release_yml = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let self_update = fs::read_to_string(root.join("crates/cli/src/commands/self_update.rs")).unwrap();
+    let install_sh = fs::read_to_string(root.join("install.sh")).unwrap();
+
+    for &(target, asset) in &prx_sd_updater::RELEASE_TARGETS {
+        assert!(release_yml.contains(target), "release.yml missing target {target}");
+        assert!(release_yml.contains(asset), "release.yml missing asset {asset}");
+        assert!(self_update.contains(asset), "self_update.rs missing asset {asset}");
+    }
+    assert!(
+        install_sh.contains("sd-${os_part}-${arch_part}"),
+        "install.sh naming drift"
+    );
+}

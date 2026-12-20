@@ -257,6 +257,25 @@ pub enum ScheduleAction {
     Status,
 }
 
+/// Subcommands for static AI model inspection.
+#[derive(Subcommand)]
+pub enum ModelAction {
+    /// Statically inspect an AI model file or model repository (no model code is executed).
+    Scan {
+        /// Path to a model file (GGUF, `SafeTensors`, ONNX, `PyTorch`, ...) or model directory.
+        path: PathBuf,
+        /// Emit `sd.model-report/1` JSON.
+        #[arg(long)]
+        json: bool,
+        /// Analysis profile: quick, standard, or deep.
+        #[arg(long, default_value = "standard")]
+        profile: String,
+        /// Stream full file bytes to compute SHA-256 and verify full content.
+        #[arg(long)]
+        verify_content: bool,
+    },
+}
+
 /// Subcommands for eBPF runtime management.
 #[derive(Subcommand)]
 pub enum RuntimeAction {
@@ -546,6 +565,11 @@ enum Commands {
     Community {
         #[command(subcommand)]
         action: CommunityAction,
+    },
+    /// Statically inspect AI model files and repositories.
+    Model {
+        #[command(subcommand)]
+        action: ModelAction,
     },
     /// Manage eBPF runtime (status, diagnostics).
     Runtime {
@@ -965,6 +989,14 @@ async fn main() -> Result<()> {
             CommunityAction::Status => commands::community::run_status(&data_dir),
             CommunityAction::Enroll => commands::community::run_enroll(&data_dir).await,
             CommunityAction::Disable => commands::community::run_disable(&data_dir),
+        },
+        Commands::Model { action } => match action {
+            ModelAction::Scan {
+                path,
+                json,
+                profile,
+                verify_content,
+            } => commands::model::run_scan(&path, json, &profile, verify_content),
         },
         Commands::Runtime { action } => match action {
             RuntimeAction::Status => commands::runtime::run_status().await,

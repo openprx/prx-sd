@@ -14,6 +14,7 @@
 mod adblock;
 mod error;
 mod job;
+mod model_scan;
 mod monitor;
 mod path;
 mod privilege;
@@ -40,6 +41,7 @@ pub use error::{
     OwnerChangeReason, Refusal, RefusalDetail, SdkError, SignatureDbCause, SymlinkReason,
 };
 pub use job::{CancelToken, EVENT_CAPACITY, Job, JobId, JobKind};
+pub use model_scan::{ModelScanProfile, ModelScanReport, ModelScanRequest};
 pub use monitor::{MonitorEvent, MonitorJob, MonitorRequest, MonitorSummary};
 pub use path::SdkPath;
 pub use privilege::{Capabilities, Privilege};
