@@ -244,7 +244,7 @@ fn writing_commands_use_the_judged_directory_of_a_trusted_data_dir() {
     }
     let config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(real.join("config.json")).unwrap()).unwrap();
-    assert_eq!(config["scan"]["threads"], 8);
+    assert_eq!(config["scan_threads"], 8);
     let policy: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(real.join("remediation_policy.json")).unwrap()).unwrap();
     assert_eq!(policy["kill_processes"], false);
