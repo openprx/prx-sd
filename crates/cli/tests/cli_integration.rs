@@ -39,7 +39,9 @@ fn setup_data_dir() -> tempfile::TempDir {
 }
 
 fn sd_cmd() -> Command {
-    Command::cargo_bin("sd").unwrap()
+    let mut cmd = Command::cargo_bin("sd").unwrap();
+    cmd.env_remove("JOURNAL_STREAM");
+    cmd
 }
 
 /// Compute the SHA-256 hex digest of the given data.

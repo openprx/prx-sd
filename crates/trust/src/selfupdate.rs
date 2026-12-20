@@ -207,6 +207,7 @@ pub fn learn(
 }
 
 /// A successor record never executed: replaced by the object's next one.
+#[cfg(unix)]
 const fn superseded(rec: &crate::provenance::Provenance) -> bool {
     matches!(rec.origin, crate::provenance::Origin::SelfUpdate { .. }) && !rec.executed
 }
