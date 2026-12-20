@@ -7,24 +7,86 @@ use prx_sd_core::{
 };
 use serde::Serialize;
 
+/// Human-readable description of a [`SkipReason`].
+#[must_use]
+pub fn skip_reason_text(reason: &SkipReason) -> String {
+    match reason {
+        SkipReason::DefaultExclusion { area } => format!("default exclusion ({area:?})"),
+        SkipReason::UserExclusion => "excluded by user rule".to_string(),
+        SkipReason::TooLarge { limit } => format!("file exceeds size limit ({limit} bytes)"),
+        _ => "skipped".to_string(),
+    }
+}
+
+/// Unified display verdict for a single [`ScanResult`] across CLI text, HTML
+/// reports, and real-time monitor output.
+///
+/// Always checks [`ScanResult::skipped`] before inspecting `threat_level`, so
+/// a skipped file (oversized or excluded) is never projected as `Clean`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectedVerdict {
+    Skipped(SkipReason),
+    Incomplete(ThreatLevel),
+    Clean,
+    Suspicious,
+    Malicious,
+}
+
+/// Project `result` into its canonical display verdict.
+#[must_use]
+pub fn project_result(result: &ScanResult) -> ProjectedVerdict {
+    if let Some(reason) = &result.skipped {
+        return ProjectedVerdict::Skipped(reason.clone());
+    }
+    if !result.incomplete.is_empty() {
+        return ProjectedVerdict::Incomplete(result.threat_level);
+    }
+    match result.threat_level {
+        ThreatLevel::Clean => ProjectedVerdict::Clean,
+        ThreatLevel::Suspicious => ProjectedVerdict::Suspicious,
+        ThreatLevel::Malicious => ProjectedVerdict::Malicious,
+    }
+}
+
 /// Print a single scan result to stdout with optional ANSI colour.
 pub fn print_scan_result(result: &ScanResult, colored: bool) {
-    let level_str = match result.threat_level {
-        ThreatLevel::Clean => {
+    let level_str = match project_result(result) {
+        ProjectedVerdict::Skipped(_) => {
+            if colored {
+                "SKIPPED".yellow().to_string()
+            } else {
+                "SKIPPED".to_string()
+            }
+        }
+        ProjectedVerdict::Incomplete(ThreatLevel::Malicious) => {
+            if colored {
+                "MALICIOUS (INCOMPLETE)".red().bold().to_string()
+            } else {
+                "MALICIOUS (INCOMPLETE)".to_string()
+            }
+        }
+        ProjectedVerdict::Incomplete(_) => {
+            if colored {
+                "INCOMPLETE".yellow().bold().to_string()
+            } else {
+                "INCOMPLETE".to_string()
+            }
+        }
+        ProjectedVerdict::Clean => {
             if colored {
                 "CLEAN".green().to_string()
             } else {
                 "CLEAN".to_string()
             }
         }
-        ThreatLevel::Suspicious => {
+        ProjectedVerdict::Suspicious => {
             if colored {
                 "SUSPICIOUS".yellow().bold().to_string()
             } else {
                 "SUSPICIOUS".to_string()
             }
         }
-        ThreatLevel::Malicious => {
+        ProjectedVerdict::Malicious => {
             if colored {
                 "MALICIOUS".red().bold().to_string()
             } else {
@@ -40,14 +102,16 @@ pub fn print_scan_result(result: &ScanResult, colored: bool) {
         .as_ref()
         .map_or_else(|| "-".to_string(), std::string::ToString::to_string);
 
+    let safe_path = prx_sd_tui::terminal_safe_path(&result.path);
+    let safe_threat = prx_sd_signatures::summary::display_text(threat_info);
     println!(
-        "  [{level_str}] {} | {threat_info} ({detection}) [{} ms]",
-        result.path.display(),
+        "  [{level_str}] {safe_path} | {safe_threat} ({detection}) [{} ms]",
         result.scan_time_ms,
     );
 
     for detail in &result.details {
-        println!("         {}", detail.dimmed());
+        let safe_detail = prx_sd_signatures::summary::display_text(detail);
+        println!("         {}", safe_detail.dimmed());
     }
 }
 
@@ -88,6 +152,30 @@ pub struct ScanTotals {
     /// The entry of `signatures/` that failed the entry check; text only.
     #[serde(skip)]
     pub hash_db_detail: Option<SignatureDbDetail>,
+}
+
+impl Default for ScanTotals {
+    fn default() -> Self {
+        Self {
+            scanned: 0,
+            clean: 0,
+            suspicious: 0,
+            malicious: 0,
+            errors: 0,
+            walk_errors: 0,
+            skipped_default_exclusion: 0,
+            skipped_user_exclusion: 0,
+            skipped_too_large: 0,
+            incomplete: 0,
+            coverage: ScanCoverage::Unknown,
+            incomplete_by_reason: BTreeMap::new(),
+            self_match_rescans: 0,
+            self_match_rescan_ms: 0,
+            exclusions: ExclusionState::Active,
+            hash_db: HashDbState::Used,
+            hash_db_detail: None,
+        }
+    }
 }
 
 /// Why one file's scan is incomplete, as the summary counts it. The order

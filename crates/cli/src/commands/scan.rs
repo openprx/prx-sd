@@ -121,7 +121,12 @@ fn quarantine_permitted(results: &[ScanResult], data_dir: &Path, max_len: u64, l
 /// Run remediation for detected threats. Each action is bound to the scanned
 /// file (`ScanResult::file_stamp`, design 14.2); a quarantine accepts at most
 /// `max_len` bytes, the scan configuration's `max_file_size` (design 15.2).
-async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64, lines: Lines) -> Result<()> {
+async fn remediate_threats(
+    results: &[ScanResult],
+    data_dir: &Path,
+    max_len: u64,
+    lines: Lines,
+) -> Result<Vec<prx_sd_remediation::RemediationResult>> {
     // Each result is decided on its action basis: a self-match detection
     // (the product's own rule text, design 4.7) and the incomplete-scan
     // marker (P010 E1 audit S1) never count, any other detection keeps its
@@ -135,7 +140,7 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64
         .collect();
 
     if threats.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     // Load policy from config dir, or use defaults.
@@ -164,6 +169,7 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64
         threats.len()
     ));
 
+    let mut all_actions: Vec<prx_sd_remediation::RemediationResult> = Vec::new();
     for (r, basis) in threats {
         let threat_name = basis.threat_name.unwrap_or("Unknown");
         let threat_level = match basis.level {
@@ -196,11 +202,12 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64
                 eprintln!("      {}", err.as_str().red());
             }
         }
+        all_actions.extend(actions);
     }
 
     lines.say(format_args!("\n{} remediation complete", "success:".green().bold()));
 
-    Ok(())
+    Ok(all_actions)
 }
 
 /// Count one skipped file of a walk in `plan`.
@@ -310,6 +317,8 @@ struct JsonObject<'a> {
     file_errors: &'a Vec<FileScanError>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     walk_errors: &'a Vec<WalkError>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    actions: &'a Vec<prx_sd_remediation::RemediationResult>,
 }
 
 #[allow(
@@ -446,6 +455,30 @@ pub async fn run(
     // skipped target is never shown as Clean (design 4.9).
     let scanned: Vec<ScanResult> = results.iter().filter(|r| r.skipped.is_none()).cloned().collect();
 
+    // Run automatic remediation / quarantine before emitting `--json-object`
+    // so structured machine output carries final action receipts in one shot.
+    let mut action_receipts: Vec<prx_sd_remediation::RemediationResult> = Vec::new();
+    let max_len = engine.config().max_file_size;
+    if output_form == ScanOutput::JsonObject {
+        match trust.trusted_dir() {
+            Some(work) if remediate => match remediate_threats(&scanned, work, max_len, lines).await {
+                Ok(receipts) => action_receipts = receipts,
+                Err(e) => eprintln!("\n{} remediation error: {e:#}", "Error:".red().bold()),
+            },
+            Some(work) if auto_quarantine => {
+                let moved = quarantine_permitted(&scanned, work, max_len, lines);
+                for p in moved {
+                    action_receipts.push(prx_sd_remediation::RemediationResult::success(
+                        prx_sd_remediation::RemediationAction::Quarantined {
+                            quarantine_id: p.display().to_string(),
+                        },
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Print results.
     match output_form {
         ScanOutput::Json => {
@@ -462,6 +495,7 @@ pub async fn run(
                 summary: &totals,
                 file_errors: &file_errors,
                 walk_errors: &walk_errors,
+                actions: &action_receipts,
             };
             println!("{}", serde_json::to_string_pretty(&doc)?);
         }
@@ -501,30 +535,35 @@ pub async fn run(
             }
         }
     }
-    let results = scanned;
 
-    // Generate HTML report if requested.
+    // Generate HTML report if requested. Pass ALL results (including skipped
+    // targets) plus directory totals so skipped files are never shown as clean.
     if let Some(report_path) = &report {
-        let html = super::report::generate_html_report(&results, &path.display().to_string(), elapsed_ms);
+        let html = super::report::generate_html_report_with_summary(
+            &results,
+            Some(&totals),
+            &file_errors,
+            &walk_errors,
+            &path.display().to_string(),
+            elapsed_ms,
+        );
         super::report::write_report(report_path, &html)?;
         lines.say(format_args!("Report saved to {}", report_path.display()));
     }
 
-    // Remediation (--remediate) takes precedence over --auto-quarantine
-    // since remediation already includes quarantine in its default policy.
-    // Both act only in the trusted directory the decision judged; an
-    // untrusted one was refused above.
-    let max_len = engine.config().max_file_size;
-    match trust.trusted_dir() {
-        Some(work) if remediate => {
-            if let Err(e) = remediate_threats(&results, work, max_len, lines).await {
-                eprintln!("\n{} remediation error: {e:#}", "Error:".red().bold());
+    // Remediation for text / bare `--json` modes (already run above for `--json-object`).
+    if output_form != ScanOutput::JsonObject {
+        match trust.trusted_dir() {
+            Some(work) if remediate => {
+                if let Err(e) = remediate_threats(&scanned, work, max_len, lines).await {
+                    eprintln!("\n{} remediation error: {e:#}", "Error:".red().bold());
+                }
             }
+            Some(work) if auto_quarantine => {
+                quarantine_permitted(&scanned, work, max_len, lines);
+            }
+            _ => {}
         }
-        Some(work) if auto_quarantine => {
-            quarantine_permitted(&results, work, max_len, lines);
-        }
-        _ => {}
     }
 
     Ok(outcome)

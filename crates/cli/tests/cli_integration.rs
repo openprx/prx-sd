@@ -3347,3 +3347,102 @@ fn strict_exit_unwritable_data_dir_exits_2() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn report_accepts_json_object_and_direct_html_never_counts_oversized_as_clean() {
+    let data_dir = setup_data_dir();
+    // Configure a 64-byte max_file_size so we can exercise oversized skipping cheaply.
+    fs::write(
+        data_dir.path().join("config.json"),
+        serde_json::json!({ "scan": { "max_file_size": 64 } }).to_string(),
+    )
+    .unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let huge = target.path().join("huge.bin");
+    fs::write(&huge, vec![b'A'; 256]).unwrap();
+
+    let json_obj_path = target.path().join("scan-obj.json");
+    let direct_html = target.path().join("direct.html");
+    let obj_html = target.path().join("from-obj.html");
+    let arr_html = target.path().join("from-arr.html");
+
+    // B-11: direct --report HTML on oversized file -> strict exit 3, clean=0, skipped too large=1.
+    let out_obj = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            "--strict-exit",
+            "--json-object",
+            "--report",
+            direct_html.to_str().unwrap(),
+            huge.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_obj.status.code(), Some(3), "B-11 strict exit must be 3");
+    fs::write(&json_obj_path, &out_obj.stdout).unwrap();
+    let direct_body = fs::read_to_string(&direct_html).unwrap();
+    assert!(
+        direct_body.contains("<div class=\"label\">Clean</div>\n      <div class=\"value clean\">0</div>"),
+        "B-11 direct HTML must show Clean 0: {direct_body}"
+    );
+    assert!(
+        direct_body.contains("too large: 1"),
+        "B-11 direct HTML must show skipped too large 1: {direct_body}"
+    );
+
+    // B-10: `sd report` accepts `--json-object` and preserves summary counts.
+    sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "report",
+            obj_html.to_str().unwrap(),
+            "--input",
+            json_obj_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let obj_body = fs::read_to_string(&obj_html).unwrap();
+    assert!(
+        obj_body.contains("too large: 1"),
+        "B-10 must preserve summary: {obj_body}"
+    );
+    assert!(
+        obj_body.contains("<div class=\"label\">Clean</div>\n      <div class=\"value clean\">0</div>"),
+        "B-10 Clean must be 0: {obj_body}"
+    );
+
+    // B-12: `sd report` on bare `--json` array also never counts skipped as clean.
+    let out_arr = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            "--json",
+            huge.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_arr.status.success());
+    let arr_path = target.path().join("scan-arr.json");
+    fs::write(&arr_path, &out_arr.stdout).unwrap();
+    sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "report",
+            arr_html.to_str().unwrap(),
+            "--input",
+            arr_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let arr_body = fs::read_to_string(&arr_html).unwrap();
+    assert!(
+        arr_body.contains("<div class=\"label\">Clean</div>\n      <div class=\"value clean\">0</div>"),
+        "B-12 array HTML must not count skipped as clean: {arr_body}"
+    );
+    assert!(arr_body.contains("<td class=\"skipped\">Skipped</td>"), "{arr_body}");
+}

@@ -797,6 +797,46 @@ fn block_file(path: &Path, stamp: Option<FileStamp>) -> BlockOutcome {
     }
 }
 
+/// Format one real-time scan verdict using the shared result projector so
+/// skipped or incomplete files are never displayed as `CLEAN`.
+fn format_monitor_verdict(result: &prx_sd_core::ScanResult) -> (String, String) {
+    match crate::output::project_result(result) {
+        crate::output::ProjectedVerdict::Skipped(reason) => (
+            format!("{}", "SKIPPED".yellow().bold()),
+            format!(" ({})", crate::output::skip_reason_text(&reason)),
+        ),
+        crate::output::ProjectedVerdict::Incomplete(ThreatLevel::Malicious) => (
+            format!("{}", "MALICIOUS (INCOMPLETE)".red().bold()),
+            result
+                .threat_name
+                .as_deref()
+                .map_or_default(|n| format!(" ({})", prx_sd_signatures::summary::display_text(n))),
+        ),
+        crate::output::ProjectedVerdict::Incomplete(_) => (
+            format!("{}", "INCOMPLETE".yellow().bold()),
+            result
+                .threat_name
+                .as_deref()
+                .map_or_default(|n| format!(" ({})", prx_sd_signatures::summary::display_text(n))),
+        ),
+        crate::output::ProjectedVerdict::Clean => (format!("{}", "CLEAN".green()), String::new()),
+        crate::output::ProjectedVerdict::Suspicious => (
+            format!("{}", "SUSPICIOUS".yellow().bold()),
+            result
+                .threat_name
+                .as_deref()
+                .map_or_default(|n| format!(" ({})", prx_sd_signatures::summary::display_text(n))),
+        ),
+        crate::output::ProjectedVerdict::Malicious => (
+            format!("{}", "MALICIOUS".red().bold()),
+            result
+                .threat_name
+                .as_deref()
+                .map_or_default(|n| format!(" ({})", prx_sd_signatures::summary::display_text(n))),
+        ),
+    }
+}
+
 /// `--block` on the notify path: blocking requires an execution-authorizing
 /// backend (`fanotify`). Never downgrade a refused or unsupported block into
 /// deleting the file on disk. Returns `false` because no block was enforced.
@@ -1045,27 +1085,19 @@ pub async fn run(
                     guard.hold(SCAN_HOLD);
                     match engine.scan_file(file_path).await {
                         Ok(result) => {
-                            let level_str = match result.threat_level {
-                                ThreatLevel::Clean => format!("{}", "CLEAN".green()),
-                                ThreatLevel::Suspicious => format!("{}", "SUSPICIOUS".yellow().bold()),
-                                ThreatLevel::Malicious => format!("{}", "MALICIOUS".red().bold()),
-                            };
-
-                            let threat_info = result
-                                .threat_name
-                                .as_deref()
-                                .map_or_default(|n| format!(" ({n})"));
+                            let (level_str, threat_info) = format_monitor_verdict(&result);
+                            let safe_path = prx_sd_tui::terminal_safe_path(file_path);
 
                             println!(
                                 "[{}] {} {} → {}{}",
                                 kind_label.dimmed(),
                                 chrono::Local::now().format("%H:%M:%S"),
-                                file_path.display(),
+                                safe_path,
                                 level_str,
                                 threat_info,
                             );
 
-                            // In block mode, remove files whose result permits it.
+                            // Blocking requires fanotify; never downgrade to delete on notify.
                             block_if_permitted(block_mode, &result, file_path);
                         }
                         Err(e) => {
@@ -2011,6 +2043,26 @@ mod tests {
         let result = ScanResult::detected(&path, ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0);
         assert!(!block_if_permitted(true, &result, &path));
         assert!(path.exists());
+    }
+
+    #[test]
+    fn monitor_verdict_shows_skipped_oversized_file_not_clean() {
+        let skipped = ScanResult::skipped(
+            "/tmp/huge.bin",
+            prx_sd_core::SkipReason::TooLarge {
+                limit: 100 * 1024 * 1024,
+            },
+        );
+        let (label, detail) = format_monitor_verdict(&skipped);
+        assert!(
+            label.contains("SKIPPED"),
+            "oversized file must never display CLEAN: {label}"
+        );
+        assert!(!label.contains("CLEAN"), "{label}");
+        assert!(
+            detail.contains("large") || detail.contains("size") || detail.contains("limit"),
+            "{detail}"
+        );
     }
 
     #[cfg(unix)]
