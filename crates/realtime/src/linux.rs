@@ -1655,7 +1655,15 @@ mod tests {
             for mask in [EXEC_PERM, FAN_CLOSE_WRITE] {
                 let fd = scratch.try_clone().unwrap().into_raw_fd();
                 let resolved = Resolved { path: None, mount };
-                process_resolved(-1, &meta(mask, fd), resolved, (&map, &scope), Some(&checker), None, &post);
+                process_resolved(
+                    -1,
+                    &meta(mask, fd),
+                    resolved,
+                    (&map, &scope),
+                    Some(&checker),
+                    None,
+                    &post,
+                );
                 close_event_fd(fd);
                 let event = rx.try_recv().expect("an event without a path was not passed on");
                 assert!(event.path().as_os_str().is_empty(), "{event:?}");

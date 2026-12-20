@@ -393,7 +393,18 @@ impl ServiceGuard {
         pid_file: Option<PathBuf>,
         sidecar: Option<(&'static str, SourceLiveness, bool)>,
     ) -> Result<Self> {
-        Self::start_with_extra_sidecar(trust, watching, backend, enforcement, b0, source, pid_file, sidecar, None).await
+        Self::start_with_extra_sidecar(
+            trust,
+            watching,
+            backend,
+            enforcement,
+            b0,
+            source,
+            pid_file,
+            sidecar,
+            None,
+        )
+        .await
     }
 
     /// Like [`start`](Self::start), with an optional second sidecar (e.g.
@@ -559,15 +570,15 @@ impl ServiceGuard {
     /// sidecar is no longer watched.
     fn sidecar_failed(&mut self, reason: SourceFailure) -> Option<SourceFailure> {
         let sidecar = self.sidecar.take()?;
-        self.handle_sidecar_failure(sidecar, reason)
+        self.handle_sidecar_failure(&sidecar, reason)
     }
 
     fn extra_sidecar_failed(&mut self, reason: SourceFailure) -> Option<SourceFailure> {
         let sidecar = self.extra_sidecar.take()?;
-        self.handle_sidecar_failure(sidecar, reason)
+        self.handle_sidecar_failure(&sidecar, reason)
     }
 
-    fn handle_sidecar_failure(&mut self, sidecar: Sidecar, reason: SourceFailure) -> Option<SourceFailure> {
+    fn handle_sidecar_failure(&mut self, sidecar: &Sidecar, reason: SourceFailure) -> Option<SourceFailure> {
         if sidecar.fatal {
             self.backend = sidecar.name;
             return Some(reason);
