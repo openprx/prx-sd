@@ -7,6 +7,7 @@
 //! are still available but every scan returns an empty result set and a
 //! warning is logged.
 
+pub mod governance;
 pub mod host;
 pub mod manifest;
 pub mod registry;

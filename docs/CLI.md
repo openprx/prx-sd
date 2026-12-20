@@ -582,6 +582,25 @@ The snippet starts `sd` only for lines that name a download tool or a URL, and t
 
 A download saved to a file, or piped into a program that does not run it (`curl … | jq`), gives no warning.
 
+### `sd model scan <PATH>`
+
+Inspect an AI model file or model repository directory statically without executing model code, Python, or framework deserializers.
+
+```bash
+sd model scan /path/to/model.gguf --json
+sd model scan /path/to/model-dir --profile balanced --verify-content
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--json` | Emit an `sd.model-report/1` JSON report on stdout | text output |
+| `--profile <PROFILE>` | Scan budget profile: `quick`, `balanced`, or `deep` | `balanced` |
+| `--verify-content` | Verify full-file digests when reconciling sharded model repositories | off |
+
+`sd model scan` reads files through bounded offset-based readers, reports the format adapters that actually ran alongside coverage gaps and budget limits, and is strictly observe-only.
+
+---
+
 ## Signature Database
 
 ### `sd update`
@@ -598,6 +617,7 @@ sd update --force
 |--------|-------------|
 | `--check-only` | Only check if an update is available |
 | `--force` | Force re-download even if already up to date |
+| `--from-dir <DIR>` | Install a verified signed update bundle from a local offline directory (refused until production signing keys are active) |
 | `--server-url <URL>` | A self-hosted update server: refused in this version (see below) |
 
 `sd update` asks GitHub for the newest commit of `main` of [openprx/prx-sd-signatures](https://github.com/openprx/prx-sd-signatures), and when it differs from the one recorded in `signatures/commit_sha` (or with `--force`) downloads the archive of exactly that commit (`archive/<commit>.tar.gz`), never the moving head of the branch. A commit id that is not 40 or 64 lowercase hexadecimal digits is refused. The archive is fetched over TLS; it is not signed yet. The new `yara/` and `ioc/` trees replace the installed ones as a whole, so a rule file withdrawn upstream is removed; `hashes/` is imported into the signature database. Any hash file that cannot be read as UTF-8 text, or whose entries the database does not take, fails the update; `signatures/commit_sha` is written last, only when every step succeeded, so the next update tries again after a failure.

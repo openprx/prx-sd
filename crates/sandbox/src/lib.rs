@@ -25,6 +25,7 @@
 pub mod anti_sandbox;
 pub mod behavior;
 pub mod enhanced;
+pub mod managed;
 pub mod yara_gen;
 
 pub use yara_gen::{GeneratedRule, generate_rules};

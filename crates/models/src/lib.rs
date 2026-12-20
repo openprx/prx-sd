@@ -41,7 +41,9 @@
 //! the library itself does not depend on the engine crate.
 #![forbid(unsafe_code)]
 
+pub mod bridge;
 pub mod budget;
+pub mod calibration;
 pub mod catalogue;
 pub mod container;
 pub mod detect;

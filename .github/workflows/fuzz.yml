@@ -10,6 +10,7 @@ on:
     paths:
       - "crates/parsers/**"
       - "crates/signatures/**"
+      - "crates/models/**"
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
   schedule:
@@ -86,4 +87,51 @@ jobs:
         with:
           name: fuzz-crash-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+
+  fuzz-models:
+    name: Fuzz models ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - identify
+          - catalogue
+          - excluded_check
+          - page_cache
+          - sanitise
+          - container
+          - keras_tf
+    env:
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '1200' || '60' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/models/fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - name: Build ${{ matrix.target }}
+        run: cargo +nightly fuzz build --fuzz-dir crates/models/fuzz ${{ matrix.target }}
+
+      - name: Run ${{ matrix.target }}
+        run: cargo +nightly fuzz run --fuzz-dir crates/models/fuzz ${{ matrix.target }} -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048
+
+      - name: Upload crash reproducers
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-models-crash-${{ matrix.target }}
+          path: crates/models/fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: ignore

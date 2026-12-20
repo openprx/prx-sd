@@ -5,6 +5,7 @@
 //! to produce a composite threat score without relying on hash or signature
 //! databases.
 
+pub mod ab_eval;
 pub mod entropy;
 pub mod ml_behavior;
 pub mod ml_features;
