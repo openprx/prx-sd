@@ -15,6 +15,7 @@ pub mod embedded;
 pub mod formats;
 pub mod hash;
 pub mod hash_signatures;
+pub mod provenance;
 pub mod rule_digest;
 pub mod rule_walk;
 pub mod summary;

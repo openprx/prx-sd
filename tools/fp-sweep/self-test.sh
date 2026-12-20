@@ -50,6 +50,29 @@ expect_in "SCORE-CHANGED lists /b" '/b: score 40 -> 10' "$tmp/res.out"
 rc=0; "$here/compare.sh" "$tmp/base.tsv" "$tmp/hash.tsv" >"$tmp/hash.out" || rc=$?
 check changed-hash 1 "$rc"
 
+# Q2: Suspicious -> PARSE_ERROR must fail and never appear under RESOLVED
+{ echo "# new"; echo "$hdr"
+  row /a aa Clean 0 ""; row /b bb PARSE_ERROR 0 ""; row /c cc Clean 5 "YaraRule:X"
+} >"$tmp/pe.tsv"
+rc=0; "$here/compare.sh" "$tmp/base.tsv" "$tmp/pe.tsv" >"$tmp/pe.out" || rc=$?
+check suspicious-to-parse-error-fails 1 "$rc"
+expect_in "INCOMPLETE-REGRESSION lists /b" '/b: Suspicious -> PARSE_ERROR' "$tmp/pe.out"
+expect_in "RESOLVED is zero on PARSE_ERROR" 'RESOLVED (0)' "$tmp/pe.out"
+expect_in "Wilson 95% CI reported" 'ALERT_CI95' "$tmp/pe.out"
+
+# Q2: empty input fails
+{ echo "# empty"; echo "$hdr"; } >"$tmp/empty.tsv"
+rc=0; "$here/compare.sh" "$tmp/base.tsv" "$tmp/empty.tsv" >"$tmp/empty.out" || rc=$?
+check empty-new-fails 1 "$rc"
+
+# Q2: duplicate key fails
+{ echo "# dup"; echo "$hdr"
+  row /a aa Clean 0 ""; row /a aa Clean 0 ""; row /b bb Suspicious 40 "Heuristic:Heuristic.Score.40"; row /c cc Clean 5 "YaraRule:X"
+} >"$tmp/dup.tsv"
+rc=0; "$here/compare.sh" "$tmp/base.tsv" "$tmp/dup.tsv" >"$tmp/dup.out" || rc=$?
+check duplicate-key-fails 1 "$rc"
+expect_in "DUPLICATE-KEYS lists /a" 'new duplicate: /a' "$tmp/dup.out"
+
 # run-sweep.sh against a stub sd that reproduces the real output shape:
 # `scan` takes exactly ONE path, prints a trust note on stderr and one pretty
 # JSON array on stdout (a scan error is a Clean result with a "scan error" detail).

@@ -13,10 +13,12 @@
 
 mod adblock;
 mod error;
+pub mod fleet;
 mod job;
 mod model_scan;
 mod monitor;
 mod path;
+pub mod platform_contract;
 mod privilege;
 mod protection;
 mod quarantine;

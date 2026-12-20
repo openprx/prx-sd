@@ -1,0 +1,1468 @@
+//! Central fleet management protocol and local-autonomy client state (L1: C05–C08).
+//!
+//! Endpoints default to [`FleetConnectionMode::LocalAutonomous`]. Connecting to
+//! a central control plane is strictly opt-in, outbound-only, tenant-isolated,
+//! and enforces fail-closed identity, revocation, policy expiry, and RBAC rules.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Default-off endpoint operating mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetConnectionMode {
+    /// Default: endpoint operates autonomously with local policy only.
+    #[default]
+    LocalAutonomous,
+    /// Opt-in outbound management mode bound to one tenant and device identity.
+    Managed {
+        tenant_id: String,
+        device_id: String,
+        control_plane_url: String,
+    },
+}
+
+/// Role-based access control roles for management operations (C08).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetRole {
+    Viewer,
+    PolicyEditor,
+    Approver,
+    Auditor,
+    TenantAdmin,
+}
+
+/// Authenticated management actor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetActor {
+    pub actor_id: String,
+    pub tenant_id: String,
+    pub role: FleetRole,
+}
+
+/// Action categories gated by RBAC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetPermission {
+    ReadDevices,
+    ManageDevices,
+    EditPolicy,
+    ApproveRollout,
+    ExportInvestigation,
+    ManageRetentionAndBackup,
+}
+
+impl FleetRole {
+    /// Whether this role is permitted to perform `perm`.
+    #[must_use]
+    pub const fn allows(self, perm: FleetPermission) -> bool {
+        match self {
+            Self::Viewer => matches!(perm, FleetPermission::ReadDevices),
+            Self::PolicyEditor => matches!(perm, FleetPermission::ReadDevices | FleetPermission::EditPolicy),
+            Self::Approver => matches!(perm, FleetPermission::ReadDevices | FleetPermission::ApproveRollout),
+            Self::Auditor => matches!(
+                perm,
+                FleetPermission::ReadDevices | FleetPermission::ExportInvestigation
+            ),
+            Self::TenantAdmin => true,
+        }
+    }
+}
+
+/// Errors returned by [`FleetRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FleetError {
+    CrossTenantDenied {
+        actor_tenant: String,
+        target_tenant: String,
+    },
+    PermissionDenied {
+        actor_id: String,
+        role: FleetRole,
+        permission: FleetPermission,
+    },
+    DeviceNotFound(String),
+    DeviceRevoked(String),
+    PolicyNotFound(u64),
+    BatchNotFound(String),
+    InvalidPolicy(String),
+    BackupCorrupted(String),
+}
+
+impl std::fmt::Display for FleetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CrossTenantDenied {
+                actor_tenant,
+                target_tenant,
+            } => write!(
+                f,
+                "cross-tenant access denied (actor tenant '{actor_tenant}', target tenant '{target_tenant}')"
+            ),
+            Self::PermissionDenied {
+                actor_id,
+                role,
+                permission,
+            } => write!(
+                f,
+                "permission denied for actor '{actor_id}' ({role:?}) on {permission:?}"
+            ),
+            Self::DeviceNotFound(id) => write!(f, "device not found: {id}"),
+            Self::DeviceRevoked(id) => write!(f, "device is revoked: {id}"),
+            Self::PolicyNotFound(v) => write!(f, "policy version not found: {v}"),
+            Self::BatchNotFound(id) => write!(f, "rollout batch not found: {id}"),
+            Self::InvalidPolicy(msg) => write!(f, "invalid policy: {msg}"),
+            Self::BackupCorrupted(msg) => write!(f, "backup integrity check failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for FleetError {}
+
+/// Lifecycle state of an enrolled endpoint (C05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceStatus {
+    Active,
+    Revoked,
+}
+
+/// Endpoint identity and group membership record (C05).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    pub tenant_id: String,
+    pub device_id: String,
+    pub hostname: String,
+    pub group_id: String,
+    pub group_version: u64,
+    pub status: DeviceStatus,
+    pub enrolled_at_unix: u64,
+    pub revoked_at_unix: Option<u64>,
+    pub revocation_reason: Option<String>,
+    pub effective_policy_version: Option<u64>,
+    pub target_policy_version: Option<u64>,
+}
+
+/// Structured policy payload restricted to validated engine settings (C06).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredPolicy {
+    pub max_file_size_bytes: u64,
+    pub heuristic_threshold: u32,
+    pub observe_only: bool,
+    pub allowed_actions: Vec<String>,
+}
+
+impl StructuredPolicy {
+    /// Validate policy bounds before accepting a revision.
+    pub fn validate(&self) -> Result<(), FleetError> {
+        if self.max_file_size_bytes == 0 {
+            return Err(FleetError::InvalidPolicy("max_file_size_bytes must be > 0".to_string()));
+        }
+        if self.heuristic_threshold == 0 || self.heuristic_threshold > 100 {
+            return Err(FleetError::InvalidPolicy(
+                "heuristic_threshold must be in 1..=100".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Immutable versioned policy revision (C06).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyRevision {
+    pub tenant_id: String,
+    pub version: u64,
+    pub target_group: String,
+    pub expected_prev_version: Option<u64>,
+    pub rollback_version: Option<u64>,
+    pub expires_at_unix: u64,
+    pub created_by: String,
+    pub created_at_unix: u64,
+    pub policy: StructuredPolicy,
+}
+
+/// Per-device policy acknowledgement state (C06).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AckState {
+    Dispatched,
+    Received,
+    Applied,
+    Refused,
+    TimedOut,
+    RolledBack,
+}
+
+/// Receipt recorded for one `(tenant, device, batch, policy_version)` (C06).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePolicyAck {
+    pub tenant_id: String,
+    pub device_id: String,
+    pub batch_id: String,
+    pub policy_version: u64,
+    pub seq: u64,
+    pub state: AckState,
+    pub updated_at_unix: u64,
+    pub detail: Option<String>,
+}
+
+/// Rollout stage for a versioned policy batch (C06).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutStage {
+    Canary,
+    Expanded,
+    PausedOnFailureThreshold,
+    Completed,
+    RolledBack,
+}
+
+/// Canary-to-fleet rollout batch with automatic failure-threshold pause (C06).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolloutBatch {
+    pub batch_id: String,
+    pub tenant_id: String,
+    pub target_group: String,
+    pub policy_version: u64,
+    pub rollback_version: Option<u64>,
+    pub stage: RolloutStage,
+    /// Failure threshold in basis points (e.g. `2000` = 20%).
+    pub max_failure_ratio_bps: u32,
+    pub canary_devices: BTreeSet<String>,
+    pub target_devices: BTreeSet<String>,
+    pub created_at_unix: u64,
+}
+
+/// Outcome of computing an endpoint's effective policy during offline operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectivePolicyOutcome {
+    Active(PolicyRevision),
+    ExpiredFallbackToLocal { expired_version: u64 },
+    RevokedFallbackToLocal,
+    NoAssignedPolicy,
+}
+
+/// Endpoint telemetry or action event stored in the deduplicated timeline (C07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetEvent {
+    pub tenant_id: String,
+    pub device_id: String,
+    pub event_id: String,
+    pub seq: u64,
+    pub event_time_unix: u64,
+    pub received_time_unix: u64,
+    pub policy_version: Option<u64>,
+    pub action: String,
+    pub summary: String,
+}
+
+/// Result of ingesting an endpoint event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestOutcome {
+    Accepted,
+    DuplicateIgnored,
+}
+
+/// Query filter for investigation exports (C07).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvestigationQuery {
+    pub device_id: Option<String>,
+    pub policy_version: Option<u64>,
+    pub action: Option<String>,
+    pub from_event_time_unix: Option<u64>,
+    pub to_event_time_unix: Option<u64>,
+}
+
+/// Exported investigation bundle with deterministic integrity digest (C07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvestigationExport {
+    pub tenant_id: String,
+    pub exporter: String,
+    pub exported_at_unix: u64,
+    pub filters: InvestigationQuery,
+    pub event_count: usize,
+    pub events: Vec<FleetEvent>,
+    pub change_history: Vec<AuditEntry>,
+    pub digest_sha256: String,
+}
+
+/// Outcome of an audited management operation (C08).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditOutcome {
+    Allowed,
+    Denied,
+}
+
+/// Immutable management audit log entry (C05–C08).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub timestamp_unix: u64,
+    pub actor_id: String,
+    pub actor_tenant: String,
+    pub target_tenant: String,
+    pub action: String,
+    pub outcome: AuditOutcome,
+    pub detail: String,
+}
+
+/// Data retention configuration (C08).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPolicy {
+    pub event_ttl_secs: u64,
+}
+
+/// Serializable backup envelope with SHA-256 verification (C08).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetBackup {
+    pub schema: String,
+    pub created_at_unix: u64,
+    pub payload_sha256: String,
+    pub state_json: String,
+}
+
+/// Multi-tenant central management state machine covering C05, C06, C07, and C08.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FleetRegistry {
+    next_device_seq: u64,
+    next_audit_seq: u64,
+    devices: BTreeMap<(String, String), DeviceRecord>,
+    policies: BTreeMap<(String, u64), PolicyRevision>,
+    batches: BTreeMap<(String, String), RolloutBatch>,
+    acks: BTreeMap<(String, String, String), DevicePolicyAck>,
+    /// Deduplicated by `(tenant_id, device_id, event_id)`.
+    events: BTreeMap<(String, String, String), FleetEvent>,
+    audit_log: Vec<AuditEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FleetSnapshot {
+    next_device_seq: u64,
+    next_audit_seq: u64,
+    devices: Vec<DeviceRecord>,
+    policies: Vec<PolicyRevision>,
+    batches: Vec<RolloutBatch>,
+    acks: Vec<DevicePolicyAck>,
+    events: Vec<FleetEvent>,
+    audit_log: Vec<AuditEntry>,
+}
+
+impl FleetRegistry {
+    /// Create a fresh empty fleet registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn record_audit(
+        &mut self,
+        actor: &FleetActor,
+        target_tenant: &str,
+        action: &str,
+        outcome: AuditOutcome,
+        detail: String,
+        now_unix: u64,
+    ) {
+        self.next_audit_seq = self.next_audit_seq.saturating_add(1);
+        self.audit_log.push(AuditEntry {
+            seq: self.next_audit_seq,
+            timestamp_unix: now_unix,
+            actor_id: actor.actor_id.clone(),
+            actor_tenant: actor.tenant_id.clone(),
+            target_tenant: target_tenant.to_string(),
+            action: action.to_string(),
+            outcome,
+            detail,
+        });
+    }
+
+    fn authorize(
+        &mut self,
+        actor: &FleetActor,
+        target_tenant: &str,
+        perm: FleetPermission,
+        action: &str,
+        now_unix: u64,
+    ) -> Result<(), FleetError> {
+        if actor.tenant_id != target_tenant {
+            self.record_audit(
+                actor,
+                target_tenant,
+                action,
+                AuditOutcome::Denied,
+                format!("cross-tenant access denied for {}", actor.tenant_id),
+                now_unix,
+            );
+            return Err(FleetError::CrossTenantDenied {
+                actor_tenant: actor.tenant_id.clone(),
+                target_tenant: target_tenant.to_string(),
+            });
+        }
+        if !actor.role.allows(perm) {
+            self.record_audit(
+                actor,
+                target_tenant,
+                action,
+                AuditOutcome::Denied,
+                format!("role {:?} lacks {:?}", actor.role, perm),
+                now_unix,
+            );
+            return Err(FleetError::PermissionDenied {
+                actor_id: actor.actor_id.clone(),
+                role: actor.role,
+                permission: perm,
+            });
+        }
+        Ok(())
+    }
+
+    /// Enroll an endpoint under `tenant_id` and `group_id`. Every enrollment
+    /// (including reinstalls) issues a fresh unique `device_id` (C05).
+    pub fn enroll_device(
+        &mut self,
+        actor: &FleetActor,
+        tenant_id: &str,
+        group_id: &str,
+        hostname: &str,
+        now_unix: u64,
+    ) -> Result<DeviceRecord, FleetError> {
+        self.authorize(
+            actor,
+            tenant_id,
+            FleetPermission::ManageDevices,
+            "enroll_device",
+            now_unix,
+        )?;
+        self.next_device_seq = self.next_device_seq.saturating_add(1);
+        let device_id = format!("dev-{tenant_id}-{:06}", self.next_device_seq);
+        let rec = DeviceRecord {
+            tenant_id: tenant_id.to_string(),
+            device_id: device_id.clone(),
+            hostname: hostname.to_string(),
+            group_id: group_id.to_string(),
+            group_version: 1,
+            status: DeviceStatus::Active,
+            enrolled_at_unix: now_unix,
+            revoked_at_unix: None,
+            revocation_reason: None,
+            effective_policy_version: None,
+            target_policy_version: None,
+        };
+        self.devices
+            .insert((tenant_id.to_string(), device_id.clone()), rec.clone());
+        self.record_audit(
+            actor,
+            tenant_id,
+            "enroll_device",
+            AuditOutcome::Allowed,
+            format!("enrolled {device_id} in group {group_id}"),
+            now_unix,
+        );
+        Ok(rec)
+    }
+
+    /// Move an active device to another group, bumping `group_version` (C05).
+    pub fn reassign_group(
+        &mut self,
+        actor: &FleetActor,
+        tenant_id: &str,
+        device_id: &str,
+        new_group_id: &str,
+        now_unix: u64,
+    ) -> Result<DeviceRecord, FleetError> {
+        self.authorize(
+            actor,
+            tenant_id,
+            FleetPermission::ManageDevices,
+            "reassign_group",
+            now_unix,
+        )?;
+        let key = (tenant_id.to_string(), device_id.to_string());
+        let rec = self
+            .devices
+            .get_mut(&key)
+            .ok_or_else(|| FleetError::DeviceNotFound(device_id.to_string()))?;
+        if rec.status == DeviceStatus::Revoked {
+            return Err(FleetError::DeviceRevoked(device_id.to_string()));
+        }
+        rec.group_id = new_group_id.to_string();
+        rec.group_version = rec.group_version.saturating_add(1);
+        let updated = rec.clone();
+        self.record_audit(
+            actor,
+            tenant_id,
+            "reassign_group",
+            AuditOutcome::Allowed,
+            format!(
+                "moved {device_id} to {new_group_id} (group_version={})",
+                updated.group_version
+            ),
+            now_unix,
+        );
+        Ok(updated)
+    }
+
+    /// Revoke a device identity immediately so reconnects and new dispatches fail (C05).
+    pub fn revoke_device(
+        &mut self,
+        actor: &FleetActor,
+        tenant_id: &str,
+        device_id: &str,
+        reason: &str,
+        now_unix: u64,
+    ) -> Result<DeviceRecord, FleetError> {
+        self.authorize(
+            actor,
+            tenant_id,
+            FleetPermission::ManageDevices,
+            "revoke_device",
+            now_unix,
+        )?;
+        let key = (tenant_id.to_string(), device_id.to_string());
+        let rec = self
+            .devices
+            .get_mut(&key)
+            .ok_or_else(|| FleetError::DeviceNotFound(device_id.to_string()))?;
+        rec.status = DeviceStatus::Revoked;
+        rec.revoked_at_unix = Some(now_unix);
+        rec.revocation_reason = Some(reason.to_string());
+        let updated = rec.clone();
+        self.record_audit(
+            actor,
+            tenant_id,
+            "revoke_device",
+            AuditOutcome::Allowed,
+            format!("revoked {device_id}: {reason}"),
+            now_unix,
+        );
+        Ok(updated)
+    }
+
+    /// List devices belonging strictly to `tenant_id` (C05).
+    pub fn list_devices(
+        &mut self,
+        actor: &FleetActor,
+        tenant_id: &str,
+        now_unix: u64,
+    ) -> Result<Vec<DeviceRecord>, FleetError> {
+        self.authorize(actor, tenant_id, FleetPermission::ReadDevices, "list_devices", now_unix)?;
+        Ok(self
+            .devices
+            .iter()
+            .filter(|((t, _), _)| t == tenant_id)
+            .map(|(_, d)| d.clone())
+            .collect())
+    }
+
+    /// Verify device identity and revocation state on reconnect before accepting
+    /// queued events or issuing policy updates (C05/C06).
+    pub fn verify_reconnect(&self, tenant_id: &str, device_id: &str) -> Result<&DeviceRecord, FleetError> {
+        let rec = self
+            .devices
+            .get(&(tenant_id.to_string(), device_id.to_string()))
+            .ok_or_else(|| FleetError::DeviceNotFound(device_id.to_string()))?;
+        if rec.status == DeviceStatus::Revoked {
+            return Err(FleetError::DeviceRevoked(device_id.to_string()));
+        }
+        Ok(rec)
+    }
+
+    /// Publish an immutable structured policy revision (C06).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_policy_revision(
+        &mut self,
+        actor: &FleetActor,
+        tenant_id: &str,
+        version: u64,
+        target_group: &str,
+        expected_prev_version: Option<u64>,
+        rollback_version: Option<u64>,
+        expires_at_unix: u64,
+        policy: StructuredPolicy,
+        now_unix: u64,
+    ) -> Result<PolicyRevision, FleetError> {
+        self.authorize(
+            actor,
+            tenant_id,
+            FleetPermission::EditPolicy,
+            "create_policy_revision",
+            now_unix,
+        )?;
+        policy.validate()?;
+        if expires_at_unix <= now_unix {
+            return Err(FleetError::InvalidPolicy(
+                "expires_at_unix must be in the future".to_string(),
+            ));
+        }
+        let key = (tenant_id.to_string(), version);
+        if self.policies.contains_key(&key) {
+            return Err(FleetError::InvalidPolicy(format!(
+                "policy version {version} already exists (revisions are immutable)"
+            )));
+        }
+        let rev = PolicyRevision {
+            tenant_id: tenant_id.to_string(),
+            version,
+            target_group: target_group.to_string(),
+            expected_prev_version,
+            rollback_version,
+            expires_at_unix,
+            created_by: actor.actor_id.clone(),
+            created_at_unix: now_unix,
+            policy,
+        };
+        self.policies.insert(key, rev.clone());
+        self.record_audit(
+            actor,
+            tenant_id,
+            "create_policy_revision",
+            AuditOutcome::Allowed,
+            format!("published policy v{version} for group {target_group}"),
+            now_unix,
+        );
+        Ok(rev)
+    }
+
+    /// Start a canary rollout batch for an existing policy revision (C06).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_canary_rollout(
+        &mut self,
+        actor: &FleetActor,
+        tenant_id: &str,
+        batch_id: &str,
+        policy_version: u64,
+        canary_devices: &[String],
+        max_failure_ratio_bps: u32,
+        now_unix: u64,
+    ) -> Result<RolloutBatch, FleetError> {
+        self.authorize(
+            actor,
+            tenant_id,
+            FleetPermission::ApproveRollout,
+            "start_canary_rollout",
+            now_unix,
+        )?;
+        let rev = self
+            .policies
+            .get(&(tenant_id.to_string(), policy_version))
+            .cloned()
+            .ok_or(FleetError::PolicyNotFound(policy_version))?;
+        let mut canary_set = BTreeSet::new();
+        for dev_id in canary_devices {
+            let dev = self.verify_reconnect(tenant_id, dev_id)?;
+            if dev.group_id == rev.target_group {
+                canary_set.insert(dev_id.clone());
+            }
+        }
+        for dev_id in &canary_set {
+            if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), dev_id.clone())) {
+                dev.target_policy_version = Some(policy_version);
+            }
+            self.acks.insert(
+                (tenant_id.to_string(), batch_id.to_string(), dev_id.clone()),
+                DevicePolicyAck {
+                    tenant_id: tenant_id.to_string(),
+                    device_id: dev_id.clone(),
+                    batch_id: batch_id.to_string(),
+                    policy_version,
+                    seq: 1,
+                    state: AckState::Dispatched,
+                    updated_at_unix: now_unix,
+                    detail: None,
+                },
+            );
+        }
+        let batch = RolloutBatch {
+            batch_id: batch_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            target_group: rev.target_group,
+            policy_version,
+            rollback_version: rev.rollback_version,
+            stage: RolloutStage::Canary,
+            max_failure_ratio_bps,
+            canary_devices: canary_set.clone(),
+            target_devices: canary_set,
+            created_at_unix: now_unix,
+        };
+        self.batches
+            .insert((tenant_id.to_string(), batch_id.to_string()), batch.clone());
+        self.record_audit(
+            actor,
+            tenant_id,
+            "start_canary_rollout",
+            AuditOutcome::Allowed,
+            format!("started canary batch {batch_id} for policy v{policy_version}"),
+            now_unix,
+        );
+        Ok(batch)
+    }
+
+    /// Expand a healthy canary batch to all active devices in the target group (C06).
+    pub fn expand_rollout(
+        &mut self,
+        actor: &FleetActor,
+        tenant_id: &str,
+        batch_id: &str,
+        now_unix: u64,
+    ) -> Result<RolloutBatch, FleetError> {
+        self.authorize(
+            actor,
+            tenant_id,
+            FleetPermission::ApproveRollout,
+            "expand_rollout",
+            now_unix,
+        )?;
+        let key = (tenant_id.to_string(), batch_id.to_string());
+        let batch = self
+            .batches
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| FleetError::BatchNotFound(batch_id.to_string()))?;
+        if batch.stage == RolloutStage::PausedOnFailureThreshold {
+            return Err(FleetError::InvalidPolicy(
+                "cannot expand a rollout paused on failure threshold".to_string(),
+            ));
+        }
+        let target_group = batch.target_group.as_str();
+        let group_devices: Vec<String> = self
+            .devices
+            .iter()
+            .filter(|((t, _), d)| t == tenant_id && d.group_id == target_group && d.status == DeviceStatus::Active)
+            .map(|((_, id), _)| id.clone())
+            .collect();
+
+        let mut updated_batch = batch;
+        for dev_id in group_devices {
+            if updated_batch.target_devices.insert(dev_id.clone()) {
+                if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), dev_id.clone())) {
+                    dev.target_policy_version = Some(updated_batch.policy_version);
+                }
+                self.acks.insert(
+                    (tenant_id.to_string(), batch_id.to_string(), dev_id.clone()),
+                    DevicePolicyAck {
+                        tenant_id: tenant_id.to_string(),
+                        device_id: dev_id,
+                        batch_id: batch_id.to_string(),
+                        policy_version: updated_batch.policy_version,
+                        seq: 1,
+                        state: AckState::Dispatched,
+                        updated_at_unix: now_unix,
+                        detail: None,
+                    },
+                );
+            }
+        }
+        updated_batch.stage = RolloutStage::Expanded;
+        self.batches.insert(key, updated_batch.clone());
+        self.record_audit(
+            actor,
+            tenant_id,
+            "expand_rollout",
+            AuditOutcome::Allowed,
+            format!(
+                "expanded batch {batch_id} to {} active devices",
+                updated_batch.target_devices.len()
+            ),
+            now_unix,
+        );
+        Ok(updated_batch)
+    }
+
+    /// Record a per-device policy acknowledgement. Stale versions or stale
+    /// sequence numbers are ignored so old receipts never overwrite newer state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_device_ack(
+        &mut self,
+        tenant_id: &str,
+        device_id: &str,
+        batch_id: &str,
+        policy_version: u64,
+        seq: u64,
+        state: AckState,
+        detail: Option<String>,
+        now_unix: u64,
+    ) -> Result<bool, FleetError> {
+        let _ = self.verify_reconnect(tenant_id, device_id)?;
+        let batch_key = (tenant_id.to_string(), batch_id.to_string());
+        if !self.batches.contains_key(&batch_key) {
+            return Err(FleetError::BatchNotFound(batch_id.to_string()));
+        }
+        let ack_key = (tenant_id.to_string(), batch_id.to_string(), device_id.to_string());
+        if let Some(existing) = self.acks.get(&ack_key)
+            && (policy_version < existing.policy_version
+                || (policy_version == existing.policy_version && seq <= existing.seq))
+        {
+            return Ok(false);
+        }
+
+        if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), device_id.to_string())) {
+            if let Some(eff) = dev.effective_policy_version
+                && policy_version < eff
+                && state != AckState::RolledBack
+            {
+                return Ok(false);
+            }
+            if state == AckState::Applied || state == AckState::RolledBack {
+                dev.effective_policy_version = Some(policy_version);
+            }
+        }
+
+        self.acks.insert(
+            ack_key,
+            DevicePolicyAck {
+                tenant_id: tenant_id.to_string(),
+                device_id: device_id.to_string(),
+                batch_id: batch_id.to_string(),
+                policy_version,
+                seq,
+                state,
+                updated_at_unix: now_unix,
+                detail,
+            },
+        );
+
+        // Evaluate auto-pause failure threshold on this batch.
+        if let Some(batch) = self.batches.get_mut(&batch_key) {
+            let total = batch.target_devices.len();
+            let failures = batch
+                .target_devices
+                .iter()
+                .filter(|dev_id| {
+                    self.acks
+                        .get(&(tenant_id.to_string(), batch_id.to_string(), (*dev_id).clone()))
+                        .is_some_and(|a| matches!(a.state, AckState::Refused | AckState::TimedOut))
+                })
+                .count();
+            if let Some(ratio_bps) = failures.saturating_mul(10_000).checked_div(total) {
+                if ratio_bps > usize::try_from(batch.max_failure_ratio_bps).unwrap_or(usize::MAX) {
+                    batch.stage = RolloutStage::PausedOnFailureThreshold;
+                } else {
+                    let all_applied = batch.target_devices.iter().all(|dev_id| {
+                        self.acks
+                            .get(&(tenant_id.to_string(), batch_id.to_string(), (*dev_id).clone()))
+                            .is_some_and(|a| a.state == AckState::Applied)
+                    });
+                    if all_applied && batch.stage == RolloutStage::Expanded {
+                        batch.stage = RolloutStage::Completed;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Roll back a rollout batch to its declared rollback policy version (C06).
+    pub fn rollback_batch(
+        &mut self,
+        actor: &FleetActor,
+        tenant_id: &str,
+        batch_id: &str,
+        now_unix: u64,
+    ) -> Result<RolloutBatch, FleetError> {
+        self.authorize(
+            actor,
+            tenant_id,
+            FleetPermission::ApproveRollout,
+            "rollback_batch",
+            now_unix,
+        )?;
+        let key = (tenant_id.to_string(), batch_id.to_string());
+        let batch = self
+            .batches
+            .get_mut(&key)
+            .ok_or_else(|| FleetError::BatchNotFound(batch_id.to_string()))?;
+        let rollback_ver = batch
+            .rollback_version
+            .ok_or_else(|| FleetError::InvalidPolicy(format!("batch {batch_id} has no rollback_version")))?;
+        batch.stage = RolloutStage::RolledBack;
+        let targets: Vec<String> = batch.target_devices.iter().cloned().collect();
+        let updated = batch.clone();
+        for dev_id in targets {
+            if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), dev_id.clone())) {
+                dev.target_policy_version = Some(rollback_ver);
+                dev.effective_policy_version = Some(rollback_ver);
+            }
+            let ack_key = (tenant_id.to_string(), batch_id.to_string(), dev_id.clone());
+            let next_seq = self.acks.get(&ack_key).map_or(1, |a| a.seq.saturating_add(1));
+            self.acks.insert(
+                ack_key,
+                DevicePolicyAck {
+                    tenant_id: tenant_id.to_string(),
+                    device_id: dev_id,
+                    batch_id: batch_id.to_string(),
+                    policy_version: rollback_ver,
+                    seq: next_seq,
+                    state: AckState::RolledBack,
+                    updated_at_unix: now_unix,
+                    detail: Some("rolled back by operator".to_string()),
+                },
+            );
+        }
+        self.record_audit(
+            actor,
+            tenant_id,
+            "rollback_batch",
+            AuditOutcome::Allowed,
+            format!("rolled back batch {batch_id} to policy v{rollback_ver}"),
+            now_unix,
+        );
+        Ok(updated)
+    }
+
+    /// Evaluate the active policy for an endpoint while offline, enforcing
+    /// revocation and policy expiration (C06).
+    #[must_use]
+    pub fn effective_policy_for_device(
+        &self,
+        tenant_id: &str,
+        device_id: &str,
+        now_unix: u64,
+    ) -> EffectivePolicyOutcome {
+        let Some(dev) = self.devices.get(&(tenant_id.to_string(), device_id.to_string())) else {
+            return EffectivePolicyOutcome::NoAssignedPolicy;
+        };
+        if dev.status == DeviceStatus::Revoked {
+            return EffectivePolicyOutcome::RevokedFallbackToLocal;
+        }
+        let Some(ver) = dev.effective_policy_version else {
+            return EffectivePolicyOutcome::NoAssignedPolicy;
+        };
+        let Some(rev) = self.policies.get(&(tenant_id.to_string(), ver)) else {
+            return EffectivePolicyOutcome::NoAssignedPolicy;
+        };
+        if now_unix >= rev.expires_at_unix {
+            return EffectivePolicyOutcome::ExpiredFallbackToLocal { expired_version: ver };
+        }
+        EffectivePolicyOutcome::Active(rev.clone())
+    }
+
+    /// Ingest an endpoint event with deduplication by `(tenant_id, device_id, event_id)` (C07).
+    pub fn ingest_event(&mut self, event: FleetEvent) -> Result<IngestOutcome, FleetError> {
+        let _ = self.verify_reconnect(&event.tenant_id, &event.device_id)?;
+        let key = (event.tenant_id.clone(), event.device_id.clone(), event.event_id.clone());
+        if self.events.contains_key(&key) {
+            return Ok(IngestOutcome::DuplicateIgnored);
+        }
+        self.events.insert(key, event);
+        Ok(IngestOutcome::Accepted)
+    }
+
+    /// Query deduplicated events and export a verifiable investigation bundle (C07).
+    pub fn export_investigation(
+        &mut self,
+        actor: &FleetActor,
+        tenant_id: &str,
+        query: &InvestigationQuery,
+        now_unix: u64,
+    ) -> Result<InvestigationExport, FleetError> {
+        self.authorize(
+            actor,
+            tenant_id,
+            FleetPermission::ExportInvestigation,
+            "export_investigation",
+            now_unix,
+        )?;
+        let mut events: Vec<FleetEvent> = self
+            .events
+            .iter()
+            .filter(|((t, _, _), ev)| {
+                if t != tenant_id {
+                    return false;
+                }
+                if let Some(ref dev) = query.device_id
+                    && ev.device_id != *dev
+                {
+                    return false;
+                }
+                if let Some(pv) = query.policy_version
+                    && ev.policy_version != Some(pv)
+                {
+                    return false;
+                }
+                if let Some(ref act) = query.action
+                    && ev.action != *act
+                {
+                    return false;
+                }
+                if let Some(from) = query.from_event_time_unix
+                    && ev.event_time_unix < from
+                {
+                    return false;
+                }
+                if let Some(to) = query.to_event_time_unix
+                    && ev.event_time_unix > to
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|(_, ev)| ev.clone())
+            .collect();
+        events.sort_by_key(|e| (e.event_time_unix, e.received_time_unix, e.seq, e.event_id.clone()));
+
+        let change_history: Vec<AuditEntry> = self
+            .audit_log
+            .iter()
+            .filter(|a| a.target_tenant == tenant_id)
+            .cloned()
+            .collect();
+
+        let digest_input = serde_json::to_vec(&(&events, &change_history, query)).unwrap_or_default();
+        let digest_sha256 = sha256_hex(&digest_input);
+
+        self.record_audit(
+            actor,
+            tenant_id,
+            "export_investigation",
+            AuditOutcome::Allowed,
+            format!("exported {} events (digest={digest_sha256})", events.len()),
+            now_unix,
+        );
+
+        Ok(InvestigationExport {
+            tenant_id: tenant_id.to_string(),
+            exporter: actor.actor_id.clone(),
+            exported_at_unix: now_unix,
+            filters: query.clone(),
+            event_count: events.len(),
+            events,
+            change_history,
+            digest_sha256,
+        })
+    }
+
+    /// Enforce event retention TTL for one tenant (C08).
+    pub fn apply_retention(
+        &mut self,
+        actor: &FleetActor,
+        tenant_id: &str,
+        policy: RetentionPolicy,
+        now_unix: u64,
+    ) -> Result<usize, FleetError> {
+        self.authorize(
+            actor,
+            tenant_id,
+            FleetPermission::ManageRetentionAndBackup,
+            "apply_retention",
+            now_unix,
+        )?;
+        let cutoff = now_unix.saturating_sub(policy.event_ttl_secs);
+        let before = self.events.len();
+        self.events
+            .retain(|(t, _, _), ev| t != tenant_id || ev.received_time_unix >= cutoff);
+        let removed = before.saturating_sub(self.events.len());
+        self.record_audit(
+            actor,
+            tenant_id,
+            "apply_retention",
+            AuditOutcome::Allowed,
+            format!("pruned {removed} expired events older than {cutoff}"),
+            now_unix,
+        );
+        Ok(removed)
+    }
+
+    /// Export a full SHA-256-verified backup of the fleet registry (C08).
+    pub fn export_backup(
+        &mut self,
+        actor: &FleetActor,
+        tenant_id: &str,
+        now_unix: u64,
+    ) -> Result<FleetBackup, FleetError> {
+        self.authorize(
+            actor,
+            tenant_id,
+            FleetPermission::ManageRetentionAndBackup,
+            "export_backup",
+            now_unix,
+        )?;
+        let snapshot = FleetSnapshot {
+            next_device_seq: self.next_device_seq,
+            next_audit_seq: self.next_audit_seq,
+            devices: self.devices.values().cloned().collect(),
+            policies: self.policies.values().cloned().collect(),
+            batches: self.batches.values().cloned().collect(),
+            acks: self.acks.values().cloned().collect(),
+            events: self.events.values().cloned().collect(),
+            audit_log: self.audit_log.clone(),
+        };
+        let state_json = serde_json::to_string(&snapshot).map_err(|e| FleetError::BackupCorrupted(e.to_string()))?;
+        let payload_sha256 = sha256_hex(state_json.as_bytes());
+        Ok(FleetBackup {
+            schema: "sd.fleet-backup/1".to_string(),
+            created_at_unix: now_unix,
+            payload_sha256,
+            state_json,
+        })
+    }
+
+    /// Restore a [`FleetRegistry`] from a [`FleetBackup`], failing closed on any
+    /// digest mismatch or schema error (C08).
+    pub fn restore_backup(backup: &FleetBackup) -> Result<Self, FleetError> {
+        if backup.schema != "sd.fleet-backup/1" {
+            return Err(FleetError::BackupCorrupted(format!(
+                "unsupported schema: {}",
+                backup.schema
+            )));
+        }
+        let actual = sha256_hex(backup.state_json.as_bytes());
+        if actual != backup.payload_sha256 {
+            return Err(FleetError::BackupCorrupted(format!(
+                "sha256 mismatch (expected {}, got {actual})",
+                backup.payload_sha256
+            )));
+        }
+        let snapshot: FleetSnapshot =
+            serde_json::from_str(&backup.state_json).map_err(|e| FleetError::BackupCorrupted(e.to_string()))?;
+        let mut reg = Self {
+            next_device_seq: snapshot.next_device_seq,
+            next_audit_seq: snapshot.next_audit_seq,
+            devices: BTreeMap::new(),
+            policies: BTreeMap::new(),
+            batches: BTreeMap::new(),
+            acks: BTreeMap::new(),
+            events: BTreeMap::new(),
+            audit_log: snapshot.audit_log,
+        };
+        for d in snapshot.devices {
+            reg.devices.insert((d.tenant_id.clone(), d.device_id.clone()), d);
+        }
+        for p in snapshot.policies {
+            reg.policies.insert((p.tenant_id.clone(), p.version), p);
+        }
+        for b in snapshot.batches {
+            reg.batches.insert((b.tenant_id.clone(), b.batch_id.clone()), b);
+        }
+        for a in snapshot.acks {
+            reg.acks
+                .insert((a.tenant_id.clone(), a.batch_id.clone(), a.device_id.clone()), a);
+        }
+        for e in snapshot.events {
+            reg.events
+                .insert((e.tenant_id.clone(), e.device_id.clone(), e.event_id.clone()), e);
+        }
+        Ok(reg)
+    }
+
+    /// Read-only view of a rollout batch for inspection.
+    #[must_use]
+    pub fn batch(&self, tenant_id: &str, batch_id: &str) -> Option<&RolloutBatch> {
+        self.batches.get(&(tenant_id.to_string(), batch_id.to_string()))
+    }
+
+    /// Read-only view of all recorded audit entries.
+    #[must_use]
+    pub fn audit_log(&self) -> &[AuditEntry] {
+        &self.audit_log
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn admin(tenant: &str) -> FleetActor {
+        FleetActor {
+            actor_id: format!("admin-{tenant}"),
+            tenant_id: tenant.to_string(),
+            role: FleetRole::TenantAdmin,
+        }
+    }
+
+    fn sample_policy(max_bytes: u64) -> StructuredPolicy {
+        StructuredPolicy {
+            max_file_size_bytes: max_bytes,
+            heuristic_threshold: 60,
+            observe_only: false,
+            allowed_actions: vec!["quarantine".to_string(), "alert".to_string()],
+        }
+    }
+
+    #[test]
+    fn c05_enrollment_revocation_reinstall_and_cross_tenant_isolation() {
+        let mut reg = FleetRegistry::new();
+        assert_eq!(FleetConnectionMode::default(), FleetConnectionMode::LocalAutonomous);
+
+        let a_admin = admin("tenant-a");
+        let b_admin = admin("tenant-b");
+
+        let d1 = reg
+            .enroll_device(&a_admin, "tenant-a", "prod", "host-1", 100)
+            .expect("enroll d1");
+        let d1_reinstall = reg
+            .enroll_device(&a_admin, "tenant-a", "prod", "host-1", 101)
+            .expect("reinstall gets new device id");
+        assert_ne!(d1.device_id, d1_reinstall.device_id);
+
+        let moved = reg
+            .reassign_group(&a_admin, "tenant-a", &d1.device_id, "canary", 102)
+            .expect("reassign group");
+        assert_eq!(moved.group_version, 2);
+
+        // Cross-tenant read and write must both fail and leave an audit trail.
+        let cross_list = reg.list_devices(&b_admin, "tenant-a", 103);
+        assert!(matches!(cross_list, Err(FleetError::CrossTenantDenied { .. })));
+        let cross_revoke = reg.revoke_device(&b_admin, "tenant-a", &d1.device_id, "nope", 104);
+        assert!(matches!(cross_revoke, Err(FleetError::CrossTenantDenied { .. })));
+        assert!(
+            reg.audit_log()
+                .iter()
+                .filter(|a| a.outcome == AuditOutcome::Denied)
+                .count()
+                >= 2
+        );
+
+        // Revocation immediately blocks reconnect.
+        reg.revoke_device(&a_admin, "tenant-a", &d1.device_id, "retired", 105)
+            .expect("revoke");
+        assert!(matches!(
+            reg.verify_reconnect("tenant-a", &d1.device_id),
+            Err(FleetError::DeviceRevoked(_))
+        ));
+    }
+
+    #[test]
+    fn c06_canary_rollout_stale_ack_rejection_offline_expiry_and_rollback() {
+        let mut reg = FleetRegistry::new();
+        let a_admin = admin("tenant-a");
+        let d1 = reg.enroll_device(&a_admin, "tenant-a", "srv", "h1", 10).expect("d1");
+        let d2 = reg.enroll_device(&a_admin, "tenant-a", "srv", "h2", 10).expect("d2");
+
+        reg.create_policy_revision(
+            &a_admin,
+            "tenant-a",
+            1,
+            "srv",
+            None,
+            None,
+            1000,
+            sample_policy(1024),
+            20,
+        )
+        .expect("v1");
+        reg.create_policy_revision(
+            &a_admin,
+            "tenant-a",
+            2,
+            "srv",
+            Some(1),
+            Some(1),
+            500,
+            sample_policy(2048),
+            30,
+        )
+        .expect("v2");
+
+        // Start canary on d1 with 20% failure threshold.
+        reg.start_canary_rollout(
+            &a_admin,
+            "tenant-a",
+            "b1",
+            2,
+            std::slice::from_ref(&d1.device_id),
+            2000,
+            35,
+        )
+        .expect("canary");
+        assert!(
+            reg.record_device_ack("tenant-a", &d1.device_id, "b1", 2, 2, AckState::Applied, None, 36)
+                .expect("apply")
+        );
+
+        // Stale ack (lower seq or lower version) must be rejected without overwriting state.
+        assert!(
+            !reg.record_device_ack("tenant-a", &d1.device_id, "b1", 2, 1, AckState::Refused, None, 37)
+                .expect("stale seq ignored")
+        );
+        assert!(
+            !reg.record_device_ack("tenant-a", &d1.device_id, "b1", 1, 99, AckState::Applied, None, 38)
+                .expect("stale version ignored")
+        );
+
+        // Offline active before expiry, falls back to local after expiry.
+        assert!(matches!(
+            reg.effective_policy_for_device("tenant-a", &d1.device_id, 400),
+            EffectivePolicyOutcome::Active(rev) if rev.version == 2
+        ));
+        assert_eq!(
+            reg.effective_policy_for_device("tenant-a", &d1.device_id, 500),
+            EffectivePolicyOutcome::ExpiredFallbackToLocal { expired_version: 2 }
+        );
+
+        // Expand to d2; d2 refuses -> 50% failure > 20% threshold -> auto-pause.
+        reg.expand_rollout(&a_admin, "tenant-a", "b1", 40).expect("expand");
+        reg.record_device_ack(
+            "tenant-a",
+            &d2.device_id,
+            "b1",
+            2,
+            2,
+            AckState::Refused,
+            Some("unsupported".to_string()),
+            41,
+        )
+        .expect("refuse");
+        assert_eq!(
+            reg.batch("tenant-a", "b1").expect("batch").stage,
+            RolloutStage::PausedOnFailureThreshold
+        );
+
+        // Rollback restores v1 across targets.
+        let rolled = reg.rollback_batch(&a_admin, "tenant-a", "b1", 42).expect("rollback");
+        assert_eq!(rolled.stage, RolloutStage::RolledBack);
+        assert!(matches!(
+            reg.effective_policy_for_device("tenant-a", &d1.device_id, 45),
+            EffectivePolicyOutcome::Active(rev) if rev.version == 1
+        ));
+    }
+
+    #[test]
+    fn c07_and_c08_100_endpoint_pilot_rbac_dedup_retention_and_backup_restore() {
+        let mut reg = FleetRegistry::new();
+        let a_admin = admin("tenant-a");
+        let b_admin = admin("tenant-b");
+        let a_viewer = FleetActor {
+            actor_id: "viewer-a".to_string(),
+            tenant_id: "tenant-a".to_string(),
+            role: FleetRole::Viewer,
+        };
+        let a_auditor = FleetActor {
+            actor_id: "auditor-a".to_string(),
+            tenant_id: "tenant-a".to_string(),
+            role: FleetRole::Auditor,
+        };
+
+        // Viewer cannot edit policy or enroll devices.
+        assert!(matches!(
+            reg.enroll_device(&a_viewer, "tenant-a", "g1", "denied", 1),
+            Err(FleetError::PermissionDenied { .. })
+        ));
+
+        // Enroll 100 endpoints across 2 tenants (80 in tenant-a, 20 in tenant-b).
+        let mut tenant_a_ids = Vec::new();
+        for i in 0..80 {
+            let dev = reg
+                .enroll_device(&a_admin, "tenant-a", "fleet-prod", &format!("a-node-{i:03}"), 100)
+                .expect("enroll a");
+            tenant_a_ids.push(dev.device_id);
+        }
+        for i in 0..20 {
+            reg.enroll_device(&b_admin, "tenant-b", "fleet-prod", &format!("b-node-{i:03}"), 100)
+                .expect("enroll b");
+        }
+        assert_eq!(reg.list_devices(&a_viewer, "tenant-a", 101).expect("list a").len(), 80);
+        assert_eq!(reg.list_devices(&b_admin, "tenant-b", 101).expect("list b").len(), 20);
+
+        // Canary rollout to 5 devices, then expand to all 80 in tenant-a.
+        reg.create_policy_revision(
+            &a_admin,
+            "tenant-a",
+            10,
+            "fleet-prod",
+            None,
+            None,
+            10_000,
+            sample_policy(4096),
+            110,
+        )
+        .expect("v10");
+        let canary = &tenant_a_ids[0..5];
+        reg.start_canary_rollout(&a_admin, "tenant-a", "pilot-10", 10, canary, 500, 120)
+            .expect("canary");
+        for id in canary {
+            reg.record_device_ack("tenant-a", id, "pilot-10", 10, 2, AckState::Applied, None, 125)
+                .expect("canary ack");
+        }
+        let expanded = reg
+            .expand_rollout(&a_admin, "tenant-a", "pilot-10", 130)
+            .expect("expand");
+        assert_eq!(expanded.target_devices.len(), 80);
+        for id in &tenant_a_ids[5..] {
+            reg.record_device_ack("tenant-a", id, "pilot-10", 10, 2, AckState::Applied, None, 135)
+                .expect("expanded ack");
+        }
+        assert_eq!(
+            reg.batch("tenant-a", "pilot-10").expect("batch").stage,
+            RolloutStage::Completed
+        );
+
+        // Ingest events including late arrival and duplicate replay.
+        let ev1 = FleetEvent {
+            tenant_id: "tenant-a".to_string(),
+            device_id: tenant_a_ids[0].clone(),
+            event_id: "ev-001".to_string(),
+            seq: 1,
+            event_time_unix: 140,
+            received_time_unix: 160,
+            policy_version: Some(10),
+            action: "quarantine".to_string(),
+            summary: "quarantined eicar".to_string(),
+        };
+        assert_eq!(reg.ingest_event(ev1.clone()).expect("ingest"), IngestOutcome::Accepted);
+        assert_eq!(reg.ingest_event(ev1).expect("dup"), IngestOutcome::DuplicateIgnored);
+
+        let old_ev = FleetEvent {
+            tenant_id: "tenant-a".to_string(),
+            device_id: tenant_a_ids[1].clone(),
+            event_id: "ev-old".to_string(),
+            seq: 1,
+            event_time_unix: 10,
+            received_time_unix: 15,
+            policy_version: Some(10),
+            action: "alert".to_string(),
+            summary: "expired event".to_string(),
+        };
+        assert_eq!(reg.ingest_event(old_ev).expect("old"), IngestOutcome::Accepted);
+
+        // Investigation export by Auditor succeeds with non-empty digest.
+        let export = reg
+            .export_investigation(
+                &a_auditor,
+                "tenant-a",
+                &InvestigationQuery {
+                    action: Some("quarantine".to_string()),
+                    ..InvestigationQuery::default()
+                },
+                170,
+            )
+            .expect("export");
+        assert_eq!(export.event_count, 1);
+        assert_eq!(export.events[0].event_time_unix, 140);
+        assert_eq!(export.events[0].received_time_unix, 160);
+        assert_eq!(export.digest_sha256.len(), 64);
+
+        // Retention prunes ev-old (received=15) while preserving ev-001 (received=160).
+        let pruned = reg
+            .apply_retention(&a_admin, "tenant-a", RetentionPolicy { event_ttl_secs: 100 }, 200)
+            .expect("retention");
+        assert_eq!(pruned, 1);
+
+        // Backup, corrupted-backup negative control, and clean restore.
+        let backup = reg.export_backup(&a_admin, "tenant-a", 210).expect("backup");
+        let mut corrupted = backup.clone();
+        corrupted.state_json.push(' ');
+        assert!(matches!(
+            FleetRegistry::restore_backup(&corrupted),
+            Err(FleetError::BackupCorrupted(_))
+        ));
+
+        let restored = FleetRegistry::restore_backup(&backup).expect("restore");
+        assert_eq!(restored, reg);
+    }
+}
