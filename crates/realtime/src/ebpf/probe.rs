@@ -352,7 +352,15 @@ fn fanotify_init_ok(flags: u32) -> bool {
 }
 
 fn vmlinux_has_func(btf: &libbpf_rs::Btf<'_>, name: &str) -> bool {
-    btf.type_by_name::<libbpf_rs::btf::types::Func<'_>>(name).is_some()
+    if btf.type_by_name::<libbpf_rs::btf::types::Func<'_>>(name).is_some() {
+        return true;
+    }
+    // `libbpf_rs::Btf::type_by_name` calls `btf__find_by_name` without a kind
+    // filter, so a struct with the same name (such as `struct bpf_iter_task_vma`
+    // alongside `FUNC bpf_iter_task_vma` on Linux 6.7+) shadows the function.
+    let target = std::ffi::OsStr::new(name);
+    btf.type_by_kind::<libbpf_rs::btf::types::Func<'_>>()
+        .any(|f| f.name() == Some(target))
 }
 
 /// Whether the running kernel's BTF has `name` as a function (selects
