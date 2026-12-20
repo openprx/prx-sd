@@ -467,7 +467,7 @@ enum Commands {
         ])]
         paths: Vec<PathBuf>,
         /// Interval in hours between automatic signature updates.
-        #[arg(long, default_value = "4")]
+        #[arg(long, default_value = "4", value_parser = clap::value_parser!(u32).range(1..=8760))]
         update_hours: u32,
         /// Enable eBPF-based runtime behaviour monitoring (Linux only).
         #[arg(long)]

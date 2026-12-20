@@ -96,6 +96,19 @@ fn warn_hash_db(engine: &ScanEngine, at_start: bool) {
     }
 }
 
+/// Validate `--update-hours` before starting the daemon (B-14 / U2): zero is
+/// rejected up front (preventing a background `tokio::time::interval(0)` panic)
+/// and positive values are checked against overflow.
+pub fn validate_update_hours(hours: u32) -> Result<std::time::Duration> {
+    if hours == 0 || hours > 8760 {
+        anyhow::bail!("--update-hours must be between 1 and 8760 (got {hours})");
+    }
+    let secs = u64::from(hours)
+        .checked_mul(3600)
+        .context("--update-hours overflowed seconds")?;
+    Ok(std::time::Duration::from_secs(secs))
+}
+
 /// Auto-quarantine step of the daemon and of the fanotify monitor.
 ///
 /// With `--block` in the fanotify monitor (P010 L1): quarantine `path` when the
@@ -490,6 +503,9 @@ pub async fn run(
     #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
     let _ = &ebpf_policy;
 
+    // Validate scheduling parameters before opening state or writing PID files (B-14 / U2).
+    let update_interval = validate_update_hours(update_interval_hours)?;
+
     // One trust decision for the whole run (P008 batch 2 design 5.5, audit
     // M1): the PID file, the engine, the vault, the updates and the
     // auto-quarantine all use the directory it judged.
@@ -602,7 +618,6 @@ pub async fn run(
 
     // 4. Spawn signature update task.
     let update_trust = Arc::clone(&trust);
-    let update_interval = std::time::Duration::from_secs(u64::from(update_interval_hours) * 3600);
     let (update_tx, mut update_rx) = tokio::sync::mpsc::channel::<bool>(1);
 
     tokio::spawn(async move {

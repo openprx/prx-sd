@@ -24,6 +24,7 @@
 pub mod adblock_filter;
 #[cfg(unix)]
 pub mod blockstack;
+pub mod capabilities;
 #[cfg(unix)]
 pub mod cgroup;
 pub mod coverage;

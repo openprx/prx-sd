@@ -3446,3 +3446,55 @@ fn report_accepts_json_object_and_direct_html_never_counts_oversized_as_clean() 
     );
     assert!(arr_body.contains("<td class=\"skipped\">Skipped</td>"), "{arr_body}");
 }
+
+#[test]
+fn daemon_update_hours_zero_is_rejected_with_exit_2_before_start() {
+    let data_dir = setup_data_dir();
+    let out = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "daemon",
+            "--update-hours",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "B-14: --update-hours 0 must exit 2 before daemon start: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !data_dir.path().join("prx-sd.pid").exists(),
+        "daemon must not write PID file when --update-hours 0 is rejected"
+    );
+}
+
+#[test]
+fn monitor_explicit_block_refuses_notify_fallback() {
+    let data_dir = setup_data_dir();
+    let watch = tempfile::tempdir().unwrap();
+    let out = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "monitor",
+            "--backend",
+            "notify",
+            "--block",
+            watch.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "R2: --block on notify backend must be refused, not silently downgraded"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("fanotify") && stderr.contains("refusing"),
+        "expected explicit refusal message: {stderr}"
+    );
+}

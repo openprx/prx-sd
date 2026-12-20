@@ -949,11 +949,12 @@ pub async fn run(
         }
     }
 
-    // Warn when block mode falls through to notify (best-effort only).
+    // Explicit `--block` requires an execution-authorizing backend (`fanotify`).
+    // Refuse instead of silently falling back to `notify` (R2).
     if block_mode {
-        tracing::warn!(
-            "--block in notify backend is best-effort (post-hoc deletion). \
-             True pre-execution blocking requires fanotify or eBPF."
+        anyhow::bail!(
+            "blocking mode (--block) requires Linux fanotify with CAP_SYS_ADMIN; \
+             refusing to silently fall back to the notify watcher"
         );
     }
 
