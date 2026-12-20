@@ -284,7 +284,7 @@ impl ScanEngine {
         F: Fn(&Path) + Sync,
     {
         enum SlotItem {
-            Result(ScanResult),
+            Result(Box<ScanResult>),
             Error(FileScanError),
             Skipped(Option<SkipReason>),
         }
@@ -306,7 +306,7 @@ impl ScanEngine {
                 on_step(file.path);
                 let item = match file.outcome {
                     Ok(result) if result.skipped.is_some() => SlotItem::Skipped(result.skipped),
-                    Ok(result) => SlotItem::Result(result),
+                    Ok(result) => SlotItem::Result(Box::new(result)),
                     Err(err) => SlotItem::Error(FileScanError::new(
                         file.path.to_path_buf(),
                         format!("{err:#}"),
@@ -332,7 +332,7 @@ impl ScanEngine {
             .filter_map(OnceLock::into_inner)
         {
             match item {
-                SlotItem::Result(r) => summary.results.push(r),
+                SlotItem::Result(r) => summary.results.push(*r),
                 SlotItem::Error(e) => summary.file_errors.push(e),
                 SlotItem::Skipped(reason) => summary.count_skip(reason.as_ref()),
             }

@@ -9,7 +9,7 @@ use crate::id::{Authority, EngineId};
 use crate::object::ObjectIdentity;
 use crate::outcome::{EngineRun, RunStatus};
 use crate::result::{
-    ChildResult, Detection, DetectionType, Incomplete, LevelSource, ScanResult, Severity, ThreatLevel,
+    ChildResult, ChildSummary, Detection, DetectionType, Incomplete, LevelSource, ScanResult, Severity, ThreatLevel,
 };
 
 /// Most children listed in [`ScanResult::children`].
@@ -170,6 +170,19 @@ pub fn merge(inputs: &MergeInputs<'_>, policy: &MergePolicy) -> ScanResult {
             "{unlisted} more children with findings or incomplete scans not listed"
         ));
     }
+    let child_summary = if children.is_empty() {
+        None
+    } else {
+        let incomplete_children = children.iter().filter(|c| !c.incomplete.is_empty()).count();
+        let finished_children = children.len().saturating_sub(incomplete_children);
+        Some(ChildSummary {
+            children_seen: u32::try_from(children.len()).unwrap_or(u32::MAX),
+            children_finished: u32::try_from(finished_children).unwrap_or(u32::MAX),
+            children_incomplete: u32::try_from(incomplete_children).unwrap_or(u32::MAX),
+            children_skipped: 0,
+            children_omitted: u32::try_from(unlisted).unwrap_or(u32::MAX),
+        })
+    };
 
     let mut result = match (verdict, top) {
         (ThreatLevel::Clean, _) | (_, None) => {
@@ -194,6 +207,7 @@ pub fn merge(inputs: &MergeInputs<'_>, policy: &MergePolicy) -> ScanResult {
     result.file_stamp = inputs.object.stamp;
     result.engines = runs;
     result.children = listed.into_iter().take(MAX_LISTED_CHILDREN).collect();
+    result.child_summary = child_summary;
     // Step 7: never Clean when incomplete.
     result.mark_incomplete(incomplete);
     result

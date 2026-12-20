@@ -11,6 +11,7 @@
 //! scan engine.
 
 pub mod annotation;
+pub mod budget;
 pub mod ctx;
 pub mod descriptor;
 pub mod id;
@@ -23,6 +24,7 @@ pub mod result;
 mod merge_tests;
 
 pub use annotation::{Annotation, TrustClass};
+pub use budget::{BudgetLimits, BudgetUsage, ObjectNodeId, SharedBudget};
 pub use ctx::{EngineCtx, Limit};
 pub use descriptor::{
     Artefact, Claim, Claims, Detector, EngineCore, EngineDescriptor, EngineState, FileKind, Gate, InputMode, Limits,

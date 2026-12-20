@@ -679,3 +679,30 @@ fn merge_is_order_independent() {
         "built-in tier first"
     );
 }
+
+#[test]
+fn merge_caps_listed_children_at_64_and_preserves_exact_child_summary() {
+    let mut children = Vec::with_capacity(65);
+    for idx in 0..65 {
+        let mut incomplete = Vec::new();
+        if idx == 64 {
+            incomplete.push(Incomplete::Object { limit: OVERSIZE });
+        }
+        children.push(ChildResult::new(
+            vec!["archive.zip".to_string(), format!("member-{idx:02}.bin")],
+            ThreatLevel::Malicious,
+            vec![hash(Severity::High)],
+            incomplete,
+        ));
+    }
+    let mut case = Case::new(today(), Vec::new());
+    case.children = children;
+    let r = case.merge();
+    assert_eq!(r.threat_level, ThreatLevel::Malicious);
+    assert_eq!(r.children.len(), crate::MAX_LISTED_CHILDREN);
+    let summary = r.child_summary.expect("child_summary populated");
+    assert_eq!(summary.children_seen, 65);
+    assert_eq!(summary.children_finished, 64);
+    assert_eq!(summary.children_incomplete, 1);
+    assert_eq!(summary.children_omitted, 1);
+}

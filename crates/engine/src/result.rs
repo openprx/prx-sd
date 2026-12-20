@@ -509,6 +509,21 @@ pub struct ScanResult {
     /// (P010 E0 3.8).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ChildResult>,
+    /// Exact counts across all child objects evaluated for this container,
+    /// including any omitted from `children` due to the 64-item display cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_summary: Option<ChildSummary>,
+}
+
+/// Exact child accounting preserved independently of `ScanResult::children`
+/// display truncation (`MAX_LISTED_CHILDREN = 64`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildSummary {
+    pub children_seen: u32,
+    pub children_finished: u32,
+    pub children_incomplete: u32,
+    pub children_skipped: u32,
+    pub children_omitted: u32,
 }
 
 /// The verdict of one child object (an archive member), folded into its
@@ -573,6 +588,7 @@ impl ScanResult {
             incomplete: Vec::new(),
             engines: Vec::new(),
             children: Vec::new(),
+            child_summary: None,
         }
     }
 
@@ -610,6 +626,7 @@ impl ScanResult {
             incomplete: Vec::new(),
             engines: Vec::new(),
             children: Vec::new(),
+            child_summary: None,
         }
     }
 
@@ -676,6 +693,7 @@ impl ScanResult {
             incomplete: results.iter().flat_map(|r| r.incomplete.iter().cloned()).collect(),
             engines: results.iter().flat_map(|r| r.engines.iter().cloned()).collect(),
             children: results.iter().flat_map(|r| r.children.iter().cloned()).collect(),
+            child_summary: None,
         }
     }
 
