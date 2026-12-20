@@ -37,6 +37,7 @@ pub mod orchestrator;
 pub mod result;
 #[cfg(target_os = "linux")]
 pub mod rootkit;
+pub mod scan_summary;
 pub mod scanner;
 mod selfmatch;
 pub mod sigdb;
@@ -58,6 +59,7 @@ pub use result::{
     ActionBasis, Detection, DetectionType, ExclusionArea, INCOMPLETE_ERROR_NAME, INCOMPLETE_TIME_LIMIT_NAME,
     Incomplete, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, SkipReason, ThreatLevel,
 };
+pub use scan_summary::{DirectoryScanSummary, FileScanError, ScanCoverage, WalkError};
 pub use scanner::{ScannedFile, WalkPlan};
 pub use sigdb::{
     HashDbOffReason, HashDbState, SignatureDbDetail, SignatureDbOpen, SignatureDbProblem, SignatureStatsRead,

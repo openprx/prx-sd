@@ -742,10 +742,17 @@ async fn main() -> Result<()> {
 
     let data_dir = cli.data_dir_path();
     let explicit_dir = cli.data_dir.is_some();
+    let strict_scan = matches!(cli.command, Commands::Scan { strict_exit: true, .. });
     // `sd tui` prepares the data directory itself, after its terminal checks
     // and never with `--read-only`.
-    if !matches!(cli.command, Commands::Tui { .. }) {
-        prepare_data_dir(&data_dir)?;
+    if !matches!(cli.command, Commands::Tui { .. })
+        && let Err(e) = prepare_data_dir(&data_dir)
+    {
+        if strict_scan {
+            eprintln!("Error: {e:#}");
+            std::process::exit(2);
+        }
+        return Err(e);
     }
 
     match cli.command {

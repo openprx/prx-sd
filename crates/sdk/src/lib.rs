@@ -50,7 +50,7 @@ pub use prx_sd_core::{HashDbOffReason, HashDbState};
 pub use quarantine::{
     DeleteAllReport, QuarantineEntry, QuarantineId, QuarantineStats, RestoreOptions, RestoreReport, RestoreTarget,
 };
-pub use scan::{DetectionKind, FileToken, Finding, ScanEvent, ScanJob, ScanRequest, ScanSummary};
+pub use scan::{DetectionKind, FileToken, Finding, ScanCoverage, ScanEvent, ScanJob, ScanRequest, ScanSummary};
 pub use service_link::{
     B0Cell, BeaconBackend, BeaconInfo, EnforcementCell, Heartbeat, ServiceBeacon, ServiceLink, SourceLiveness,
 };

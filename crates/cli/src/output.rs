@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use colored::Colorize;
 use prx_sd_core::{
-    ExclusionArea, ExclusionState, HashDbState, Incomplete, Limit, ScanResult, Severity, SignatureDbDetail, SkipReason,
-    ThreatLevel, WalkPlan,
+    ExclusionArea, ExclusionState, HashDbState, Incomplete, Limit, ScanCoverage, ScanResult, Severity,
+    SignatureDbDetail, SkipReason, ThreatLevel, WalkPlan,
 };
 use serde::Serialize;
 
@@ -62,6 +62,9 @@ pub struct ScanTotals {
     pub suspicious: usize,
     pub malicious: usize,
     pub errors: usize,
+    /// Directories or entries that could not be traversed during the walk
+    /// (separate from `scanned` / `errors`).
+    pub walk_errors: usize,
     pub skipped_default_exclusion: usize,
     pub skipped_user_exclusion: usize,
     pub skipped_too_large: usize,
@@ -69,6 +72,8 @@ pub struct ScanTotals {
     /// size limit, an engine that failed; design 7.3, P010 E1); each is also
     /// counted in `suspicious` or `malicious`.
     pub incomplete: usize,
+    /// Coverage classification over the requested scope.
+    pub coverage: ScanCoverage,
     /// Those files by reason ([`IncompleteReason::of`]).
     #[serde(skip)]
     pub incomplete_by_reason: BTreeMap<IncompleteReason, usize>,
@@ -170,10 +175,12 @@ impl ScanTotals {
             suspicious: 0,
             malicious: 0,
             errors,
+            walk_errors: plan.walk_errors,
             skipped_default_exclusion: plan.skipped_default_exclusion,
             skipped_user_exclusion: plan.skipped_user_exclusion,
             skipped_too_large: plan.skipped_too_large,
             incomplete: 0,
+            coverage: ScanCoverage::Complete,
             incomplete_by_reason: BTreeMap::new(),
             self_match_rescans: 0,
             self_match_rescan_ms: 0,
@@ -188,13 +195,23 @@ impl ScanTotals {
                 .map(|r| r.incomplete.as_slice()),
         );
         totals.incomplete = totals.incomplete_by_reason.values().sum();
+        let mut named_target_skipped = false;
         for r in results {
             totals.self_match_rescans += u64::from(r.self_match_rescans);
             totals.self_match_rescan_ms = totals.self_match_rescan_ms.saturating_add(r.self_match_rescan_ms);
             match &r.skipped {
-                Some(SkipReason::DefaultExclusion { .. }) => totals.skipped_default_exclusion += 1,
-                Some(SkipReason::UserExclusion) => totals.skipped_user_exclusion += 1,
-                Some(_) => totals.skipped_too_large += 1,
+                Some(SkipReason::DefaultExclusion { .. }) => {
+                    named_target_skipped = true;
+                    totals.skipped_default_exclusion += 1;
+                }
+                Some(SkipReason::UserExclusion) => {
+                    named_target_skipped = true;
+                    totals.skipped_user_exclusion += 1;
+                }
+                Some(_) => {
+                    named_target_skipped = true;
+                    totals.skipped_too_large += 1;
+                }
                 None => {
                     totals.scanned += 1;
                     match r.threat_level {
@@ -205,6 +222,14 @@ impl ScanTotals {
                 }
             }
         }
+        totals.coverage = ScanCoverage::derive(
+            false,
+            totals.errors,
+            totals.walk_errors,
+            totals.incomplete,
+            totals.skipped_too_large,
+            named_target_skipped,
+        );
         totals
     }
 
@@ -312,6 +337,9 @@ pub fn print_scan_summary(results: &[ScanResult], totals: &ScanTotals, elapsed_m
     }
     if totals.errors > 0 {
         println!("  Errors:        {}", totals.errors);
+    }
+    if totals.walk_errors > 0 {
+        println!("  Walk errors:   {}", totals.walk_errors);
     }
     let observations = observation_only_count(results);
     if observations > 0 {

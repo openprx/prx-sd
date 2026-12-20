@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
 
-use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ScanResult, WalkPlan};
+use prx_sd_core::{DataDirTrust, DirectoryScanSummary, ScanConfig, ScanEngine, ScanResult};
 
 use crate::output;
 
@@ -167,17 +168,11 @@ fn quarantine_permitted(results: &[ScanResult], data_dir: &Path, max_len: u64) -
     quarantined
 }
 
-/// Scan a single mount point and return the scan results.
-fn scan_mount(mount_path: &Path, engine: &ScanEngine) -> (Vec<ScanResult>, WalkPlan) {
+/// Scan a single mount point and return the structured directory scan summary.
+fn scan_mount(mount_path: &Path, engine: &ScanEngine) -> DirectoryScanSummary {
     println!("\n{} scanning USB mount: {}", ">>>".cyan().bold(), mount_path.display());
-    engine.scan_directory_counted(mount_path)
-}
-
-/// Add the skips of one walk to `total`.
-const fn add_skips(total: &mut WalkPlan, walk: &WalkPlan) {
-    total.skipped_default_exclusion += walk.skipped_default_exclusion;
-    total.skipped_user_exclusion += walk.skipped_user_exclusion;
-    total.skipped_too_large += walk.skipped_too_large;
+    let never = AtomicBool::new(false);
+    engine.scan_directory_summary(mount_path, None, &never)
 }
 
 /// Entry point for the `sd scan-usb` command.
@@ -247,35 +242,37 @@ pub async fn run(device: Option<&str>, auto_quarantine: bool, data_dir: &Path) -
     }
 
     let start = Instant::now();
-    let mut all_results: Vec<ScanResult> = Vec::new();
-    // Skipped files are counted, never reported as clean (P008 batch 2
-    // design 4.9).
-    let mut skips = WalkPlan::default();
+    // Skipped files and scan/walk errors are tracked separately from Clean
+    // results across all scanned mounts (P008 batch 2 design 4.9, S1).
+    let mut combined = DirectoryScanSummary::default();
 
     for (_dev, mount) in &mounts {
-        let (results, plan) = scan_mount(mount, &engine);
-        add_skips(&mut skips, &plan);
-        all_results.extend(results);
+        combined.merge(scan_mount(mount, &engine));
     }
 
     #[allow(clippy::cast_possible_truncation)] // Scan duration won't exceed u64::MAX ms.
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
     // Print individual threats.
-    for r in &all_results {
+    for r in &combined.results {
         if r.is_threat() {
             output::print_scan_result(r, true);
         }
     }
 
     println!();
-    let totals = output::ScanTotals::new(&all_results, skips, 0, engine.exclusion_state())
-        .with_hash_db(engine.hash_db_state(), engine.hash_db_detail());
-    output::print_scan_summary(&all_results, &totals, elapsed_ms);
+    let totals = output::ScanTotals::new(
+        &combined.results,
+        combined.walk_plan,
+        combined.file_errors.len(),
+        engine.exclusion_state(),
+    )
+    .with_hash_db(engine.hash_db_state(), engine.hash_db_detail());
+    output::print_scan_summary(&combined.results, &totals, elapsed_ms);
 
     // Auto-quarantine malicious files if requested.
     if auto_quarantine && let Some(work) = trust.trusted_dir() {
-        quarantine_permitted(&all_results, work, engine.config().max_file_size);
+        quarantine_permitted(&combined.results, work, engine.config().max_file_size);
     }
 
     Ok(())

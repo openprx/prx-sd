@@ -92,8 +92,30 @@ pub enum ScanEvent {
     ///
     /// Untrusted text: sanitise before display.
     FileError { path: SdkPath, message: String },
+    /// A directory or entry that could not be traversed during the walk. Never
+    /// dropped.
+    ///
+    /// Untrusted text: sanitise before display.
+    WalkError { path: Option<SdkPath>, message: String },
     /// The final event; the same value [`Job::wait`] returns.
     Finished(ScanSummary),
+}
+
+/// Coverage classification of a scan job over its requested scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ScanCoverage {
+    /// Every file in the requested scope was scanned completely.
+    Complete,
+    /// At least one file error, walk error, incomplete analysis, or size-limit
+    /// skip prevented full coverage.
+    Partial,
+    /// The job stopped early due to cancellation.
+    Cancelled,
+    /// Coverage could not be determined (for example from a legacy summary).
+    #[default]
+    Unknown,
 }
 
 /// How a file was detected.
@@ -218,6 +240,8 @@ pub struct ScanSummary {
     pub suspicious: u64,
     pub malicious: u64,
     pub errors: u64,
+    #[serde(default)]
+    pub walk_errors: u64,
     pub bytes: u64,
     pub elapsed_ms: u64,
     pub cancelled: bool,
@@ -229,6 +253,8 @@ pub struct ScanSummary {
     pub skipped_too_large: u64,
     #[serde(default)]
     pub incomplete: u64,
+    #[serde(default)]
+    pub coverage: ScanCoverage,
     /// Whether the signature database of the data directory was used, or
     /// only the built-in hashes (contract A33); `"used"` when absent, and
     /// for a job cancelled before its engine was built.
@@ -266,6 +292,7 @@ struct Counters {
     suspicious: AtomicU64,
     malicious: AtomicU64,
     errors: AtomicU64,
+    walk_errors: AtomicU64,
     bytes: AtomicU64,
     skipped_default_exclusion: AtomicU64,
     skipped_user_exclusion: AtomicU64,
@@ -312,6 +339,16 @@ impl Counters {
 
     fn summary(&self, targets: &[PathBuf], elapsed: Duration, cancelled: bool, hash_db: HashDbState) -> ScanSummary {
         let s = self.snapshot();
+        let walk_errors = self.walk_errors.load(Ordering::Relaxed);
+        let skipped_too_large = self.skipped_too_large.load(Ordering::Relaxed);
+        let incomplete = self.incomplete.load(Ordering::Relaxed);
+        let coverage = if cancelled {
+            ScanCoverage::Cancelled
+        } else if s.errors > 0 || walk_errors > 0 || incomplete > 0 || skipped_too_large > 0 {
+            ScanCoverage::Partial
+        } else {
+            ScanCoverage::Complete
+        };
         ScanSummary {
             targets: targets.iter().map(|t| SdkPath::from(t.as_path())).collect(),
             scanned: s.scanned,
@@ -319,18 +356,20 @@ impl Counters {
             suspicious: self.suspicious.load(Ordering::Relaxed),
             malicious: self.malicious.load(Ordering::Relaxed),
             errors: s.errors,
+            walk_errors,
             bytes: s.bytes,
             elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             cancelled,
             skipped_default_exclusion: self.skipped_default_exclusion.load(Ordering::Relaxed),
             skipped_user_exclusion: self.skipped_user_exclusion.load(Ordering::Relaxed),
-            skipped_too_large: self.skipped_too_large.load(Ordering::Relaxed),
-            incomplete: self.incomplete.load(Ordering::Relaxed),
+            skipped_too_large,
+            incomplete,
+            coverage,
             hash_db,
         }
     }
 
-    /// Count the skips of one walk.
+    /// Count the skips and walk errors of one walk.
     fn add_skips(&self, plan: &WalkPlan) {
         let add = |counter: &AtomicU64, n: usize| {
             counter.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
@@ -338,6 +377,7 @@ impl Counters {
         add(&self.skipped_default_exclusion, plan.skipped_default_exclusion);
         add(&self.skipped_user_exclusion, plan.skipped_user_exclusion);
         add(&self.skipped_too_large, plan.skipped_too_large);
+        add(&self.walk_errors, plan.walk_errors);
     }
 
     /// Count one file the scan skipped after the walk (it grew over the
@@ -371,11 +411,11 @@ impl ScanWork {
             if self.cancel.is_cancelled() {
                 break;
             }
-            self.engine.scan_directory_with(
+            self.engine.scan_directory_with_errors(
                 target,
                 max_depth,
                 self.cancel.flag(),
-                |plan: WalkPlan| {
+                |plan: WalkPlan, walk_errors: &[prx_sd_core::WalkError]| {
                     self.counters.add_skips(&plan);
                     let files = u64::try_from(plan.files).unwrap_or(u64::MAX);
                     self.counters.planned.fetch_add(files, Ordering::Relaxed);
@@ -383,6 +423,12 @@ impl ScanWork {
                         target: SdkPath::from(target.as_path()),
                         files,
                     });
+                    for err in walk_errors {
+                        self.send(ScanEvent::WalkError {
+                            path: err.path.as_deref().map(SdkPath::from),
+                            message: err.message.clone(),
+                        });
+                    }
                 },
                 |file| self.on_file(file),
             );
@@ -945,5 +991,60 @@ mod tests {
         ));
         // Nothing was started.
         assert!(!sdk.inner.jobs.is_running(JobKind::Scan));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_unreadable_file_and_subdir_report_walk_error_and_partial_coverage() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let (_tmp, sdk) = sdk();
+        let target = tempfile::tempdir().unwrap();
+        fs::write(target.path().join("clean.txt"), b"benign").unwrap();
+        let unreadable = target.path().join("unreadable.bin");
+        fs::write(&unreadable, b"blocked").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        let _file_guard = RestoreMode(unreadable.clone(), 0o600);
+        let locked = target.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let _dir_guard = RestoreMode(locked.clone(), 0o700);
+        if fs::File::open(&unreadable).is_ok() || fs::read_dir(&locked).is_ok() {
+            return;
+        }
+
+        let mut handle = sdk
+            .start_scan(ScanRequest {
+                targets: vec![target.path().to_path_buf()],
+                recursive: true,
+                report_clean: false,
+                extra_excludes: vec![],
+            })
+            .unwrap();
+        let mut saw_file_error = 0usize;
+        let mut saw_walk_error = 0usize;
+        let mut finished = None;
+        while let Some(ev) = handle.next_event().await {
+            match ev {
+                ScanEvent::FileError { .. } => saw_file_error += 1,
+                ScanEvent::WalkError { .. } => saw_walk_error += 1,
+                ScanEvent::Finished(summary) => finished = Some(summary),
+                _ => {}
+            }
+        }
+        let summary = finished.expect("finished summary");
+        assert_eq!(saw_file_error, 1);
+        assert_eq!(saw_walk_error, 1);
+        assert_eq!(summary.clean, 1);
+        assert_eq!(summary.errors, 1);
+        assert_eq!(summary.walk_errors, 1);
+        assert_eq!(summary.coverage, ScanCoverage::Partial);
     }
 }

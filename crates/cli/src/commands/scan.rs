@@ -1,13 +1,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
-use walkdir::WalkDir;
 
-use prx_sd_core::{ActionBasis, DataDirTrust, ScanConfig, ScanEngine, ScanResult, SkipReason, ThreatLevel, WalkPlan};
+use prx_sd_core::{
+    ActionBasis, DataDirTrust, DirectoryScanSummary, FileScanError, ScanConfig, ScanEngine, ScanResult, SkipReason,
+    ThreatLevel, WalkError, WalkPlan,
+};
 use prx_sd_remediation::actions::RemediationEngine;
 use prx_sd_remediation::policy::RemediationPolicy;
 
@@ -210,17 +213,28 @@ const fn count_skip(plan: &mut WalkPlan, reason: Option<&SkipReason>) {
     }
 }
 
-/// The stderr note of `--json` when a walk skipped files, which the array
-/// does not list; `None` when nothing was skipped.
-fn walk_skip_note(plan: &WalkPlan) -> Option<String> {
-    let total = plan.skipped_default_exclusion + plan.skipped_user_exclusion + plan.skipped_too_large;
-    (total > 0).then(|| {
-        format!(
-            "note: {total} file(s) not scanned and not listed (default exclusions: {}, excluded: {}, too large: {}); \
-             --json-object reports the counts",
+/// The stderr note of `--json` when a walk skipped files or encountered
+/// errors that the bare JSON array cannot represent; `None` when nothing was
+/// skipped or failed.
+fn walk_gap_note(plan: &WalkPlan, file_errors: usize) -> Option<String> {
+    let skips = plan.skipped_default_exclusion + plan.skipped_user_exclusion + plan.skipped_too_large;
+    if skips == 0 && file_errors == 0 && plan.walk_errors == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if skips > 0 {
+        parts.push(format!(
+            "{skips} file(s) not scanned and not listed (default exclusions: {}, excluded: {}, too large: {})",
             plan.skipped_default_exclusion, plan.skipped_user_exclusion, plan.skipped_too_large
-        )
-    })
+        ));
+    }
+    if file_errors > 0 {
+        parts.push(format!("{file_errors} file scan error(s)"));
+    }
+    if plan.walk_errors > 0 {
+        parts.push(format!("{} directory walk error(s)", plan.walk_errors));
+    }
+    Some(format!("note: {}; --json-object reports the counts", parts.join("; ")))
 }
 
 /// How `sd scan` prints its results.
@@ -264,7 +278,12 @@ impl ScanOutcome {
         let named_target_skipped = results.iter().any(|r| r.skipped.is_some());
         if threat {
             Self::Threat
-        } else if totals.incomplete > 0 || totals.errors > 0 || totals.skipped_too_large > 0 || named_target_skipped {
+        } else if totals.incomplete > 0
+            || totals.errors > 0
+            || totals.walk_errors > 0
+            || totals.skipped_too_large > 0
+            || named_target_skipped
+        {
             Self::Incomplete
         } else {
             Self::Clean
@@ -287,6 +306,10 @@ impl ScanOutcome {
 struct JsonObject<'a> {
     results: &'a [ScanResult],
     summary: &'a output::ScanTotals,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    file_errors: &'a Vec<FileScanError>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    walk_errors: &'a Vec<WalkError>,
 }
 
 #[allow(
@@ -324,9 +347,11 @@ pub async fn run(
     super::print_hash_db_notes(&engine);
 
     let start = Instant::now();
-    // Skips of the walks (design 4.9); walked skipped files are not returned.
+    // Skips and errors of the walks (design 4.9, S1); walked skipped files are
+    // not returned and failed files are never turned into Clean results.
     let mut plan = WalkPlan::default();
-    let mut errors = 0usize;
+    let mut file_errors: Vec<FileScanError> = Vec::new();
+    let mut walk_errors: Vec<WalkError> = Vec::new();
 
     let results: Vec<ScanResult> = if path.is_file() {
         // Single-file scan. A skipped explicit target is one result with
@@ -338,74 +363,74 @@ pub async fn run(
         vec![result]
     } else if path.is_dir() {
         if recursive {
-            // Count files first for progress bar.
-            let entries: Vec<PathBuf> = WalkDir::new(&path)
-                .follow_links(false)
-                .into_iter()
-                .filter_map(std::result::Result::ok)
-                .filter(|e| e.file_type().is_file())
-                .map(walkdir::DirEntry::into_path)
-                .collect();
+            let pb: Arc<parking_lot::Mutex<Option<ProgressBar>>> = Arc::new(parking_lot::Mutex::new(None));
+            let pb_plan = Arc::clone(&pb);
+            let pb_step = Arc::clone(&pb);
+            let never = AtomicBool::new(false);
 
-            let total = entries.len() as u64;
-
-            if !json_output {
-                println!("{} {} ({} files)", "Scanning".cyan().bold(), path.display(), total);
-            }
-
-            let pb = if !json_output && total > 0 {
-                let pb = ProgressBar::new(total);
-                pb.set_style(
-                    ProgressStyle::with_template(
-                        "{spinner:.green} [{elapsed_precise}] [{bar:30.cyan/blue}] {pos}/{len} | {per_sec} | ETA {eta} | {msg}",
-                    ).map_or_else(|_| ProgressStyle::default_bar(), |style| style.progress_chars("#>-")),
-                );
-                pb.set_message("scanning...");
-                Some(pb)
-            } else {
-                None
-            };
-
-            // Use the engine's parallel directory scanner.
-            let (results, walked) = engine.scan_directory_counted(&path);
-            plan = walked;
-
-            if let Some(pb) = &pb {
-                pb.finish_and_clear();
-            }
-
-            results
-        } else {
-            // Non-recursive: scan only direct children.
-            let entries: Vec<PathBuf> = std::fs::read_dir(&path)?
-                .filter_map(std::result::Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .collect();
-
-            if !json_output {
-                println!(
-                    "{} {} ({} files, non-recursive)",
-                    "Scanning".cyan().bold(),
-                    path.display(),
-                    entries.len()
-                );
-            }
-
-            let mut results = Vec::with_capacity(entries.len());
-            for entry in &entries {
-                match engine.scan_file(entry).await {
-                    // Walked, not named: counted, not returned, as in a
-                    // recursive walk.
-                    Ok(r) if r.skipped.is_some() => count_skip(&mut plan, r.skipped.as_ref()),
-                    Ok(r) => results.push(r),
-                    Err(e) => {
-                        errors += 1;
-                        tracing::error!(path = %entry.display(), error = %e, "scan failed");
+            // Single-pass walk + parallel scan (no duplicate pre-walk).
+            let summary = engine.scan_directory_summary_with_progress(
+                &path,
+                None,
+                &never,
+                |walked| {
+                    let total = walked.files as u64;
+                    if !json_output {
+                        println!("{} {} ({} files)", "Scanning".cyan().bold(), path.display(), total);
+                        if total > 0 {
+                            let bar = ProgressBar::new(total);
+                            bar.set_style(
+                                ProgressStyle::with_template(
+                                    "{spinner:.green} [{elapsed_precise}] [{bar:30.cyan/blue}] {pos}/{len} | {per_sec} | ETA {eta} | {msg}",
+                                )
+                                .map_or_else(|_| ProgressStyle::default_bar(), |style| style.progress_chars("#>-")),
+                            );
+                            bar.set_message("scanning...");
+                            *pb_plan.lock() = Some(bar);
+                        }
                     }
-                }
+                },
+                |_file| {
+                    if let Some(bar) = pb_step.lock().as_ref() {
+                        bar.inc(1);
+                    }
+                },
+            );
+            let bar = pb.lock().take();
+            if let Some(bar) = bar {
+                bar.finish_and_clear();
             }
-            results
+            plan = summary.walk_plan;
+            file_errors = summary.file_errors;
+            walk_errors = summary.walk_errors;
+            summary.results
+        } else {
+            // Non-recursive: depth-1 walk through the same planner, preserving
+            // optional VirusTotal lookup for Clean files on explicit `--no-recursive`.
+            let never = AtomicBool::new(false);
+            let mut summary = engine.scan_directory_summary_with_progress(
+                &path,
+                Some(1),
+                &never,
+                |walked| {
+                    if !json_output {
+                        println!(
+                            "{} {} ({} files, non-recursive)",
+                            "Scanning".cyan().bold(),
+                            path.display(),
+                            walked.files
+                        );
+                    }
+                },
+                |_| {},
+            );
+            if !engine.config().vt_api_key.is_empty() {
+                apply_non_recursive_vt(&engine, &mut summary).await;
+            }
+            plan = summary.walk_plan;
+            file_errors = summary.file_errors;
+            walk_errors = summary.walk_errors;
+            summary.results
         }
     } else {
         anyhow::bail!("path does not exist: {}", path.display());
@@ -414,7 +439,7 @@ pub async fn run(
     #[allow(clippy::cast_possible_truncation)] // Scan duration won't exceed u64::MAX ms.
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
-    let totals = output::ScanTotals::new(&results, plan, errors, engine.exclusion_state())
+    let totals = output::ScanTotals::new(&results, plan, file_errors.len(), engine.exclusion_state())
         .with_hash_db(engine.hash_db_state(), engine.hash_db_detail());
     let outcome = ScanOutcome::of(&results, &totals);
     // Everything below (text, report, actions) uses the scanned results; a
@@ -425,9 +450,9 @@ pub async fn run(
     match output_form {
         ScanOutput::Json => {
             println!("{}", serde_json::to_string_pretty(&results)?);
-            // The array lists no file skipped during a walk; say so on stderr
-            // (audit F9).
-            if let Some(note) = walk_skip_note(&plan) {
+            // The array lists no file skipped during a walk or error; say so on
+            // stderr (audit F9, S1).
+            if let Some(note) = walk_gap_note(&plan, file_errors.len()) {
                 eprintln!("{note}");
             }
         }
@@ -435,6 +460,8 @@ pub async fn run(
             let doc = JsonObject {
                 results: &results,
                 summary: &totals,
+                file_errors: &file_errors,
+                walk_errors: &walk_errors,
             };
             println!("{}", serde_json::to_string_pretty(&doc)?);
         }
@@ -501,6 +528,29 @@ pub async fn run(
     }
 
     Ok(outcome)
+}
+
+async fn apply_non_recursive_vt(engine: &ScanEngine, summary: &mut DirectoryScanSummary) {
+    let mut refreshed = Vec::with_capacity(summary.results.len());
+    for r in std::mem::take(&mut summary.results) {
+        if r.threat_level != ThreatLevel::Clean || r.skipped.is_some() || !r.incomplete.is_empty() {
+            refreshed.push(r);
+            continue;
+        }
+        match engine.scan_file(&r.path).await {
+            Ok(vt_res) if vt_res.skipped.is_some() => {
+                count_skip(&mut summary.walk_plan, vt_res.skipped.as_ref());
+            }
+            Ok(vt_res) => refreshed.push(vt_res),
+            Err(e) => {
+                tracing::error!(path = %r.path.display(), error = %e, "scan failed");
+                summary
+                    .file_errors
+                    .push(FileScanError::new(r.path, format!("{e:#}"), r.scan_time_ms));
+            }
+        }
+    }
+    summary.results = refreshed;
 }
 
 #[cfg(test)]
@@ -826,17 +876,31 @@ mod tests {
     }
 
     #[test]
-    fn json_array_notes_walk_skips_on_stderr() {
-        assert_eq!(walk_skip_note(&WalkPlan::default()), None);
+    fn json_array_notes_walk_skips_and_errors_on_stderr() {
+        assert_eq!(walk_gap_note(&WalkPlan::default(), 0), None);
         let mut plan = WalkPlan::default();
         plan.skipped_default_exclusion = 2;
         plan.skipped_too_large = 1;
-        let note = walk_skip_note(&plan).unwrap();
+        let note = walk_gap_note(&plan, 0).unwrap();
         assert!(note.starts_with("note: 3 file(s) not scanned"), "{note}");
         assert!(
             note.contains("default exclusions: 2, excluded: 0, too large: 1"),
             "{note}"
         );
+        plan.walk_errors = 2;
+        let gap = walk_gap_note(&plan, 1).unwrap();
+        assert!(gap.contains("1 file scan error(s)"), "{gap}");
+        assert!(gap.contains("2 directory walk error(s)"), "{gap}");
+    }
+
+    #[test]
+    fn strict_exit_outcome_treats_walk_errors_as_incomplete() {
+        let mut plan = WalkPlan::default();
+        plan.walk_errors = 1;
+        let totals = output::ScanTotals::new(&[], plan, 0, prx_sd_core::ExclusionState::Active);
+        assert_eq!(totals.walk_errors, 1);
+        assert_eq!(totals.coverage, prx_sd_core::ScanCoverage::Partial);
+        assert_eq!(ScanOutcome::of(&[], &totals), ScanOutcome::Incomplete);
     }
 
     #[test]

@@ -3149,3 +3149,201 @@ fn libreoffice_macro_security_layer_installed() {
     let spec = fs::read_to_string(root.join("packaging/rpm/prx-sd.spec")).unwrap();
     assert_eq!(spec.matches(rpm_path).count(), 2, "installed and listed in %files");
 }
+
+#[cfg(unix)]
+struct RestoreMode {
+    path: std::path::PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_exit_recursive_and_non_recursive_unreadable_file_report_error_and_exit_3() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir = setup_data_dir();
+    let target = tempfile::tempdir().unwrap();
+    fs::write(target.path().join("clean.txt"), b"benign text content").unwrap();
+    let unreadable = target.path().join("secret.bin");
+    fs::write(&unreadable, b"cannot read this").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let _guard = RestoreMode {
+        path: unreadable.clone(),
+        mode: 0o600,
+    };
+    if fs::File::open(&unreadable).is_ok() {
+        // Running as root (CAP_DAC_OVERRIDE); chmod 000 does not block reads.
+        return;
+    }
+
+    for extra in [&[][..], &["--no-recursive"][..]] {
+        let mut args = vec![
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            "--strict-exit",
+            "--json-object",
+        ];
+        args.extend_from_slice(extra);
+        args.push(target.path().to_str().unwrap());
+
+        let out = sd_cmd().args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "mode={extra:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["summary"]["clean"], 1, "mode={extra:?} doc={doc}");
+        assert_eq!(doc["summary"]["errors"], 1, "mode={extra:?} doc={doc}");
+        assert_eq!(doc["summary"]["walk_errors"], 0, "mode={extra:?} doc={doc}");
+        assert_eq!(doc["summary"]["coverage"], "partial", "mode={extra:?} doc={doc}");
+        assert_eq!(doc["file_errors"].as_array().unwrap().len(), 1, "doc={doc}");
+        assert!(
+            doc["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["path"] != unreadable.to_str().unwrap()),
+            "unreadable file must not appear as a clean scan result: {doc}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_exit_unreadable_subdir_reports_walk_error_and_exit_3() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir = setup_data_dir();
+    let target = tempfile::tempdir().unwrap();
+    fs::write(target.path().join("clean.txt"), b"benign text content").unwrap();
+    let locked = target.path().join("locked_dir");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("hidden.txt"), b"inside locked dir").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let _guard = RestoreMode {
+        path: locked.clone(),
+        mode: 0o700,
+    };
+    if fs::read_dir(&locked).is_ok() {
+        return;
+    }
+
+    let out = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            "--strict-exit",
+            "--json-object",
+            target.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["summary"]["clean"], 1, "doc={doc}");
+    assert_eq!(doc["summary"]["walk_errors"], 1, "doc={doc}");
+    assert_eq!(doc["summary"]["coverage"], "partial", "doc={doc}");
+    assert_eq!(doc["walk_errors"].as_array().unwrap().len(), 1, "doc={doc}");
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_exit_threat_outranks_errors_and_preserves_error_counts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir = setup_data_dir();
+    let target = tempfile::tempdir().unwrap();
+    // EICAR test string split so source scanners do not flag the test file.
+    let eicar = concat!(
+        "X5O!P%@AP[4\\PZX54(P^)7CC)7}$",
+        "EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    );
+    fs::write(target.path().join("eicar.com"), eicar).unwrap();
+    let unreadable = target.path().join("unreadable.bin");
+    fs::write(&unreadable, b"blocked").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let _file_guard = RestoreMode {
+        path: unreadable.clone(),
+        mode: 0o600,
+    };
+    let locked = target.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let _dir_guard = RestoreMode {
+        path: locked.clone(),
+        mode: 0o700,
+    };
+    if fs::File::open(&unreadable).is_ok() || fs::read_dir(&locked).is_ok() {
+        return;
+    }
+
+    let out = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            "--strict-exit",
+            "--json-object",
+            target.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "threat must outrank errors: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["summary"]["malicious"], 1, "doc={doc}");
+    assert_eq!(doc["summary"]["errors"], 1, "doc={doc}");
+    assert_eq!(doc["summary"]["walk_errors"], 1, "doc={doc}");
+    assert_eq!(doc["summary"]["coverage"], "partial", "doc={doc}");
+}
+
+#[test]
+fn strict_exit_unwritable_data_dir_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_dir = dir.path().join("not-a-dir");
+    fs::write(&not_a_dir, b"file blocking data dir creation").unwrap();
+    let blocked_data_dir = not_a_dir.join("prx-sd-data");
+    let scan_file = dir.path().join("sample.txt");
+    fs::write(&scan_file, b"benign").unwrap();
+
+    let out = sd_cmd()
+        .args([
+            "--data-dir",
+            blocked_data_dir.to_str().unwrap(),
+            "scan",
+            "--strict-exit",
+            scan_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "first-run data dir failure under --strict-exit must exit 2, not 1: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

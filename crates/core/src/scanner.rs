@@ -17,6 +17,7 @@ use crate::engine::ScanEngine;
 use crate::magic;
 use crate::orchestrator::ScanOptions;
 use crate::result::{Detection, DetectionType, LevelSource, ScanResult, Severity, SkipReason, ThreatLevel};
+use crate::scan_summary::{DirectoryScanSummary, FileScanError, WalkError};
 use crate::virustotal::VtVerdict;
 
 /// One file scanned by [`ScanEngine::scan_directory_with`].
@@ -48,6 +49,8 @@ pub struct WalkPlan {
     pub skipped_user_exclusion: usize,
     /// Files larger than `max_file_size`.
     pub skipped_too_large: usize,
+    /// Directories or entries that could not be traversed during the walk.
+    pub walk_errors: usize,
 }
 
 /// Open `path` for scanning. A symbolic link given directly as a scan target
@@ -227,50 +230,114 @@ impl ScanEngine {
     /// Recursively scan every file under `dir`, returning results for all files
     /// (including clean ones).
     ///
-    /// Uses `walkdir` for traversal and `rayon` for parallel scanning. A thin
-    /// wrapper over [`ScanEngine::scan_directory_with`]: results come back in
-    /// walk order, and a file that fails to scan yields a clean result whose
-    /// details start with `scan error:`. Skipped files are not returned (see
-    /// [`ScanEngine::scan_directory_counted`]).
+    /// Legacy compatibility wrapper over [`ScanEngine::scan_directory_summary`].
+    /// Prefer [`ScanEngine::scan_directory_summary`] so file errors and walk
+    /// errors are reported separately from `Clean` results.
     pub fn scan_directory(&self, dir: &Path) -> Vec<ScanResult> {
         self.scan_directory_counted(dir).0
     }
 
-    /// [`ScanEngine::scan_directory`], with the walk's counts of scanned and
-    /// skipped files.
+    /// Legacy compatibility wrapper returning `(results, WalkPlan)`.
+    ///
+    /// Prefer [`ScanEngine::scan_directory_summary`]. Any file that fails to
+    /// scan is marked incomplete with [`prx_sd_engine::Limit::Io`] instead of
+    /// silently reporting `Clean`.
     pub fn scan_directory_counted(&self, dir: &Path) -> (Vec<ScanResult>, WalkPlan) {
-        let slots: OnceLock<Vec<OnceLock<ScanResult>>> = OnceLock::new();
         let never = AtomicBool::new(false);
+        let summary = self.scan_directory_summary(dir, None, &never);
+        let mut results = summary.results;
+        for err in summary.file_errors {
+            let mut r = ScanResult::clean(err.path, err.elapsed_ms);
+            r.details.push(format!("scan error: {}", err.message));
+            r.incomplete.push(crate::result::Incomplete::Object {
+                limit: prx_sd_engine::Limit::Io { errno: 0 },
+            });
+            r.threat_level = ThreatLevel::Suspicious;
+            results.push(r);
+        }
+        (results, summary.walk_plan)
+    }
+
+    /// Walk and scan `root` in one pass, keeping scanned results, per-file
+    /// scan errors, and directory traversal errors separate.
+    pub fn scan_directory_summary(
+        &self,
+        root: &Path,
+        max_depth: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> DirectoryScanSummary {
+        self.scan_directory_summary_with_progress(root, max_depth, cancel, |_| {}, |_| {})
+    }
+
+    /// Like [`ScanEngine::scan_directory_summary`], with `on_planned` and
+    /// `on_step` callbacks for live progress reporting without a pre-walk.
+    pub fn scan_directory_summary_with_progress<P, F>(
+        &self,
+        root: &Path,
+        max_depth: Option<usize>,
+        cancel: &AtomicBool,
+        on_planned: P,
+        on_step: F,
+    ) -> DirectoryScanSummary
+    where
+        P: FnOnce(WalkPlan),
+        F: Fn(&Path) + Sync,
+    {
+        enum SlotItem {
+            Result(ScanResult),
+            Error(FileScanError),
+            Skipped(Option<SkipReason>),
+        }
+
+        let slots: OnceLock<Vec<OnceLock<SlotItem>>> = OnceLock::new();
         let mut walk_plan = WalkPlan::default();
-        self.scan_directory_with(
-            dir,
-            None,
-            &never,
-            |plan| {
+        let mut walk_errors = Vec::new();
+        self.scan_directory_with_errors(
+            root,
+            max_depth,
+            cancel,
+            |plan, errs| {
                 walk_plan = plan;
+                walk_errors = errs.to_vec();
                 let _ = slots.set((0..plan.files).map(|_| OnceLock::new()).collect());
+                on_planned(plan);
             },
             |file| {
-                let result = match file.outcome {
-                    Ok(result) => result,
-                    Err(err) => {
-                        let mut r = ScanResult::clean(file.path, file.elapsed_ms);
-                        r.details.push(format!("scan error: {err}"));
-                        r
-                    }
+                on_step(file.path);
+                let item = match file.outcome {
+                    Ok(result) if result.skipped.is_some() => SlotItem::Skipped(result.skipped),
+                    Ok(result) => SlotItem::Result(result),
+                    Err(err) => SlotItem::Error(FileScanError::new(
+                        file.path.to_path_buf(),
+                        format!("{err:#}"),
+                        file.elapsed_ms,
+                    )),
                 };
                 if let Some(slot) = slots.get().and_then(|s| s.get(file.index)) {
-                    let _ = slot.set(result);
+                    let _ = slot.set(item);
                 }
             },
         );
-        let results = slots
+        let mut summary = DirectoryScanSummary {
+            results: Vec::new(),
+            file_errors: Vec::new(),
+            walk_errors,
+            walk_plan,
+            cancelled: cancel.load(Ordering::Relaxed),
+        };
+        for item in slots
             .into_inner()
             .unwrap_or_default()
             .into_iter()
             .filter_map(OnceLock::into_inner)
-            .collect();
-        (results, walk_plan)
+        {
+            match item {
+                SlotItem::Result(r) => summary.results.push(r),
+                SlotItem::Error(e) => summary.file_errors.push(e),
+                SlotItem::Skipped(reason) => summary.count_skip(reason.as_ref()),
+            }
+        }
+        summary
     }
 
     /// Scan every file under `root` with a progress and cancellation hook.
@@ -308,9 +375,25 @@ impl ScanEngine {
         P: FnOnce(WalkPlan),
         S: Fn(ScannedFile<'_>) + Sync,
     {
-        let (entries, plan) = self.plan_walk(root, max_depth, cancel);
+        self.scan_directory_with_errors(root, max_depth, cancel, |plan, _| on_planned(plan), sink);
+    }
+
+    /// Like [`ScanEngine::scan_directory_with`], also passing every traversal
+    /// error encountered during the walk to `on_planned`.
+    pub fn scan_directory_with_errors<P, S>(
+        &self,
+        root: &Path,
+        max_depth: Option<usize>,
+        cancel: &AtomicBool,
+        on_planned: P,
+        sink: S,
+    ) where
+        P: FnOnce(WalkPlan, &[WalkError]),
+        S: Fn(ScannedFile<'_>) + Sync,
+    {
+        let (entries, plan, walk_errors) = self.plan_walk(root, max_depth, cancel);
         debug!(count = entries.len(), ?plan, dir = %root.display(), "scanning directory");
-        on_planned(plan);
+        on_planned(plan, &walk_errors);
 
         // Build a custom thread pool with the configured parallelism.
         let pool = match rayon::ThreadPoolBuilder::new()
@@ -368,14 +451,14 @@ impl ScanEngine {
 
     // ---- internal helpers -------------------------------------------------------
 
-    /// The walk of [`ScanEngine::scan_directory_with`]: the files to scan,
-    /// in walk order, and the plan with the skips.
+    /// The walk of [`ScanEngine::scan_directory_with_errors`]: the files to
+    /// scan, in walk order, the plan with the skips, and every traversal error.
     fn plan_walk(
         &self,
         root: &Path,
         max_depth: Option<usize>,
         cancel: &AtomicBool,
-    ) -> (Vec<walkdir::DirEntry>, WalkPlan) {
+    ) -> (Vec<walkdir::DirEntry>, WalkPlan, Vec<WalkError>) {
         let mut walker = WalkDir::new(root).follow_links(false);
         if let Some(depth) = max_depth {
             walker = walker.max_depth(depth);
@@ -387,11 +470,19 @@ impl ScanEngine {
         let canonical_root = session.as_ref().and_then(|_| std::fs::canonicalize(root).ok());
         let mut plan = WalkPlan::default();
         let mut entries = Vec::new();
-        for entry in walker
-            .into_iter()
-            .take_while(|_| !cancel.load(Ordering::Relaxed))
-            .filter_map(std::result::Result::ok)
-        {
+        let mut walk_errors = Vec::new();
+        for item in walker.into_iter().take_while(|_| !cancel.load(Ordering::Relaxed)) {
+            let entry = match item {
+                Ok(entry) => entry,
+                Err(err) => {
+                    let err_path = err.path().map(Path::to_path_buf);
+                    let msg = err.to_string();
+                    warn!(path = ?err_path, error = %msg, "directory walk error");
+                    plan.walk_errors += 1;
+                    walk_errors.push(WalkError::new(err_path, msg));
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -417,7 +508,7 @@ impl ScanEngine {
             entries.push(entry);
         }
         plan.files = entries.len();
-        (entries, plan)
+        (entries, plan, walk_errors)
     }
 
     /// Why the explicit target `path` (a file given directly, a monitor
