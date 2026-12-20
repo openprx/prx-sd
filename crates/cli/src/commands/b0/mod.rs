@@ -297,9 +297,8 @@ impl B0Service {
     }
 
     /// Without eBPF there is no B0 side of rule K.
-    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+    #[cfg(all(target_os = "linux", not(feature = "ebpf")))]
     #[expect(clippy::unused_self, reason = "the same call as on Linux with eBPF")]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub const fn rule_k(&self) -> Option<prx_sd_realtime::rule_k::B0RuleK> {
         None
     }
