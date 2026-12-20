@@ -8,8 +8,9 @@
 //! the manifest request, and the signature file is fetched from that tag.
 //! Every body is read under a cap.
 
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reqwest::Url;
@@ -35,6 +36,10 @@ pub enum UpdateSource {
     /// A mirror base URL (4.2). `https`, or `http` when the host is a
     /// loopback address or `allow_plain_http` is set by the operator.
     Mirror { base: String, allow_plain_http: bool },
+    /// An offline local directory containing a signed mirror layout (`v1/` or
+    /// flat tag/manifest/sig/asset files). Subject to identical signature,
+    /// manifest, index, and asset verification as network sources.
+    Directory { root: PathBuf },
 }
 
 /// The client's own version and user agent.
@@ -103,6 +108,9 @@ impl Layout {
         let (text, github, explicit) = match src {
             UpdateSource::GitHub => (GITHUB_BASE, true, false),
             UpdateSource::Mirror { base, allow_plain_http } => (base.as_str(), false, *allow_plain_http),
+            UpdateSource::Directory { .. } => {
+                return Err(UpdateError::network("directory source does not use HTTP layout"));
+            }
         };
         let base = Url::parse(text.trim_end_matches('/')).map_err(|_| UpdateError::network("invalid source URL"))?;
         if !base.username().is_empty() || base.password().is_some() || base.query().is_some() {
@@ -189,13 +197,21 @@ impl Layout {
     }
 }
 
-/// The HTTP side of one run. Blocking: it owns a private current-thread
-/// runtime, so it must not be used from inside an async runtime (callers
-/// use `spawn_blocking`).
+/// Transport backend of [`Fetcher`].
+enum FetcherKind {
+    Http {
+        layout: Layout,
+        client: reqwest::Client,
+        runtime: tokio::runtime::Runtime,
+    },
+    Directory {
+        root: PathBuf,
+    },
+}
+
+/// The transport side of one update run (HTTP or offline directory).
 pub struct Fetcher {
-    layout: Layout,
-    client: reqwest::Client,
-    runtime: tokio::runtime::Runtime,
+    inner: FetcherKind,
 }
 
 /// The outcome of one capped GET.
@@ -208,6 +224,16 @@ impl Fetcher {
     /// `extra_root` is a PEM root added to the built-in roots; only the
     /// `test-hooks` build passes one (a loopback TLS mirror in tests).
     pub fn new(src: &UpdateSource, info: &ClientInfo, extra_root: Option<&[u8]>) -> Result<Self, UpdateError> {
+        if let UpdateSource::Directory { root } = src {
+            let meta = std::fs::symlink_metadata(root)
+                .map_err(|_| UpdateError::network("offline source directory not readable"))?;
+            if !meta.file_type().is_dir() {
+                return Err(UpdateError::network("offline source is not a directory"));
+            }
+            return Ok(Self {
+                inner: FetcherKind::Directory { root: root.clone() },
+            });
+        }
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(UpdateError::io_msg(
                 "the update client must not run inside an async runtime",
@@ -232,38 +258,48 @@ impl Fetcher {
             .build()
             .map_err(|e| UpdateError::io(&e))?;
         Ok(Self {
-            layout,
-            client,
-            runtime,
+            inner: FetcherKind::Http {
+                layout,
+                client,
+                runtime,
+            },
         })
     }
 
     /// Fetches the manifest of `kind` (cap `cap`) and the tag of its
     /// publication.
     pub fn manifest(&self, kind: SetKind, cap: u64) -> Result<FetchedManifest, FetchError> {
-        let url = self
-            .layout
-            .manifest(kind)
-            .map_err(|_| FetchError::Network("invalid URL".into()))?;
-        let mut bytes = Vec::new();
-        let got = self.get(url, cap, &mut bytes, &mut |_| {})?;
-        let tag = got
-            .first_redirect
-            .as_ref()
-            .and_then(|target| self.layout.tag_of_redirect(kind, target))
-            .ok_or_else(|| FetchError::Network("source did not redirect to a tagged manifest".into()))?;
-        Ok(FetchedManifest { tag, bytes })
+        match &self.inner {
+            FetcherKind::Http { layout, .. } => {
+                let url = layout
+                    .manifest(kind)
+                    .map_err(|_| FetchError::Network("invalid URL".into()))?;
+                let mut bytes = Vec::new();
+                let got = self.get(url, cap, &mut bytes, &mut |_| {})?;
+                let tag = got
+                    .first_redirect
+                    .as_ref()
+                    .and_then(|target| layout.tag_of_redirect(kind, target))
+                    .ok_or_else(|| FetchError::Network("source did not redirect to a tagged manifest".into()))?;
+                Ok(FetchedManifest { tag, bytes })
+            }
+            FetcherKind::Directory { root } => read_dir_manifest(root, kind, cap),
+        }
     }
 
     /// Fetches the signature file of `kind` from `tag` (cap `cap`).
     pub fn signature(&self, kind: SetKind, tag: &str, cap: u64) -> Result<Vec<u8>, FetchError> {
-        let url = self
-            .layout
-            .signature(kind, tag)
-            .map_err(|_| FetchError::Network("invalid URL".into()))?;
-        let mut bytes = Vec::new();
-        self.get(url, cap, &mut bytes, &mut |_| {})?;
-        Ok(bytes)
+        match &self.inner {
+            FetcherKind::Http { layout, .. } => {
+                let url = layout
+                    .signature(kind, tag)
+                    .map_err(|_| FetchError::Network("invalid URL".into()))?;
+                let mut bytes = Vec::new();
+                self.get(url, cap, &mut bytes, &mut |_| {})?;
+                Ok(bytes)
+            }
+            FetcherKind::Directory { root } => read_dir_signature(root, kind, tag, cap),
+        }
     }
 
     /// Streams the asset `name` of `tag` into `sink`, at most `cap` bytes;
@@ -276,21 +312,32 @@ impl Fetcher {
         sink: &mut dyn Write,
         progress: &mut dyn FnMut(u64),
     ) -> Result<u64, FetchError> {
-        let url = self
-            .layout
-            .asset(tag, name)
-            .map_err(|_| FetchError::Network("invalid URL".into()))?;
-        Ok(self.get(url, cap, sink, progress)?.len)
+        match &self.inner {
+            FetcherKind::Http { layout, .. } => {
+                let url = layout
+                    .asset(tag, name)
+                    .map_err(|_| FetchError::Network("invalid URL".into()))?;
+                Ok(self.get(url, cap, sink, progress)?.len)
+            }
+            FetcherKind::Directory { root } => stream_dir_asset(root, tag, name, cap, sink, progress),
+        }
     }
 
     fn get(&self, url: Url, cap: u64, sink: &mut dyn Write, progress: &mut dyn FnMut(u64)) -> Result<Got, FetchError> {
+        let FetcherKind::Http {
+            layout,
+            client,
+            runtime,
+        } = &self.inner
+        else {
+            return Err(FetchError::Network("HTTP get called on non-HTTP source".into()));
+        };
         let timeout = BASE_TIMEOUT.saturating_add(Duration::from_secs(cap / MIN_RATE));
-        self.runtime.block_on(async {
+        runtime.block_on(async {
             let mut url = url;
             let mut first_redirect = None;
             for hop in 0..=MAX_REDIRECTS {
-                let response = self
-                    .client
+                let response = client
                     .get(url.clone())
                     .timeout(timeout)
                     .send()
@@ -309,7 +356,7 @@ impl Fetcher {
                     let next = url
                         .join(location)
                         .map_err(|_| FetchError::Network("invalid redirect".into()))?;
-                    if !self.layout.redirect_allowed(&next) {
+                    if !layout.redirect_allowed(&next) {
                         return Err(FetchError::Network("redirect refused".into()));
                     }
                     if first_redirect.is_none() {
@@ -343,6 +390,133 @@ impl Fetcher {
             Err(FetchError::Network("too many redirects".into()))
         })
     }
+}
+
+fn safe_basename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+fn read_regular_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FetchError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(FetchError::NotFound),
+        Err(e) => return Err(FetchError::Network(format!("offline read failed: {e}"))),
+    };
+    if !meta.file_type().is_file() {
+        return Err(FetchError::Network("offline source entry is not a regular file".into()));
+    }
+    if meta.len() > cap {
+        return Err(FetchError::TooLarge);
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| FetchError::Network(format!("offline open failed: {e}")))?;
+    let mut out = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let mut limited = std::io::Read::by_ref(&mut file).take(cap.saturating_add(1));
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| FetchError::Network(format!("offline read failed: {e}")))?;
+    if u64::try_from(out.len()).unwrap_or(u64::MAX) > cap {
+        return Err(FetchError::TooLarge);
+    }
+    Ok(out)
+}
+
+fn read_dir_manifest(root: &Path, kind: SetKind, cap: u64) -> Result<FetchedManifest, FetchError> {
+    let v1_manifest = root.join("v1").join(format!("{kind}.manifest.json"));
+    let flat_manifest = root.join(format!("{kind}.manifest.json"));
+    let (bytes, manifest_path) = match read_regular_capped(&v1_manifest, cap) {
+        Ok(b) => (b, v1_manifest),
+        Err(FetchError::NotFound) => (read_regular_capped(&flat_manifest, cap)?, flat_manifest),
+        Err(e) => return Err(e),
+    };
+    // Resolve publication tag from sibling `.tag` file or from the manifest's `full.tag`.
+    let tag_file = manifest_path.with_extension("tag");
+    let tag = if let Ok(raw) = read_regular_capped(&tag_file, 128) {
+        let s = String::from_utf8(raw)
+            .map_err(|_| FetchError::Network("offline tag file is not UTF-8".into()))?
+            .trim()
+            .to_string();
+        if !is_tag(&s) {
+            return Err(FetchError::Network("offline tag is invalid".into()));
+        }
+        s
+    } else {
+        let parsed = crate::manifest::Manifest::parse(&bytes, kind)
+            .map_err(|_| FetchError::Network("offline manifest has no valid publication tag".into()))?;
+        parsed.full.tag
+    };
+    Ok(FetchedManifest { tag, bytes })
+}
+
+fn read_dir_signature(root: &Path, kind: SetKind, tag: &str, cap: u64) -> Result<Vec<u8>, FetchError> {
+    if !is_tag(tag) {
+        return Err(FetchError::Network("invalid offline tag".into()));
+    }
+    let tagged = root
+        .join("v1")
+        .join("tags")
+        .join(tag)
+        .join(format!("{kind}.manifest.json.sig"));
+    match read_regular_capped(&tagged, cap) {
+        Ok(b) => Ok(b),
+        Err(FetchError::NotFound) => read_regular_capped(&root.join(format!("{kind}.manifest.json.sig")), cap),
+        Err(e) => Err(e),
+    }
+}
+
+fn stream_dir_asset(
+    root: &Path,
+    tag: &str,
+    name: &str,
+    cap: u64,
+    sink: &mut dyn Write,
+    progress: &mut dyn FnMut(u64),
+) -> Result<u64, FetchError> {
+    if !is_tag(tag) || !safe_basename(name) {
+        return Err(FetchError::Network("invalid offline asset path".into()));
+    }
+    let tagged = root.join("v1").join("assets").join(tag).join(name);
+    let path = if std::fs::symlink_metadata(&tagged).is_ok() {
+        tagged
+    } else {
+        let flat = root.join(name);
+        if std::fs::symlink_metadata(&flat).is_err() {
+            return Err(FetchError::NotFound);
+        }
+        flat
+    };
+    let meta =
+        std::fs::symlink_metadata(&path).map_err(|e| FetchError::Network(format!("offline stat failed: {e}")))?;
+    if !meta.file_type().is_file() {
+        return Err(FetchError::Network("offline asset is not a regular file".into()));
+    }
+    if meta.len() > cap {
+        return Err(FetchError::TooLarge);
+    }
+    let mut file = std::fs::File::open(&path).map_err(|e| FetchError::Network(format!("offline open failed: {e}")))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| FetchError::Network(format!("offline read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if total > cap {
+            return Err(FetchError::TooLarge);
+        }
+        let slice = buf.get(..n).unwrap_or(&[]);
+        sink.write_all(slice)
+            .map_err(|_| FetchError::Network("local write failed".into()))?;
+        progress(total);
+    }
+    Ok(total)
 }
 
 fn describe(err: &reqwest::Error) -> String {

@@ -414,6 +414,9 @@ enum Commands {
         /// Override the update server URL.
         #[arg(long)]
         server_url: Option<String>,
+        /// Update from an offline directory containing a signed mirror layout.
+        #[arg(long, value_name = "DIR")]
+        from_dir: Option<PathBuf>,
     },
     /// Manage engine configuration.
     Config {
@@ -893,7 +896,8 @@ async fn main() -> Result<()> {
             check_only,
             force,
             server_url,
-        } => commands::update::run(check_only, force, server_url, &data_dir).await,
+            from_dir,
+        } => commands::update::run(check_only, force, server_url, from_dir, &data_dir).await,
         Commands::Config { action } => commands::config::run(action, &data_dir),
         Commands::Info { json, refresh } => commands::info::run(&data_dir, json, refresh),
         Commands::Import { path } => commands::import::run(&path, &data_dir),

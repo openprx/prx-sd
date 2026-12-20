@@ -40,6 +40,13 @@ impl SignedSet {
         self.path.join(TREE)
     }
 
+    /// The per-generation derived hash database (`db/`), kept strictly outside
+    /// the verified `tree/` directory so index verification never sees derived
+    /// files.
+    pub fn db_path(&self) -> PathBuf {
+        self.path.join("db")
+    }
+
     /// The set directory (`manifest.json`, `index.json`, `tree/`, `db/`).
     pub fn set_path(&self) -> &std::path::Path {
         &self.path

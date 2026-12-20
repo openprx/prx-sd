@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -142,7 +142,13 @@ pub(super) fn configured_server_url(trust: &DataDirTrust) -> Option<String> {
     load_custom_server_url(trust).filter(|url| !url.trim().is_empty())
 }
 
-pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data_dir: &Path) -> Result<()> {
+pub async fn run(
+    check_only: bool,
+    force: bool,
+    server_url: Option<String>,
+    from_dir: Option<PathBuf>,
+    data_dir: &Path,
+) -> Result<()> {
     // An untrusted data directory is never updated (audit N2): as root with a
     // user's data directory, nothing is written into it. The decision is
     // made once, and every read and write of the update goes below the
@@ -153,6 +159,9 @@ pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data
     let Some(work) = trust.trusted_dir() else {
         anyhow::bail!("{}", prx_sd_core::untrusted_data_dir_message(data_dir));
     };
+    if let Some(offline_root) = from_dir {
+        return run_signed_offline_update(work.to_path_buf(), offline_root, check_only, force).await;
+    }
     // Every run, even when already current, repairs the modes of what an
     // earlier version installed (P008 2b-F): the loader skips rule files
     // writable by group or others. It runs before the gate, so that it also
@@ -188,6 +197,63 @@ pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data
         refresh_yara_summary(work, &trust);
     }
     result
+}
+
+async fn run_signed_offline_update(work: PathBuf, offline_root: PathBuf, check_only: bool, force: bool) -> Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let keys = prx_sd_updater::keys::compiled_default()
+            .map_err(|e| anyhow::anyhow!("signing keyring unavailable: {e}"))?;
+        let version = prx_sd_updater::Semver::parse(env!("CARGO_PKG_VERSION")).unwrap_or(prx_sd_updater::Semver {
+            major: 0,
+            minor: 2,
+            patch: 3,
+        });
+        let coord = prx_sd_updater::UpdateCoordinator::new(&work, version);
+        let src = prx_sd_updater::UpdateSource::Directory { root: offline_root };
+        let opts = prx_sd_updater::UpdateOptions {
+            check_only,
+            reinstall_same_serial: force,
+            ..prx_sd_updater::UpdateOptions::default()
+        };
+        let report = coord
+            .run(&keys, &src, &[prx_sd_updater::SetKind::Signatures], &opts, &|_| {})
+            .map_err(|e| anyhow::anyhow!("offline signed update failed: {e}"))?;
+        match report.outcome(prx_sd_updater::SetKind::Signatures) {
+            Some(prx_sd_updater::KindResult::Updated { serial, .. }) => {
+                println!(
+                    "{} Installed signed signatures generation {serial}.",
+                    "OK".green().bold()
+                );
+                Ok(())
+            }
+            Some(prx_sd_updater::KindResult::UpToDate { serial }) => {
+                println!(
+                    "{} Signed signatures generation {serial} is up to date.",
+                    "OK".green().bold()
+                );
+                Ok(())
+            }
+            Some(prx_sd_updater::KindResult::UpdateAvailable { serial, .. }) => {
+                println!(
+                    "{} Signed signatures update available: generation {serial}.",
+                    "UPDATE".yellow().bold()
+                );
+                Ok(())
+            }
+            Some(prx_sd_updater::KindResult::Refused { error }) => {
+                anyhow::bail!("offline signed update refused: {error}")
+            }
+            Some(prx_sd_updater::KindResult::Unavailable) | None => {
+                anyhow::bail!("no signed signatures release found in offline source")
+            }
+            Some(prx_sd_updater::KindResult::RolledBack { serial, .. }) => {
+                println!("{} Rolled back signatures to generation {serial}.", "OK".green().bold());
+                Ok(())
+            }
+        }
+    })
+    .await
+    .context("offline update task panicked")?
 }
 
 /// The newest commit of `main` of the signature repository.
@@ -672,7 +738,7 @@ mod tests {
             .unwrap();
         let server = serve_github(listener, github_like_tarball(), 2);
         let dir = tempfile::tempdir().unwrap();
-        run(false, false, None, dir.path()).await.unwrap();
+        run(false, false, None, None, dir.path()).await.unwrap();
         let requests = server.join().unwrap();
         // Audit 2026-12-14 F3: the tarball asked for is the commit read,
         // never the moving head of `main`.
@@ -827,9 +893,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().canonicalize().unwrap().join("data");
         std::fs::create_dir_all(data.join("signatures")).unwrap();
-        let err = run(false, false, Some("https://updates.example.invalid".to_string()), &data)
-            .await
-            .unwrap_err();
+        let err = run(
+            false,
+            false,
+            Some("https://updates.example.invalid".to_string()),
+            None,
+            &data,
+        )
+        .await
+        .unwrap_err();
         assert!(
             format!("{err:#}").contains("cannot update from a self-hosted server"),
             "{err:#}"
@@ -843,7 +915,7 @@ mod tests {
             r#"{"update_server_url": "https://updates.example.invalid"}"#,
         )
         .unwrap();
-        let err = run(true, false, None, &data).await.unwrap_err();
+        let err = run(true, false, None, None, &data).await.unwrap_err();
         assert!(format!("{err:#}").contains("update_server_url"), "{err:#}");
         let trust = super::super::decide_data_dir(&data);
         assert_eq!(

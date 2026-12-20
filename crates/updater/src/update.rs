@@ -54,10 +54,13 @@ pub struct TestHooks {
 /// Options of an update run.
 #[derive(Debug, Clone, Copy)]
 pub struct UpdateOptions<'a> {
-    /// Stop after the version check (and 7a) and report.
+    /// Stop after the version check (and 7a) and report. Writes nothing to disk.
     pub check_only: bool,
     /// Skip only the `blocked` check.
     pub force: bool,
+    /// Re-validate and reinstall even when the offered serial matches the
+    /// current serial, without bypassing the `blocked` check.
+    pub reinstall_same_serial: bool,
     /// The wall clock.
     pub clock: &'a dyn Clock,
     /// Consumer validators for `trust-data` and `models`.
@@ -73,6 +76,7 @@ impl Default for UpdateOptions<'static> {
         Self {
             check_only: false,
             force: false,
+            reinstall_same_serial: false,
             clock: &SystemClock,
             validators: Validators::default(),
             bad_signature_retry: BAD_SIGNATURE_RETRY,
@@ -122,7 +126,7 @@ fn free_space(store: &Store, opts: &UpdateOptions<'_>) -> Option<u64> {
 struct Run<'a> {
     crypto: &'a Crypto,
     keys: &'a Keyring,
-    store: &'a Store,
+    store: Option<&'a Store>,
     fetcher: &'a Fetcher,
     client: &'a ClientInfo,
     opts: &'a UpdateOptions<'a>,
@@ -134,8 +138,9 @@ struct Run<'a> {
 ///
 /// Takes the exclusive lock (else [`UpdateError::Busy`]), runs crash
 /// recovery, removes leftover staging directories, then runs 6.4 per kind.
-/// A refusal of one kind is reported in its outcome and does not stop the
-/// others.
+/// When `opts.check_only` is true, opens the store read-only and performs zero
+/// disk writes. A refusal of one kind is reported in its outcome and does not
+/// stop the others.
 ///
 /// After an outcome of [`KindResult::Updated`] the caller reloads the
 /// consumers of that kind (6.4 step 20).
@@ -149,15 +154,25 @@ pub fn update(
     progress: &dyn Fn(UpdateProgress),
 ) -> Result<UpdateReport, UpdateError> {
     let crypto = prx_sd_crypto::crypto().map_err(|_| UpdateError::CryptoUnavailable)?;
-    let store = Store::open(data_dir)?;
-    let _lock = store.lock()?;
     let wall = opts.clock.now();
-    let (mut state, rebuilt) = store.load(crypto, keys, wall)?;
-    if rebuilt {
-        store.save(&state)?;
-    }
-    let mut warnings = store::recover(&store, &mut state, crypto, keys, wall)?;
-    store::remove_staging_leftovers(&store);
+    let (store_opt, _lock, mut state, mut warnings) = if opts.check_only {
+        let store_opt = Store::open_existing(data_dir)?;
+        let state = match store_opt.as_ref() {
+            Some(s) => s.load(crypto, keys, wall)?.0,
+            None => State::default(),
+        };
+        (store_opt, None, state, Vec::new())
+    } else {
+        let store = Store::open(data_dir)?;
+        let lock = store.lock()?;
+        let (mut state, rebuilt) = store.load(crypto, keys, wall)?;
+        if rebuilt {
+            store.save(&state)?;
+        }
+        let warnings = store::recover(&store, &mut state, crypto, keys, wall)?;
+        store::remove_staging_leftovers(&store);
+        (Some(store), Some(lock), state, warnings)
+    };
     #[cfg(feature = "test-hooks")]
     let extra_root = opts.hooks.tls_root_pem;
     #[cfg(not(feature = "test-hooks"))]
@@ -166,7 +181,7 @@ pub fn update(
     let run = Run {
         crypto,
         keys,
-        store: &store,
+        store: store_opt.as_ref(),
         fetcher: &fetcher,
         client,
         opts,
@@ -198,7 +213,10 @@ pub fn update(
                 KindResult::Refused { error }
             }
         };
-        if let Err(e) = store.save(&state) {
+        if !opts.check_only
+            && let Some(store) = store_opt.as_ref()
+            && let Err(e) = store.save(&state)
+        {
             tracing::warn!(error = %e, "could not record the update check");
         }
         outcomes.push(KindOutcome { kind, result });
@@ -331,8 +349,13 @@ fn update_kind(run: &Run<'_>, state: &mut State, kind: SetKind) -> Result<KindRe
         return Err(UpdateError::Blocked { serial: serial.get() });
     }
     if ks.current == Some(serial) {
-        resign_unchanged(run, state, kind, &manifest, &verified, epoch, advance)?;
-        return Ok(KindResult::UpToDate { serial });
+        if run.opts.check_only {
+            return Ok(KindResult::UpToDate { serial });
+        }
+        if !run.opts.reinstall_same_serial {
+            resign_unchanged(run, state, kind, &manifest, &verified, epoch, advance)?;
+            return Ok(KindResult::UpToDate { serial });
+        }
     }
     if run.opts.check_only {
         return Ok(KindResult::UpdateAvailable {
@@ -355,7 +378,10 @@ fn resign_unchanged(
     epoch: u32,
     advance: bool,
 ) -> Result<(), UpdateError> {
-    let dir = run.store.kind_dir(kind)?;
+    let Some(store) = run.store else {
+        return Ok(());
+    };
+    let dir = store.kind_dir(kind)?;
     let Some(set_dir) = dir.open_dir(&manifest.serial.dir_name())? else {
         return Ok(());
     };
@@ -377,7 +403,7 @@ fn resign_unchanged(
         ks.highest_digest = Some(manifest.index.digest);
     }
     ks.raise_time_floor(manifest.created, wall, epoch, advance);
-    run.store.save(state)?;
+    store.save(state)?;
     tracing::info!(kind = %kind, epoch, "stored manifest signature replaced by a newer key's");
     Ok(())
 }
@@ -403,8 +429,11 @@ fn install(
     verified: &Verified,
     epoch: u32,
 ) -> Result<KindResult, UpdateError> {
+    let store = run
+        .store
+        .ok_or_else(|| UpdateError::io_msg("store not opened for install"))?;
     let ks = state.kind(kind);
-    let dir = run.store.kind_dir(kind)?;
+    let dir = store.kind_dir(kind)?;
     let serial = manifest.serial;
     let name = serial.dir_name();
     // 8: plan.
@@ -438,7 +467,7 @@ fn install(
             .size
             .saturating_add(manifest.full.size)
             .saturating_add(limits.saturating_mul(2));
-        if free_space(run.store, run.opts).is_some_and(|free| free < needed) {
+        if free_space(store, run.opts).is_some_and(|free| free < needed) {
             return Err(UpdateError::InsufficientSpace);
         }
         let staging_name = format!("{STAGING_PREFIX}{name}-{}", random_hex16()?);
@@ -483,7 +512,7 @@ fn install(
         force: run.opts.force,
     };
     state.kind_mut(kind).pending = Some(pending.clone());
-    run.store.save(state)?;
+    store.save(state)?;
     hook(run.opts, FailPoint::BeforeSwitch)?;
     // 17: switch.
     write_pointer(&dir, serial)?;
@@ -493,7 +522,7 @@ fn install(
     let ks = state.kind_mut(kind);
     commit_install(ks, &pending, manifest.created, wall);
     let ks = ks.clone();
-    run.store.save(state)?;
+    store.save(state)?;
     // 19: prune.
     prune(&dir, &ks);
     tracing::info!(kind = %kind, serial = %serial, "signed set installed");

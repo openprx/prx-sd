@@ -101,6 +101,7 @@ fn validate_signatures(staging: &Dir, tree: &Dir, index: &Index) -> Result<(), V
     let mut problems = Vec::new();
     let mut entries: Vec<HashEntry> = Vec::new();
     let mut has_yara = false;
+    let mut has_ioc = false;
     for path in index.files.keys() {
         let top = path.split('/').next().unwrap_or_default();
         match top {
@@ -115,6 +116,7 @@ fn validate_signatures(staging: &Dir, tree: &Dir, index: &Index) -> Result<(), V
                 Err(p) => problems.push(p),
             },
             "ioc" => {
+                has_ioc = true;
                 if let Err(p) = read_text(tree, path, cap) {
                     problems.push(p);
                 }
@@ -123,6 +125,9 @@ fn validate_signatures(staging: &Dir, tree: &Dir, index: &Index) -> Result<(), V
             "yara" => has_yara = true,
             _ => {}
         }
+    }
+    if entries.is_empty() && !has_yara && !has_ioc {
+        problems.push("empty signature set: must contain at least one hash, YARA rule, or IOC".to_string());
     }
     if has_yara {
         match YaraEngine::load_rules(&tree.child_path("yara")) {

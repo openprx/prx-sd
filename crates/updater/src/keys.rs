@@ -148,6 +148,12 @@ pub fn compiled(crypto: &Crypto) -> Result<Keyring, CryptoError> {
     Keyring::from_table(crypto, &EPOCHS)
 }
 
+/// The compiled keyring using the workspace's default cryptographic provider.
+pub fn compiled_default() -> Result<Keyring, crate::UpdateError> {
+    let crypto = prx_sd_crypto::crypto().map_err(|_| crate::UpdateError::CryptoUnavailable)?;
+    compiled(crypto).map_err(|_| crate::UpdateError::CryptoUnavailable)
+}
+
 /// The pinned keys of the compiled table (3.2 `pinned_keys`).
 pub fn pinned_keys(crypto: &Crypto) -> Result<PinnedKeys, CryptoError> {
     Ok(compiled(crypto)?.pinned)

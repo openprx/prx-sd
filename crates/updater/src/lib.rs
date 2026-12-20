@@ -26,6 +26,7 @@
 
 mod archive;
 pub mod community;
+mod coordinator;
 mod error;
 mod fsx;
 mod grammar;
@@ -45,6 +46,7 @@ mod validate;
 
 use chrono::{DateTime, Utc};
 
+pub use coordinator::{ActiveGeneration, LocalOverlayPaths, UpdateCoordinator};
 pub use error::{SigRefusal, UpdateError};
 pub use grammar::{Semver, Serial};
 pub use keys::{Keyring, PinEpoch, RoleFloors};
