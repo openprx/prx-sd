@@ -99,6 +99,14 @@ const READ_ONLY_CLOSE_WAIT: Duration = Duration::from_secs(5);
 fn read_write_options() -> EnvOpenOptions {
     let mut options = EnvOpenOptions::new();
     options.map_size(MAP_SIZE).max_dbs(MAX_DBS);
+    // SAFETY: `NO_TLS` (`MDB_NOTLS`) ties reader lock-table slots to each
+    // transaction instead of thread-local storage while keeping LMDB's lock
+    // table and full durability. Without `NO_TLS`, fanotify closing `lock.mdb`
+    // in the daemon drops the POSIX lock and a concurrent CLI reader can clear
+    // the cached TLS slot (`MDB_BAD_RSLOT`).
+    unsafe {
+        options.flags(EnvFlags::NO_TLS);
+    }
     options
 }
 
@@ -108,12 +116,11 @@ fn read_write_options() -> EnvOpenOptions {
 fn read_only_options() -> EnvOpenOptions {
     let mut options = EnvOpenOptions::new();
     options.max_dbs(MAX_DBS);
-    // SAFETY: `READ_ONLY` (`MDB_RDONLY`) is not one of the flags heed calls
-    // unsafe (`NO_SYNC`, `NO_META_SYNC`, `NO_LOCK`): the environment keeps
-    // LMDB's reader lock table, so reads stay consistent with a concurrent
-    // writer in another process. `flags` is an `unsafe fn` for every flag.
+    // SAFETY: `READ_ONLY` (`MDB_RDONLY`) and `NO_TLS` (`MDB_NOTLS`) keep
+    // LMDB's reader lock table and durability while avoiding TLS slot reuse
+    // (`MDB_BAD_RSLOT`). `flags` is an `unsafe fn` for every flag.
     unsafe {
-        options.flags(EnvFlags::READ_ONLY);
+        options.flags(EnvFlags::READ_ONLY | EnvFlags::NO_TLS);
     }
     options
 }

@@ -1946,6 +1946,27 @@ static __always_inline void entry_exec(struct task_struct *p, struct linux_binpr
     ep->eflags = ef;
 
     bool interp = idb & ID_INTERP;
+    /*
+     * dpkg-deb (EP_PKGMGR, PT_PKGFILE) extracts control.tar into /var/lib/dpkg/tmp.ci
+     * via trusted /usr/bin/tar. Keep PT_PKGFILE strictly off shells/scripts/untrusted
+     * children (PT_FORK_NOCOPY), and grant it only to a trusted non-interpreter "tar"
+     * whose direct parent is a PT_PKGFILE package manager.
+     */
+    if (!sd && exe_trusted && !chain_untrusted && !interp && !(idb & ID_SHELL) && t &&
+        governed(flags) && !(flags & PT_PKGFILE)) {
+        char comm[8] = {};
+        BPF_CORE_READ_STR_INTO(&comm, p, comm);
+        if (comm[0] == 't' && comm[1] == 'a' && comm[2] == 'r' && comm[3] == '\0') {
+            struct task_struct *pp = p->real_parent;
+            struct task_struct *pl = pp ? leader_of(pp) : NULL;
+            if (pl) {
+                struct entry_proc *pe = ep_get(pl, false);
+                struct proc_trust *pt = trust_get(pl, false);
+                if (pe && (pe->eflags & EP_PKGMGR) && pt && (pt->flags & PT_PKGFILE))
+                    __sync_fetch_and_or(&t->flags, PT_PKGFILE);
+            }
+        }
+    }
     bool need_argv = has_bpf_loop && ((!shebang && interp && grammar) || (shebang && tool));
     struct parse_res r = {};
     r.outcome = OUT_STOP;
@@ -2350,6 +2371,10 @@ int BPF_PROG(entry_open_h6, struct file *file)
     if (!active_for(cur))
         return 0;
     if (!entry_open_reads(file))
+        return 0;
+    /* do_open_execat sets FMODE_EXEC (0x20) in f_flags before bprm_execve;
+     * executing a #! script from a shell is not an H-6 source/import. */
+    if (BPF_CORE_READ(file, f_flags) & 0x20)
         return 0;
     struct task_struct *l = leader_of(cur);
     if (!l)

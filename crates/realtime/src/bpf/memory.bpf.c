@@ -2292,9 +2292,12 @@ int mem_sweep_vma(struct bpf_iter__task_vma *ctx)
     struct obj_key *want = bpf_map_lookup_elem(&mem_sweep_obj, &zero);
     if (!want || !keys_eq(&k, want))
         return 0;
+    struct task_struct *l = leader_of(task);
+    if (!l)
+        return 0;
     struct sweep_rec r = {};
-    r.tgid = BPF_CORE_READ(task, tgid);
-    r.start_boottime = BPF_CORE_READ(task, start_boottime);
+    r.tgid = BPF_CORE_READ(l, pid);
+    r.start_boottime = BPF_CORE_READ(l, start_boottime);
     bpf_seq_write(ctx->meta->seq, &r, sizeof(r));
     return 0;
 }

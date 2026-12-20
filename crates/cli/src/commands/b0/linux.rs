@@ -575,6 +575,7 @@ fn resync(ctx: &B0Context, registry: &B0Registry<B0Context>, full: bool) -> Resu
     if !generations.is_empty() {
         store.set_write_generations(generations)?;
     }
+    trust_self_exe(ctx);
     out.change = Some(TrustChange {
         inserted,
         removed,
@@ -620,6 +621,42 @@ fn load_one(
             let _ = maps.release_reservation(&snap);
             Err(e)
         }
+    }
+}
+
+/// Trusts the running `sd` binary (`/proc/self/exe`) in `trusted_inode` when
+/// it passes the install trust boundary (regular file, root-owned, not group-
+/// or world-writable). Without this, an `/usr/local/bin/sd` install restarted
+/// by systemd while `selfprot` is pinned in absent mode is marked
+/// `PT_UNTRUSTED` on exec and refused `bpf()` with `-EPERM`.
+fn trust_self_exe(ctx: &B0Context) {
+    let Ok(file) = File::open("/proc/self/exe") else {
+        return;
+    };
+    let Ok(md) = file.metadata() else {
+        return;
+    };
+    if !md.is_file() || md.uid() != 0 || md.mode() & 0o022 != 0 {
+        return;
+    }
+    let maps = ctx.runtime.maps();
+    if maps.file_trusted(&file, 0).ok() == Some(true) {
+        return;
+    }
+    let Ok(snap) = maps.write_snapshot(&file) else {
+        return;
+    };
+    if let Err(e) = maps.trust_file(
+        &file,
+        &snap,
+        taint::TrustClass::PackageVerified,
+        0,
+        taint::TRUST_ANY_UID,
+    ) {
+        let _ = maps.release_reservation(&snap);
+        tracing::warn!("self-binary trust load failed: {e:#}");
+    } else {
+        tracing::info!("self binary trusted in kernel map");
     }
 }
 
@@ -960,16 +997,38 @@ impl Worker {
     }
 
     fn run(&mut self, cmd: &mpsc::Receiver<Cmd>) {
+        let mut last_tick = Instant::now();
         let kind = loop {
-            match cmd.recv_timeout(TICK) {
+            match cmd.try_recv() {
                 Ok(Cmd::Stop(kind)) => break kind,
                 Ok(Cmd::MonitorReady) => {
                     self.monitor_ready = true;
                     self.maybe_ready();
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break StopKind::Deliberate,
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => break StopKind::Deliberate,
             }
+            let wait = TICK.saturating_sub(last_tick.elapsed());
+            match self.events.recv_timeout(wait) {
+                Ok(ev) => {
+                    self.handle_event(ev);
+                    self.drain_events();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => match cmd.recv_timeout(wait) {
+                    Ok(Cmd::Stop(kind)) => break kind,
+                    Ok(Cmd::MonitorReady) => {
+                        self.monitor_ready = true;
+                        self.maybe_ready();
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break StopKind::Deliberate,
+                },
+            }
+            if last_tick.elapsed() < TICK {
+                continue;
+            }
+            last_tick = Instant::now();
             if let Err(e) = self.step() {
                 tracing::error!("default protection failed: {e:#}");
                 break StopKind::Failure;
@@ -1043,19 +1102,23 @@ impl Worker {
         }
     }
 
-    fn drain_events(&mut self) {
+    fn handle_event(&mut self, ev: prx_sd_realtime::taint::TaintEvent) {
         let now_ms = prx_sd_trust::now_ms();
+        let gov = events::record_gov_written(&self.ctx.store, &self.ctx.table, &ev, now_ms);
+        if gov == Some(GovRecord::Recorded) {
+            let _ = self.ctx.runtime.maps().remove_trusted(&ev.obj);
+        }
+        self.audit.event(&ev, gov);
+        tell_refusal(&ev, &self.ctx.origins);
+        if ev.kind == prx_sd_realtime::taint::EventKind::ListedCommand {
+            self.listed_command(&ev);
+        }
+        self.registry.on_taint_event(&mut self.ctx, &ev);
+    }
+
+    fn drain_events(&mut self) {
         while let Ok(ev) = self.events.try_recv() {
-            let gov = events::record_gov_written(&self.ctx.store, &self.ctx.table, &ev, now_ms);
-            if gov == Some(GovRecord::Recorded) {
-                let _ = self.ctx.runtime.maps().remove_trusted(&ev.obj);
-            }
-            self.audit.event(&ev, gov);
-            tell_refusal(&ev, &self.ctx.origins);
-            if ev.kind == prx_sd_realtime::taint::EventKind::ListedCommand {
-                self.listed_command(&ev);
-            }
-            self.registry.on_taint_event(&mut self.ctx, &ev);
+            self.handle_event(ev);
         }
     }
 

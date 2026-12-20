@@ -96,6 +96,7 @@ const EACCES: i32 = 13;
 // Not in the libc crate's Linux constants.
 const F_SETSIG: libc::c_int = memory::F_SETSIG as libc::c_int;
 const F_SETOWN_EX: libc::c_int = memory::F_SETOWN_EX as libc::c_int;
+const F_OWNER_TID: libc::c_int = 0;
 const F_OWNER_PID: libc::c_int = 1;
 const FIOSETOWN: libc::Ioctl = memory::FIOSETOWN as libc::Ioctl;
 /// The uid of the runtime directories the tests create under `/run/user`.
@@ -551,6 +552,10 @@ fn sigio(owner: i32, sig: i32, how: Option<&str>) -> i32 {
             return errno();
         }
         let r = match how {
+            Some("tid") => {
+                let ex: [libc::c_int; 2] = [F_OWNER_TID, owner];
+                libc::fcntl(p[0], F_SETOWN_EX, ex.as_ptr())
+            }
             Some("ex") => {
                 let ex: [libc::c_int; 2] = [F_OWNER_PID, owner];
                 libc::fcntl(p[0], F_SETOWN_EX, ex.as_ptr())
@@ -614,7 +619,10 @@ fn sigio_self(sig: i32) -> i32 {
         libc::sigemptyset(&raw mut set);
         libc::sigaddset(&raw mut set, sig);
         libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
-        let e = sigio(std::process::id() as i32, sig, None);
+        // Target the calling thread (tid) so libtest's unblocked main thread
+        // does not swallow and ignore a process-directed SIGWINCH.
+        let tid = libc::syscall(libc::SYS_gettid) as i32;
+        let e = sigio(tid, sig, Some("tid"));
         if e != 0 {
             return e;
         }
@@ -2690,11 +2698,18 @@ fn governed_write_of_mapped_trusted_lib_marks_mappers_hijacked_t2() {
     let _svc = h.services();
     let lib = h.path("libswept.so");
     fs::write(&lib, vec![0u8; 8192]).unwrap();
-    h.trust(&lib, 0);
+    let key = h.trust(&lib, 0);
     let mut m = h.trusted(&[format!("mapx,{}", s(&lib)), "wait".to_owned()]);
     assert_eq!(m.result("mapx"), 0);
     let g = h.governed(&[format!("openw,{}", s(&lib))]);
-    assert!(h.wait_flag(m.pid(), PT_HIJACKED), "the mapper is marked by the sweep");
+    assert!(
+        h.wait_flag(m.pid(), PT_HIJACKED),
+        "the mapper is marked by the sweep (pending={:?}, mappers={:?}, m_entry={:?}, g_entry={:?})",
+        h.maps.sweep_pending(),
+        h.maps.sweep_mappers(&key),
+        h.entry(m.pid()),
+        h.entry(g.pid()),
+    );
     assert_eq!(g.result("openw"), 0, "the writer resumes after the sweep");
     m.go();
 }

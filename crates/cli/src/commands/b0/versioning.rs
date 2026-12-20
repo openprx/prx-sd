@@ -652,6 +652,9 @@ impl State {
                 let content = read_head(&file, usize::try_from(md.size()).unwrap_or(0));
                 self.snapshots.lock().put((md.dev(), md.ino()), content);
             }
+            if self.protects(&path) {
+                self.keep_protected(&path, &file, &md);
+            }
             return;
         }
         let writer = std::fs::read_link(format!("/proc/{}/exe", c.pid)).unwrap_or_default();
@@ -1029,16 +1032,20 @@ impl State {
         {
             self.governed_created(&path, &md);
         }
-        if tree.is_none()
-            && self.protects(&path)
-            && let Some((file, md)) = c
+        if tree.is_none() && self.protects(&path) {
+            if let Some((_, md)) = c
                 .obj
                 .as_ref()
                 .and_then(open_regular)
                 .or_else(|| open_path_regular(&path))
-        {
-            self.trusted_created(&path, &md);
-            self.keep_protected(&path, &file, &md);
+            {
+                self.trusted_created(&path, &md);
+            }
+            // Do not hardlink a freshly-created protected file before
+            // `trusted_closed` runs: `linkat()` bumps `ctime` and breaks
+            // `network_derived` lookup for R2-5 reversion. Clean files are
+            // mirrored in `trusted_closed` after the check passes.
+            return;
         }
         if !versions::in_scope(&path, &self.homes.read()) {
             return;
@@ -1242,11 +1249,18 @@ impl State {
                 continue;
             }
             follow.tree_stopped(&path, "B0.RuleM.MassDestruction", m.member.tgid, tree, true);
+            // Drop PRX-SD's own version-store mirror link before quarantine so
+            // it does not refuse our mirror as `hard_linked`; genuine external
+            // hard links keep nlink > 1 and remain refused.
+            if let Some(store) = self.store_for(md.dev(), &path) {
+                let _ = store.drop_mirror(md.dev(), md.ino());
+            }
+            let stamp_md = std::fs::metadata(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap_or(md);
             follow.quarantine(
                 &path,
                 "B0.RuleM.MassDestruction",
                 Some(&crate::commands::rule_k::ScanEvidence {
-                    stamp: prx_sd_safefs::stamp::FileStamp::of(&md),
+                    stamp: prx_sd_safefs::stamp::FileStamp::of(&stamp_md),
                     detection_type: "behaviour".into(),
                 }),
             );

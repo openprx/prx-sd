@@ -711,54 +711,10 @@ static __always_inline __u32 absent_open_kind(struct file *file, struct proc_tru
 /* ── Both tiers: tree_created, stopped processes, listeners ──────────── */
 
 /*
- * An open that created its file (FMODE_CREATED: open(O_CREAT) on a local
- * filesystem creates through ->create or ->atomic_open, never vfs_create)
- * records it for a governed creator; tier 2 absent mode stops or kills here.
+ * sp_file_open (fentry/security_file_open) lives below t1_file_open so it can
+ * share is_blk/kctl_match/set_refused/refused for Tier 2 raw-disk and
+ * kernel-control enforcement.
  */
-SEC("fentry/security_file_open")
-int BPF_PROG(sp_file_open, struct file *file)
-{
-    struct task_struct *cur = bpf_get_current_task_btf();
-    struct proc_trust *p = governed_current(cur);
-    if (!p)
-        return 0;
-    __u32 fmode = BPF_CORE_READ(file, f_mode);
-    if (fmode & FMODE_CREATED) {
-        created(p, BPF_CORE_READ(file, f_inode));
-        if (sd_absent()) {
-            struct obj_key k = {};
-            struct inode *inode = BPF_CORE_READ(file, f_inode);
-            if (inode)
-                obj_key_of(inode, &k, NULL);
-            emit(EV_SP_ABSENT, cur, p->tree_id, p->flags, ABS_CREATE, &k);
-        }
-    }
-    if (resumed_by_other(p) && ((fmode & FMODE_WRITE) || (BPF_CORE_READ(file, f_flags) & O_TRUNC))) {
-        struct obj_key rk = {};
-        struct inode *inode = BPF_CORE_READ(file, f_inode);
-        if (inode)
-            obj_key_of(inode, &rk, NULL);
-        absent_kill(cur, p, ABS_KILL_RESUMED, &rk);
-        return 0;
-    }
-    if (tier1_progs || !sd_absent())
-        return 0;
-    struct obj_key k = {};
-    switch (absent_open_kind(file, p, &k)) {
-    case AO_SET:
-        absent_kill(cur, p, ABS_KILL_SET, &k);
-        break;
-    case AO_DOC:
-        absent_kill(cur, p, ABS_KILL_DOC, &k);
-        break;
-    case AO_WRITE:
-        absent_stop(cur, p, ABS_STOP_WRITE, &k);
-        break;
-    default:
-        break;
-    }
-    return 0;
-}
 
 /* A process stopped by absent mode that someone else resumed writes: killed before the data moves (KC-12). */
 SEC("fentry/security_file_permission")
@@ -1279,6 +1235,74 @@ SEC("fmod_ret/security_file_open")
 int BPF_PROG(sp_t1_file_open_fmod, struct file *file)
 {
     return t1_file_open(file);
+}
+
+/*
+ * An open that created its file (FMODE_CREATED: open(O_CREAT) on a local
+ * filesystem creates through ->create or ->atomic_open, never vfs_create)
+ * records it for a governed creator; in tier 2 it also kills governed openers
+ * of raw block devices (A2) and kernel-control writes (A5) where fanotify
+ * FAN_OPEN_PERM is unsupported by the kernel, and stops or kills in absent mode.
+ */
+SEC("fentry/security_file_open")
+int BPF_PROG(sp_file_open, struct file *file)
+{
+    struct task_struct *cur = bpf_get_current_task_btf();
+    struct proc_trust *p = governed_current(cur);
+    if (!p)
+        return 0;
+    __u32 fmode = BPF_CORE_READ(file, f_mode);
+    if (fmode & FMODE_CREATED) {
+        created(p, BPF_CORE_READ(file, f_inode));
+        if (sd_absent()) {
+            struct obj_key k = {};
+            struct inode *inode = BPF_CORE_READ(file, f_inode);
+            if (inode)
+                obj_key_of(inode, &k, NULL);
+            emit(EV_SP_ABSENT, cur, p->tree_id, p->flags, ABS_CREATE, &k);
+        }
+    }
+    __u32 fflags = BPF_CORE_READ(file, f_flags);
+    bool write = (fmode & FMODE_WRITE) || (fflags & O_TRUNC);
+    if (resumed_by_other(p) && write) {
+        struct obj_key rk = {};
+        struct inode *inode = BPF_CORE_READ(file, f_inode);
+        if (inode)
+            obj_key_of(inode, &rk, NULL);
+        absent_kill(cur, p, ABS_KILL_RESUMED, &rk);
+        return 0;
+    }
+    if (tier1_progs)
+        return 0;
+    struct inode *inode = BPF_CORE_READ(file, f_inode);
+    struct dentry *d = BPF_CORE_READ(file, f_path.dentry);
+    if (inode && is_blk(inode)) {
+        set_refused(cur, p, 2, write ? SOP_WRITE : SOP_READ, 0, NULL);
+        bpf_send_signal(SIGKILL);
+        return 0;
+    }
+    if (write && d && kctl_match(d)) {
+        refused(cur, p, SPR_KCTL);
+        bpf_send_signal(SIGKILL);
+        return 0;
+    }
+    if (!sd_absent())
+        return 0;
+    struct obj_key k = {};
+    switch (absent_open_kind(file, p, &k)) {
+    case AO_SET:
+        absent_kill(cur, p, ABS_KILL_SET, &k);
+        break;
+    case AO_DOC:
+        absent_kill(cur, p, ABS_KILL_DOC, &k);
+        break;
+    case AO_WRITE:
+        absent_stop(cur, p, ABS_STOP_WRITE, &k);
+        break;
+    default:
+        break;
+    }
+    return 0;
 }
 
 /*

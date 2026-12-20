@@ -106,6 +106,7 @@ impl Setup {
         }
         let child = cmd
             .env("NO_COLOR", "1")
+            .env("PRX_SD_LOG_PATHS", "1")
             .stdin(Stdio::null())
             .stdout(fs::File::create(&self.stdout).unwrap())
             .stderr(fs::File::create(&self.stderr).unwrap())

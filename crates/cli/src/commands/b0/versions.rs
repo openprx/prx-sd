@@ -618,6 +618,27 @@ impl Store {
         Ok(true)
     }
 
+    /// Removes PRX-SD's own mirror link for `(dev, ino)` when present.
+    /// Used before quarantining an offending file so our own version mirror
+    /// does not trigger the `hard_linked` quarantine refusal while genuine
+    /// external hard links stay refused.
+    pub fn drop_mirror(&self, dev: u64, ino: u64) -> bool {
+        let (shard, name) = mirror_name(dev, ino);
+        let Ok(m) = fsat::open_existing_dir(&self.root, OsStr::new("m"), euid()) else {
+            return false;
+        };
+        let Ok(d) = fsat::open_existing_dir(&m, OsStr::new(&shard), euid()) else {
+            return false;
+        };
+        let Some(f) = fsat::entry_facts(&d, OsStr::new(&name)).ok().flatten() else {
+            return false;
+        };
+        if (f.stamp.dev, f.stamp.ino) != (dev, ino) {
+            return false;
+        }
+        fsat::unlink_file(&d, OsStr::new(&name)).is_ok()
+    }
+
     /// The mirror entry of an object, when there is one: its link count.
     pub fn mirror_links(&self, dev: u64, ino: u64) -> Option<u64> {
         let (shard, name) = mirror_name(dev, ino);
@@ -1420,5 +1441,24 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(std::fs::read(&pam).unwrap(), b"trusted pam module");
+    }
+
+    #[test]
+    fn drop_mirror_reduces_link_count_to_one() {
+        let t = tempfile::tempdir().unwrap();
+        let mount = t.path().join("fs");
+        std::fs::create_dir_all(&mount).unwrap();
+        let store = Store::open_or_create(&mount).unwrap();
+        let script = mount.join("enc.sh");
+        std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+        let md = std::fs::metadata(&script).unwrap();
+        let (shard, name) = mirror_name(md.dev(), md.ino());
+        let shard_dir = mount.join(".prx-sd-versions").join("m").join(&shard);
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        std::fs::hard_link(&script, shard_dir.join(&name)).unwrap();
+        assert_eq!(std::fs::metadata(&script).unwrap().nlink(), 2);
+        assert!(store.drop_mirror(md.dev(), md.ino()));
+        assert_eq!(std::fs::metadata(&script).unwrap().nlink(), 1);
+        assert!(!store.drop_mirror(md.dev(), md.ino()));
     }
 }
