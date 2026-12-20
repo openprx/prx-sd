@@ -354,7 +354,7 @@ fn run_op(f: &[&str]) -> i32 {
                 let mut line = String::new();
                 let mut ready = false;
                 while out.read_line(&mut line).unwrap_or(0) > 0 {
-                    if line.contains("RESULT listen 0") {
+                    if line.contains("R listen 0") {
                         ready = true;
                         break;
                     }
@@ -362,7 +362,7 @@ fn run_op(f: &[&str]) -> i32 {
                 }
                 let rc = if ready { run_op(&["connect", f[2]]) } else { -1 };
                 if f.get(3).copied() == Some("hold") {
-                    println!("RESULT selfserve_child {rc}");
+                    println!("R selfserve_child {rc}");
                     let _ = std::io::stdout().flush();
                     let mut wait_line = String::new();
                     let _ = std::io::stdin().read_line(&mut wait_line);
@@ -396,6 +396,11 @@ fn run_op(f: &[&str]) -> i32 {
             }
             // A key this process (its tree) adds, then reads.
             "keyown" => {
+                // Join a fresh session keyring owned by this tree before adding a key,
+                // so add_key does not write to the parent test process's session keyring.
+                if libc::syscall(libc::SYS_keyctl, 1, std::ptr::null::<libc::c_char>()) < 0 {
+                    return errno();
+                }
                 let id = libc::syscall(
                     libc::SYS_add_key,
                     c("user").as_ptr(),
@@ -2686,11 +2691,12 @@ fn governed_write_of_mapped_trusted_lib_marks_mappers_hijacked_t2() {
     let lib = h.path("libswept.so");
     fs::write(&lib, vec![0u8; 8192]).unwrap();
     h.trust(&lib, 0);
-    let m = h.trusted(&[format!("mapx,{}", s(&lib))]);
+    let mut m = h.trusted(&[format!("mapx,{}", s(&lib)), "wait".to_owned()]);
     assert_eq!(m.result("mapx"), 0);
     let g = h.governed(&[format!("openw,{}", s(&lib))]);
     assert!(h.wait_flag(m.pid(), PT_HIJACKED), "the mapper is marked by the sweep");
     assert_eq!(g.result("openw"), 0, "the writer resumes after the sweep");
+    m.go();
 }
 
 #[test]

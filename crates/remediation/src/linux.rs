@@ -185,7 +185,10 @@ impl ProcessRef {
                 }
                 Handle::Pidfd(fd)
             }
-            Err(rustix::io::Errno::SRCH) => return Ok(None),
+            // ESRCH: no such task. EINVAL (with valid pid and empty flags):
+            // the pid now names a non-leader thread, so the original
+            // thread-group leader is gone.
+            Err(rustix::io::Errno::SRCH | rustix::io::Errno::INVAL) => return Ok(None),
             Err(e) if pidfd_fallback_allowed(e) => {
                 let Some(ticks) = start_ticks(pid) else {
                     return Ok(None);

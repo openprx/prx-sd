@@ -140,6 +140,7 @@ struct HelperState {
     listeners: Vec<TcpListener>,
     udps: Vec<UdpSocket>,
     unix_listeners: Vec<UnixListener>,
+    unix_dgrams: Vec<UnixDatagram>,
 }
 
 fn res<T>(r: std::io::Result<T>) -> String {
@@ -246,6 +247,13 @@ impl HelperState {
             "unixlisten" => match UnixListener::bind(w[1]) {
                 Ok(l) => {
                     self.unix_listeners.push(l);
+                    "ok".to_owned()
+                }
+                Err(e) => res::<()>(Err(e)),
+            },
+            "unixdgbind" => match UnixDatagram::bind(w[1]) {
+                Ok(u) => {
+                    self.unix_dgrams.push(u);
                     "ok".to_owned()
                 }
                 Err(e) => res::<()>(Err(e)),
@@ -958,27 +966,27 @@ fn p1_reverse_order_refuses_open() {
 fn p1_loopback_and_unix_never_count() {
     let mut h = H::new();
     let (tport, uport) = (free_port(), free_port());
+    let sockdir = h.path("socks");
+    fs::create_dir_all(&sockdir).unwrap();
+    fs::set_permissions(&sockdir, fs::Permissions::from_mode(0o777)).unwrap();
+    let sock = sockdir.join("app.sock");
+    let dg = sockdir.join("app.dgram");
+    // Bound as NOBODY so selfprot's root-daemon Unix socket refusal does not interfere.
     let mut svc = h.user_service(
         "appsvc",
         0,
         &s(&[
             &format!("listen 127.0.0.1 {tport}"),
             &format!("udpbind 127.0.0.1 {uport}"),
+            &format!("unixlisten {}", sock.display()),
+            &format!("unixdgbind {}", dg.display()),
             "wait",
         ]),
     );
-    svc.at_wait(2);
-    let sock = h.path("app.sock");
-    let ul = UnixListener::bind(&sock).unwrap();
-    std::thread::spawn(move || {
-        for c in ul.incoming().flatten() {
-            let mut c = c;
-            let mut b = [0u8; 8];
-            let _ = c.read(&mut b);
-        }
-    });
-    let dg = h.path("app.dgram");
-    let _udg = UnixDatagram::bind(&dg).unwrap();
+    for i in 0..4 {
+        assert_eq!(svc.errno(i), 0, "svc step {i}");
+    }
+    svc.at_wait(4);
     let doc = h.document("notes.md");
     let (mut p, e) = h.governed(&s(&[
         &format!("read {}", doc.display()),
@@ -994,6 +1002,7 @@ fn p1_loopback_and_unix_never_count() {
     h.pump(Duration::from_millis(500));
     assert_eq!(h.shown(), 0);
     assert_eq!(h.tree_flags(e.tree_id) & taint::TS_NET_CONNECTED, 0);
+    svc.go();
 }
 
 /// Within one tree the flag is in the map before the read completes, so a
@@ -1744,7 +1753,9 @@ fn p1_received_socket_prompts() {
 #[ignore = "root only: BPF; run in the disposable VM lane"]
 fn p1_accepted_inbound_connection_prompts() {
     let mut h = H::new();
-    let doc = h.document("keys.txt");
+    let doc = h.path("home/Documents/keys.txt");
+    fs::write(&doc, b"private document").unwrap();
+    let doc_key = h.key(&doc);
     let port = {
         let l = TcpListener::bind((REMOTE1, 0)).unwrap();
         l.local_addr().unwrap().port()
@@ -1762,6 +1773,8 @@ fn p1_accepted_inbound_connection_prompts() {
     assert_eq!(p.errno(1), 0);
     p.at_wait(2);
     let mut c = b0_net_support::tcp(SocketAddr::from((REMOTE1, port))).unwrap();
+    // Mark after handshake so net_egress does not drop SYN-ACK; readheld triggers net_file_permission.
+    h.net.maps().mark_document(&doc_key, DOC_DOC).unwrap();
     p.go();
     assert_eq!(p.errno(3), 0);
     assert_eq!(p.errno(4), 0);
@@ -1781,7 +1794,9 @@ fn p1_accepted_inbound_connection_prompts() {
 fn p1_egress_backstop_drops_after_doc_read() {
     let mut h = H::new();
     let sink = TcpSink::bind(REMOTE1);
-    let doc = h.document("backstop.pdf");
+    let doc = h.path("home/Documents/backstop.pdf");
+    fs::write(&doc, b"private document").unwrap();
+    let doc_key = h.key(&doc);
     let (mut p, e) = h.governed(&s(&[
         &format!("hold {}", doc.display()),
         &tcp_to(&sink),
@@ -1793,6 +1808,8 @@ fn p1_egress_backstop_drops_after_doc_read() {
     assert_eq!(p.errno(0), 0);
     assert_eq!(p.errno(1), 0);
     p.at_wait(2);
+    // Mark after open+connect so readheld triggers net_file_permission on the held fd.
+    h.net.maps().mark_document(&doc_key, DOC_DOC).unwrap();
     p.go();
     assert_eq!(p.errno(3), 0);
     let _ = p.errno(4);

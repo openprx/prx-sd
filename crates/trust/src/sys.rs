@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::path::Path;
 
-use heed::{Env, EnvOpenOptions};
+use heed::{Env, EnvFlags, EnvOpenOptions};
 
 /// Opens the trust environment at `dir` read-write.
 // The trust store is the second LMDB environment of the product, owned by
@@ -17,6 +17,16 @@ use heed::{Env, EnvOpenOptions};
 pub fn open_env(dir: &Path, map_size: usize, max_dbs: u32) -> heed::Result<Env> {
     let mut options = EnvOpenOptions::new();
     options.map_size(map_size).max_dbs(max_dbs);
+    // SAFETY: `NO_TLS` (`MDB_NOTLS`) ties reader lock-table slots to each
+    // transaction instead of thread-local storage; it preserves LMDB's reader
+    // lock table and full durability (none of `NO_LOCK`, `NO_SYNC`, or
+    // `NO_META_SYNC` is set). Without `NO_TLS`, any fanotify open+close of
+    // `lock.mdb` in the daemon drops the process's POSIX fcntl lock, allowing
+    // a concurrent CLI process's stale-reader check to clear the daemon's
+    // cached TLS slot and fail subsequent reads with `MDB_BAD_RSLOT`.
+    unsafe {
+        options.flags(EnvFlags::NO_TLS);
+    }
     // SAFETY: LMDB maps `data.mdb` into memory and requires that no other
     // process writes the files outside LMDB and that no other opener uses
     // an incompatible configuration. The caller (`TrustStore::open`) first
@@ -24,9 +34,10 @@ pub fn open_env(dir: &Path, map_size: usize, max_dbs: u32) -> heed::Result<Env> 
     // and that `data.mdb` and `lock.mdb` are its own regular files not
     // writable by others, so no other unprivileged user can write them. The trust
     // directory is opened only by this function, always with these options
-    // (map size and database count) and without `NO_LOCK`, `NO_SYNC` or
-    // `NO_META_SYNC`, so every opener shares LMDB's lock table; heed refuses
-    // a second open in this process with other options (`BadOpenOptions`).
+    // (map size, database count, and `NO_TLS`) and without `NO_LOCK`,
+    // `NO_SYNC` or `NO_META_SYNC`, so every opener shares LMDB's lock table;
+    // heed refuses a second open in this process with other options
+    // (`BadOpenOptions`).
     unsafe { options.open(dir) }
 }
 

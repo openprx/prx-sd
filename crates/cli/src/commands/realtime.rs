@@ -1122,10 +1122,15 @@ fn print_fanotify_result(path: &Path, result: &prx_sd_core::ScanResult) {
         ThreatLevel::Malicious => format!("{}", "MALICIOUS".red().bold()),
     };
     let threat_info = result.threat_name.as_deref().map_or_default(|n| format!(" ({n})"));
+    let shown_path = if crate::logredact::wanted() {
+        crate::logredact::cut(&path.display().to_string())
+    } else {
+        path.display().to_string()
+    };
     println!(
         "[FANOTIFY] {} {} → {}{}",
         chrono::Local::now().format("%H:%M:%S"),
-        path.display(),
+        shown_path,
         level_str,
         threat_info,
     );

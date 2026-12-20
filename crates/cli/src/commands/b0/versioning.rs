@@ -425,6 +425,30 @@ impl State {
             })
     }
 
+    /// Whether `file` holds a trusted entry in the kernel map: hardlinking
+    /// such a file would bump its `ctime` and invalidate its trust identity.
+    fn is_trusted_object(&self, file: &File) -> bool {
+        matches!(
+            self.maps.object_key(file),
+            Ok(Some(k)) if self.maps.trusted(&k).ok().flatten().is_some()
+        )
+    }
+
+    /// Whether `path` lives inside a home application location where
+    /// baseline-learned and self-updated executables reside (not user
+    /// documents); hardlinking files there bumps `ctime` and races with
+    /// self-update learning.
+    fn in_home_app_location(&self, path: &Path) -> bool {
+        let homes = self.homes.read();
+        homes.iter().any(|h| {
+            path.strip_prefix(h).is_ok_and(|rel| {
+                prx_sd_trust::baseline::HOME_LOCATIONS
+                    .iter()
+                    .any(|loc| rel.starts_with(loc))
+            })
+        })
+    }
+
     /// Mirrors the object now at the protected name `path`.
     fn keep_protected(&self, path: &Path, file: &File, md: &std::fs::Metadata) {
         let Some(store) = self.store_for(md.dev(), path) else {
@@ -433,7 +457,13 @@ impl State {
         if store.dev != md.dev() {
             return;
         }
-        match store.mirror(file, &Facts::of(md, 0)) {
+        let facts = Facts::of(md, 0);
+        let res = if self.is_trusted_object(file) {
+            store.mirror_copy(file, &facts)
+        } else {
+            store.mirror(file, &facts)
+        };
+        match res {
             Ok(_) => {
                 let mut p = self.protected.lock();
                 if p.len() < 2 * setview::PROTECTED_MAX || p.contains_key(path) {
@@ -1031,7 +1061,7 @@ impl State {
                 tracing::warn!("version record: {e:#}");
             }
             Self::insert_bounded(&self.copied, (tree, md.dev(), md.ino()));
-        } else {
+        } else if !self.is_trusted_object(&file) && !self.in_home_app_location(&path) {
             mirror(&store, &file, &md);
         }
     }
@@ -1099,7 +1129,11 @@ impl State {
                 }
             } else if self.protects(&to_path) {
                 self.keep_protected(&to_path, &file, &md);
-            } else if to_scope && let Some(store) = self.store_for(md.dev(), &to_path) {
+            } else if to_scope
+                && !self.is_trusted_object(&file)
+                && !self.in_home_app_location(&to_path)
+                && let Some(store) = self.store_for(md.dev(), &to_path)
+            {
                 mirror(&store, &file, &md);
             }
             return;
@@ -1489,7 +1523,10 @@ fn mirror_walk(st: &State, roots: &[PathBuf]) -> usize {
             {
                 d.mark_file(&file);
             }
-            if let Some(store) = st.store_for(md.dev(), e.path()) {
+            if !st.is_trusted_object(&file)
+                && !st.in_home_app_location(e.path())
+                && let Some(store) = st.store_for(md.dev(), e.path())
+            {
                 let facts = Facts::of(&md, 0);
                 if matches!(store.mirror(&file, &facts), Ok(true)) {
                     n += 1;

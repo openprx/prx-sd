@@ -54,8 +54,8 @@ use crate::commands::trust::{BaselineJob, baseline_blocking, baseline_engine, ef
 
 const _: () = assert!(GOV_RECOVERED == audit::GOV_RECOVERED_AUX);
 
-/// How long [`Running::start`] waits for stage 1.
-const START_WAIT: Duration = Duration::from_secs(30);
+/// How long [`Running::start`] waits for stage 1 (loading BPF objects and attaching components).
+const START_WAIT: Duration = Duration::from_secs(120);
 /// The main loop's period.
 const TICK: Duration = Duration::from_millis(50);
 /// Status publication.
@@ -629,7 +629,13 @@ fn self_check_system_trust(ctx: &B0Context) {
     let maps = ctx.runtime.maps();
     let mut ok_count = 0usize;
     let mut checked = 0usize;
-    for path in ["/usr/bin/true", "/bin/sh", "/usr/bin/date"] {
+    for path in [
+        "/usr/bin/true",
+        "/bin/sh",
+        "/usr/bin/date",
+        "/usr/bin/su",
+        "/usr/bin/dpkg",
+    ] {
         let p = Path::new(path);
         if !p.exists() {
             continue;

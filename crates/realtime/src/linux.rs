@@ -842,10 +842,18 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
             if !context.running.load(Ordering::Relaxed) {
                 break;
             }
-            // EAGAIN from non-blocking read — sleep briefly.
+            // EAGAIN from non-blocking read — wait on poll(2) so incoming
+            // permission events wake the reader immediately while keeping
+            // liveness stamps fresh at most every 100 ms when idle.
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             if errno == libc::EAGAIN || errno == libc::EINTR {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                let mut pfd = libc::pollfd {
+                    fd: fanotify_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` is a valid single-element pollfd pointing to `fanotify_fd`.
+                let _ = unsafe { libc::poll(&raw mut pfd, 1, 100) };
                 continue;
             }
             tracing::error!("fanotify read error: {}", std::io::Error::last_os_error());

@@ -272,9 +272,27 @@ pub struct Homes {
 }
 
 impl Homes {
-    /// Homes read from the passwd database text: accounts whose shell is not
-    /// `nologin` or `false`, plus `/root` (design 1.6, M8).
+    /// Homes read from the passwd database text: accounts whose shell is a
+    /// login shell (excluding `nologin`, `false`, and utility shells such as
+    /// `sync`/`halt`/`shutdown`) and whose home is not a system directory,
+    /// plus `/root` (design 1.6, M8).
     pub fn from_passwd(passwd: &str) -> Self {
+        const NON_LOGIN_SHELLS: [&str; 6] = ["nologin", "false", "sync", "halt", "shutdown", "poweroff"];
+        const SYSTEM_DIRS: [&str; 13] = [
+            "/bin",
+            "/sbin",
+            "/usr",
+            "/usr/bin",
+            "/usr/sbin",
+            "/lib",
+            "/lib64",
+            "/etc",
+            "/var",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/nonexistent",
+        ];
         let mut homes = vec!["/root".to_owned()];
         for line in passwd.lines() {
             let fields: Vec<&str> = line.split(':').collect();
@@ -282,11 +300,11 @@ impl Homes {
                 continue;
             };
             let shell_name = shell.rsplit('/').next().unwrap_or_default();
-            if shell.is_empty() || shell_name == "nologin" || shell_name == "false" || !home.starts_with('/') {
+            if shell.is_empty() || NON_LOGIN_SHELLS.contains(&shell_name) || !home.starts_with('/') {
                 continue;
             }
             let home = home.trim_end_matches('/');
-            if !home.is_empty() && !homes.iter().any(|h| h == home) {
+            if !home.is_empty() && !SYSTEM_DIRS.contains(&home) && !homes.iter().any(|h| h == home) {
                 homes.push(home.to_owned());
             }
         }
@@ -462,5 +480,20 @@ mod tests {
         assert!(name_matches("python*", "python3.12"));
         assert!(name_matches("lua*", "lua"));
         assert!(!name_matches("python*", "ipython"));
+    }
+
+    #[test]
+    fn from_passwd_excludes_utility_accounts_and_system_dirs() {
+        let passwd = "\
+root:x:0:0:root:/root:/bin/bash
+sync:x:4:65534:sync:/bin:/bin/sync
+halt:x:7:0:halt:/sbin:/sbin/halt
+shutdown:x:6:0:shutdown:/sbin:/sbin/shutdown
+daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+weird:x:99:99:weird:/usr/bin:/bin/sh
+alice:x:1000:1000::/home/alice:/bin/bash
+";
+        let h = Homes::from_passwd(passwd);
+        assert_eq!(h.homes, vec!["/root".to_owned(), "/home/alice".to_owned()]);
     }
 }

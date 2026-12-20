@@ -588,6 +588,36 @@ impl Store {
         }
     }
 
+    /// Copies the open file into the protected-file mirror without hardlinking
+    /// the original inode (preserving `ctime` on trusted code files such as
+    /// PAM modules); `false` when a copy for `(facts.dev, facts.ino)` already
+    /// exists.
+    pub fn mirror_copy(&self, file: &File, facts: &Facts) -> Result<bool> {
+        use std::io::Seek as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (shard, name) = mirror_name(facts.dev, facts.ino);
+        let d = self.dir(&["p", &shard])?;
+        if fsat::entry_facts(&d, OsStr::new(&name))?.is_some() {
+            return Ok(false);
+        }
+        let tmp = format!("{name}.tmp");
+        let _ = fsat::unlink_file(&d, OsStr::new(&tmp));
+        let mut dst = fsat::create_file_exclusive(&d, OsStr::new(&tmp)).context("protected mirror copy")?;
+        let mut src = file.try_clone().context("clone source for protected mirror")?;
+        src.seek(std::io::SeekFrom::Start(0))?;
+        if let Err(e) = std::io::copy(&mut src, &mut dst) {
+            let _ = fsat::unlink_file(&d, OsStr::new(&tmp));
+            return Err(e).context("copy protected mirror");
+        }
+        let _ = dst.set_permissions(std::fs::Permissions::from_mode(facts.mode & 0o7777));
+        if let Err(e) = fsat::rename_within(&d, OsStr::new(&tmp), OsStr::new(&name)) {
+            let _ = fsat::unlink_file(&d, OsStr::new(&tmp));
+            return Err(e).context("commit protected mirror");
+        }
+        Ok(true)
+    }
+
     /// The mirror entry of an object, when there is one: its link count.
     pub fn mirror_links(&self, dev: u64, ino: u64) -> Option<u64> {
         let (shard, name) = mirror_name(dev, ino);
@@ -659,21 +689,26 @@ impl Store {
     }
 
     /// Links the mirrored object `(dev, ino)` back at `name` in `dir`
-    /// (which must not exist). False when the mirror holds no such object.
+    /// (which must not exist). Checks the hard-link mirror `m/` first and
+    /// falls back to the copy mirror `p/` used for trusted code files.
+    /// False when neither mirror holds such an object.
     pub fn relink_mirror(&self, dev: u64, ino: u64, dir: &Dir, name: &OsStr) -> Result<bool> {
         let (shard, mname) = mirror_name(dev, ino);
-        let Ok(m) = fsat::open_existing_dir(&self.root, OsStr::new("m"), euid()) else {
-            return Ok(false);
-        };
-        let Ok(d) = fsat::open_existing_dir(&m, OsStr::new(&shard), euid()) else {
-            return Ok(false);
-        };
-        match fsat::entry_facts(&d, OsStr::new(&mname))? {
-            Some(f) if f.stamp.dev == dev && f.stamp.ino == ino => {}
-            _ => return Ok(false),
+        if let Ok(m) = fsat::open_existing_dir(&self.root, OsStr::new("m"), euid())
+            && let Ok(d) = fsat::open_existing_dir(&m, OsStr::new(&shard), euid())
+            && matches!(fsat::entry_facts(&d, OsStr::new(&mname))?, Some(f) if f.stamp.dev == dev && f.stamp.ino == ino)
+        {
+            fsat::link_between(&d, OsStr::new(&mname), dir, name).context("link the original back")?;
+            return Ok(true);
         }
-        fsat::link_between(&d, OsStr::new(&mname), dir, name).context("link the original back")?;
-        Ok(true)
+        if let Ok(p) = fsat::open_existing_dir(&self.root, OsStr::new("p"), euid())
+            && let Ok(d) = fsat::open_existing_dir(&p, OsStr::new(&shard), euid())
+            && fsat::entry_facts(&d, OsStr::new(&mname))?.is_some()
+        {
+            fsat::link_between(&d, OsStr::new(&mname), dir, name).context("link the protected copy back")?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Keeps `file`'s content in the trash; returns the trash name.
@@ -1353,5 +1388,37 @@ mod tests {
             !store.relink_mirror(dev, ino + 1, &dir, OsStr::new("other")).unwrap(),
             "no mirror, nothing linked"
         );
+    }
+
+    #[test]
+    fn mirror_copy_preserves_source_ctime_and_restores_replaced_file() {
+        let t = tempfile::tempdir().unwrap();
+        let mount = t.path().join("fs");
+        let sec = mount.join("security");
+        std::fs::create_dir_all(&sec).unwrap();
+        let store = Store::open_or_create(&mount).unwrap();
+        let pam = sec.join("pam_unix.so");
+        std::fs::write(&pam, b"trusted pam module").unwrap();
+        let before = std::fs::metadata(&pam).unwrap();
+        let file = File::open(&pam).unwrap();
+        assert!(store.mirror_copy(&file, &Facts::of(&before, 0)).unwrap());
+        assert!(!store.mirror_copy(&file, &Facts::of(&before, 0)).unwrap());
+        let after = std::fs::metadata(&pam).unwrap();
+        assert_eq!(
+            (before.ctime(), before.ctime_nsec(), before.nlink()),
+            (after.ctime(), after.ctime_nsec(), after.nlink()),
+            "mirror_copy must not link or bump ctime on the trusted source inode"
+        );
+        let evil = sec.join("evil.so");
+        std::fs::write(&evil, b"trojan").unwrap();
+        std::fs::rename(&evil, &pam).unwrap();
+        let dir = open_dir_path(&sec).unwrap();
+        let _ = store.move_to_trash(&dir, OsStr::new("pam_unix.so")).unwrap();
+        assert!(
+            store
+                .relink_mirror(before.dev(), before.ino(), &dir, OsStr::new("pam_unix.so"))
+                .unwrap()
+        );
+        assert_eq!(std::fs::read(&pam).unwrap(), b"trusted pam module");
     }
 }
