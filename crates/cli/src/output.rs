@@ -67,9 +67,9 @@ pub fn print_scan_result(result: &ScanResult, colored: bool) {
         }
         ProjectedVerdict::Incomplete(_) => {
             if colored {
-                "INCOMPLETE".yellow().bold().to_string()
+                "SUSPICIOUS (INCOMPLETE)".yellow().bold().to_string()
             } else {
-                "INCOMPLETE".to_string()
+                "SUSPICIOUS (INCOMPLETE)".to_string()
             }
         }
         ProjectedVerdict::Clean => {

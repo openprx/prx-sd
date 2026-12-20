@@ -375,7 +375,7 @@ fn render_html_report(
 
   <div class="summary">
     <div class="stat">
-      <div class="label">Scanned</div>
+      <div class="label">Total Files</div>
       <div class="value">{scanned_display}</div>
     </div>
     <div class="stat">

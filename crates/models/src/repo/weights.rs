@@ -99,6 +99,7 @@ pub const fn magic_label(magic: HeadMagic) -> &'static str {
 }
 
 /// Extensions that name an executable or a script.
+#[cfg_attr(not(unix), allow(dead_code))]
 const EXECUTABLE_SUFFIXES: [&str; 17] = [
     "exe", "dll", "so", "dylib", "bat", "cmd", "ps1", "sh", "vbs", "js", "jar", "msi", "scr", "com", "hta", "lnk",
     "elf",
@@ -106,6 +107,7 @@ const EXECUTABLE_SUFFIXES: [&str; 17] = [
 
 /// File name prefixes of the Python modules a repository ships for
 /// `trust_remote_code` loading, and the inference-handler convention.
+#[cfg_attr(not(unix), allow(dead_code))]
 const RUNTIME_PY_PREFIXES: [&str; 11] = [
     "modeling_",
     "configuration_",
@@ -123,6 +125,7 @@ const RUNTIME_PY_PREFIXES: [&str; 11] = [
 /// PM-REPO-008 by name alone: an executable suffix, or a Python file outside
 /// the runtime layouts. `referenced` is true when a sibling config's
 /// `auto_map` names the file.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn unexpected_by_name(name: &str, referenced: bool) -> bool {
     let Some(ext) = extension(name) else {
         return false;
@@ -138,6 +141,7 @@ pub fn unexpected_by_name(name: &str, referenced: bool) -> bool {
 }
 
 /// Whether the head of a file that is not weights is an executable or script.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const fn unexpected_by_magic(magic: HeadMagic) -> bool {
     matches!(magic.class(), HeadClass::Executable | HeadClass::Script)
 }

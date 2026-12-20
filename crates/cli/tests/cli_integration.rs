@@ -556,12 +556,15 @@ fn config_set_and_show() {
         .success()
         .stdout(predicate::str::contains("Set"));
 
-    // Show — verify value appears.
+    // Show — credentials are redacted in output while persisted on disk.
     sd_cmd()
         .args(["--data-dir", dd, "config", "show"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("test123"));
+        .stdout(predicate::str::contains("[SET]"))
+        .stdout(predicate::str::contains("test123").not());
+    let stored = fs::read_to_string(data_dir.path().join("config.json")).unwrap();
+    assert!(stored.contains("test123"));
 }
 
 /// 7. Import `ClamAV` .hdb file with synthetic MD5 entries.

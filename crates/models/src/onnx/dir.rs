@@ -15,6 +15,7 @@ use super::wire::ExternalRef;
 /// Depth of the entry listing (design 6.4: `DirEntries { depth: 2 }`).
 pub const LIST_DEPTH: u32 = 2;
 /// Entries listed (design 6.4: 4096).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const MAX_ENTRIES: usize = 4096;
 
 /// What an entry is, without following a link.

@@ -261,8 +261,6 @@ pub struct EffectiveFieldReport {
 const IMMUTABLE_KEYS: &[&str] = &[
     "data_dir_trust",
     "trust_override",
-    "pinned_keys",
-    "signing_keys",
     "disable_signature_verify",
     "bypass_trust",
 ];
@@ -902,7 +900,7 @@ mod tests {
         assert!(apply_validated_patch(&mut map, "heuristic_threshold", &json!(30)).is_err());
         assert!(apply_validated_patch(&mut map, "heuristic_threshold", &json!(101)).is_err());
         assert!(apply_validated_patch(&mut map, "new_unknown_key", &json!(1)).is_err());
-        assert!(apply_validated_patch(&mut map, "pinned_keys", &json!([])).is_err());
+        assert!(apply_validated_patch(&mut map, "disable_signature_verify", &json!(true)).is_err());
 
         // Redaction masks credentials without leaking plaintext.
         let vt_rep = apply_validated_patch(&mut map, "vt_api_key", &json!("super-secret-vt")).unwrap();
