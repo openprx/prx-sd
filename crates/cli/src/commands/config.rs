@@ -37,15 +37,23 @@ fn config_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("config.json")
 }
 
-/// Load the existing config of the data directory `trust` judged, or
-/// return defaults when it is absent or unreadable.
-fn load_config(trust: &DataDirTrust) -> Map<String, Value> {
-    super::read_data_dir_file(trust, "config.json")
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_else(|| default_config().as_object().cloned().unwrap_or_default())
+/// Load the existing config for `config set`, failing closed if `config.json`
+/// exists on disk but is unreadable or malformed so corrupted files are never
+/// silently overwritten.
+fn load_config_for_write(trust: &DataDirTrust) -> Result<Map<String, Value>> {
+    let raw = super::read_data_dir_file(trust, "config.json").context("failed to read existing config.json")?;
+    let Some(contents) = raw else {
+        return Ok(default_config().as_object().cloned().unwrap_or_default());
+    };
+    if contents.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let parsed: Value = serde_json::from_str(&contents)
+        .context("existing config.json is not valid JSON; refusing to overwrite corrupted file")?;
+    parsed
+        .as_object()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("existing config.json must be a JSON object; refusing to overwrite"))
 }
 
 /// Persist config atomically with mode 0600 on Unix.
@@ -100,7 +108,12 @@ pub fn run(action: ConfigAction, data_dir: &Path) -> Result<()> {
     match action {
         ConfigAction::Show => {
             let work = super::readable_data_dir(&trust)?;
-            let config = load_config(&trust);
+            let config = super::read_data_dir_file(&trust, "config.json")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_else(|| default_config().as_object().cloned().unwrap_or_default());
             let path = config_path(work);
             let redacted = config_file::redact_config_for_display(&Value::Object(config.clone()));
             let effective = config_file::effective_report(&config);
@@ -129,7 +142,7 @@ pub fn run(action: ConfigAction, data_dir: &Path) -> Result<()> {
         }
         ConfigAction::Set { key, value } => {
             let work = super::require_writable_data_dir(&trust, "config set");
-            let mut config = load_config(&trust);
+            let mut config = load_config_for_write(&trust)?;
             let parsed = parse_value(&value);
             let report = config_file::apply_validated_patch(&mut config, &key, &parsed)
                 .map_err(|msg| anyhow::anyhow!("{msg}"))?;

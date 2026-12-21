@@ -1022,7 +1022,8 @@ impl FleetRegistry {
             .cloned()
             .collect();
 
-        let digest_input = serde_json::to_vec(&(&events, &change_history, query)).unwrap_or_default();
+        let digest_input = serde_json::to_vec(&(&events, &change_history, query))
+            .map_err(|e| FleetError::BackupCorrupted(format!("investigation serialization failed: {e}")))?;
         let digest_sha256 = sha256_hex(&digest_input);
 
         self.record_audit(

@@ -565,6 +565,18 @@ fn config_set_and_show() {
         .stdout(predicate::str::contains("test123").not());
     let stored = fs::read_to_string(data_dir.path().join("config.json")).unwrap();
     assert!(stored.contains("test123"));
+
+    // Negative control (T-13): corrupted config.json must fail closed and never be overwritten.
+    let corrupted = "{ not valid json";
+    fs::write(data_dir.path().join("config.json"), corrupted).unwrap();
+    sd_cmd()
+        .args(["--data-dir", dd, "config", "set", "scan_threads", "2"])
+        .assert()
+        .failure();
+    assert_eq!(
+        fs::read_to_string(data_dir.path().join("config.json")).unwrap(),
+        corrupted
+    );
 }
 
 /// 7. Import `ClamAV` .hdb file with synthetic MD5 entries.

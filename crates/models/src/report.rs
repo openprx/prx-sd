@@ -140,6 +140,13 @@ pub struct ModelReport {
     pub unchanged_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_sha256: Option<String>,
+    /// Per-file verified SHA-256 digests (`filename -> hex`) populated when
+    /// `compute_full_sha256` (`--verify-content`) is requested.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shard_sha256: BTreeMap<String, String>,
+    /// Per-file verified byte lengths (`filename -> bytes`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shard_bytes: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_fingerprint: Option<String>,
     pub decision: String,
@@ -438,7 +445,8 @@ fn analyse_single_file(path: &Path, opts: &ModelScanOptions) -> Result<SingleFil
 /// return a `sd.model-report/1` report.
 #[allow(clippy::too_many_lines)]
 pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelReport, String> {
-    let catalogue = Catalogue::compiled().ok();
+    let catalogue =
+        Some(Catalogue::compiled().map_err(|e| format!("failed to load compiled model rule catalogue: {e}"))?);
     let rule_catalogue_count = catalogue.as_ref().map_or(0, |c| c.rules().len());
 
     if path.is_file() {
@@ -514,6 +522,14 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
             "allow_observe".to_string()
         };
 
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("model").to_string();
+        let mut shard_sha256 = BTreeMap::new();
+        let mut shard_bytes = BTreeMap::new();
+        if let Some(ref digest) = out.full_sha256 {
+            shard_sha256.insert(fname.clone(), digest.clone());
+        }
+        shard_bytes.insert(fname, out.file_size);
+
         return Ok(ModelReport {
             schema: MODEL_REPORT_SCHEMA.to_string(),
             mode: "observe".to_string(),
@@ -540,6 +556,8 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
             source_verified: false,
             unchanged_verified: out.unchanged_verified,
             full_sha256: out.full_sha256,
+            shard_sha256,
+            shard_bytes,
             semantic_fingerprint: out.semantic_fingerprint,
             decision,
             reason,
@@ -584,6 +602,8 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
     let mut extra_files = Vec::new();
     let mut findings = Vec::new();
     let mut incomplete = Vec::new();
+    let mut shard_sha256 = BTreeMap::new();
+    let mut shard_bytes = BTreeMap::new();
     let mut total_size = 0u64;
     let mut total_read = 0u64;
     let mut peak_mem = 0u64;
@@ -639,9 +659,12 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
                         Some(shard),
                         catalogue.as_ref(),
                     ));
-                    if out.full_sha256.is_none() {
+                    if let Some(ref digest) = out.full_sha256 {
+                        shard_sha256.insert(shard.clone(), digest.clone());
+                    } else {
                         all_content_verified = false;
                     }
+                    shard_bytes.insert(shard.clone(), out.file_size);
                     if !out.unchanged_verified {
                         all_unchanged = false;
                         changed.push(shard.clone());
@@ -668,6 +691,17 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
                 extra_files.push(name.clone());
             }
         }
+        // Record `config.json` digest when present so downstream runtimes can
+        // independently verify composite repository identity receipts.
+        if opts.compute_full_sha256
+            && let Some(cfg_path) = dir_files.get("config.json")
+            && let Ok(out) = analyse_single_file(cfg_path, opts)
+        {
+            if let Some(digest) = out.full_sha256 {
+                shard_sha256.insert("config.json".to_string(), digest);
+            }
+            shard_bytes.insert("config.json".to_string(), out.file_size);
+        }
     } else {
         // Plain directory without a shard index: inspect every regular file.
         for (name, file_path) in &dir_files {
@@ -681,9 +715,12 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
                     peak_mem = peak_mem.max(out.peak_memory_bytes);
                     duplicate_tensors.extend(out.duplicate_tensors);
                     findings.extend(project_findings(&out.analysis.findings, Some(name), catalogue.as_ref()));
-                    if out.full_sha256.is_none() {
+                    if let Some(ref digest) = out.full_sha256 {
+                        shard_sha256.insert(name.clone(), digest.clone());
+                    } else {
                         all_content_verified = false;
                     }
+                    shard_bytes.insert(name.clone(), out.file_size);
                     if !out.unchanged_verified {
                         all_unchanged = false;
                         changed.push(name.clone());
@@ -767,6 +804,8 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
         source_verified: false,
         unchanged_verified: all_unchanged,
         full_sha256: None,
+        shard_sha256,
+        shard_bytes,
         semantic_fingerprint: None,
         decision,
         reason,

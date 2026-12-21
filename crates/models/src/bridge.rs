@@ -8,8 +8,12 @@
 //! re-evaluation.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::report::ModelReport;
 
 /// Stages of the TV model lifecycle tracked for end-to-end provenance (T-56).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +239,267 @@ impl PrxReviewBridge {
     }
 }
 
+/// One shard entry in Tensvode's live `GET /v1/tensvode/receipt` payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvShardReceiptWire {
+    pub name: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// Wire-compatible model identity receipt returned by Tensvode `tv serve`
+/// (`GET /v1/tensvode/receipt`, J1 contract).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvIdentityReceiptWire {
+    pub model_id: String,
+    pub model_source: String,
+    #[serde(default)]
+    pub is_demo: bool,
+    #[serde(default)]
+    pub is_demo_model: bool,
+    pub backend: String,
+    pub quantization: String,
+    pub base_sha256: String,
+    #[serde(default)]
+    pub adapter_sha256: String,
+    #[serde(default)]
+    pub tokenizer_sha256: String,
+    #[serde(default)]
+    pub template_sha256: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub shards: Vec<TvShardReceiptWire>,
+}
+
+/// Proof that a static `sd.model-report/1` scan matches a live Tensvode
+/// runtime identity receipt down to every shard and composite `base_sha256`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossRepoDigestProof {
+    pub model_id: String,
+    pub run_id: String,
+    pub tv_base_sha256: String,
+    pub recomputed_base_sha256: String,
+    pub verified_shards: usize,
+}
+
+/// Fail-closed mismatch between an `sd` static model report and a `tv` receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossRepoMismatch {
+    DemoModelRejected,
+    IncompleteScan(String),
+    EmptyShards,
+    ShardMissing(String),
+    ShardSizeMismatch {
+        name: String,
+        sd_bytes: u64,
+        tv_bytes: u64,
+    },
+    ShardDigestMismatch {
+        name: String,
+        sd_sha256: String,
+        tv_sha256: String,
+    },
+    BaseDigestMismatch {
+        recomputed: String,
+        tv_reported: String,
+    },
+    InvalidHexDigest(String),
+}
+
+impl std::fmt::Display for CrossRepoMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DemoModelRejected => write!(f, "tensvode demo/tier0 fallback model rejected"),
+            Self::IncompleteScan(reason) => write!(f, "sd model scan incomplete: {reason}"),
+            Self::EmptyShards => write!(f, "tensvode identity receipt contains zero shards"),
+            Self::ShardMissing(name) => write!(f, "shard missing from sd verified report: {name}"),
+            Self::ShardSizeMismatch {
+                name,
+                sd_bytes,
+                tv_bytes,
+            } => write!(f, "shard {name} byte size mismatch (sd={sd_bytes}, tv={tv_bytes})"),
+            Self::ShardDigestMismatch {
+                name,
+                sd_sha256,
+                tv_sha256,
+            } => write!(f, "shard {name} sha256 mismatch (sd={sd_sha256}, tv={tv_sha256})"),
+            Self::BaseDigestMismatch {
+                recomputed,
+                tv_reported,
+            } => write!(
+                f,
+                "composite base_sha256 mismatch (recomputed={recomputed}, tv={tv_reported})"
+            ),
+            Self::InvalidHexDigest(name) => write!(f, "invalid 64-hex sha256 digest for {name}"),
+        }
+    }
+}
+
+impl std::error::Error for CrossRepoMismatch {}
+
+fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
+    if hex_str.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let start = idx * 2;
+        let pair = hex_str.get(start..start + 2)?;
+        *slot = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Cross-verify an `sd.model-report/1` report (with `--verify-content`) against
+/// a live Tensvode `ModelIdentityReceipt` JSON (T-57 / T-58).
+///
+/// Recomputes Tensvode's exact composite `base_sha256` from `sd`'s independently
+/// hashed files (`model_source\0` + optional `config.json` + lexicographically
+/// ordered shards) and fails closed on demo fallback, incomplete coverage,
+/// missing shard, byte-length drift, or single-byte digest mismatch.
+pub fn verify_sd_report_against_tv_receipt(
+    report: &ModelReport,
+    tv_receipt: &TvIdentityReceiptWire,
+) -> Result<CrossRepoDigestProof, CrossRepoMismatch> {
+    if tv_receipt.is_demo || tv_receipt.is_demo_model {
+        return Err(CrossRepoMismatch::DemoModelRejected);
+    }
+    if report.coverage != "complete"
+        || !report.content_verified
+        || !report.unchanged_verified
+        || !report.missing.is_empty()
+        || !report.changed.is_empty()
+        || !report.partial.is_empty()
+    {
+        return Err(CrossRepoMismatch::IncompleteScan(format!(
+            "coverage={} content_verified={} unchanged={}",
+            report.coverage, report.content_verified, report.unchanged_verified
+        )));
+    }
+    if tv_receipt.shards.is_empty() {
+        return Err(CrossRepoMismatch::EmptyShards);
+    }
+
+    let mut base_hasher = Sha256::new();
+    base_hasher.update(tv_receipt.model_source.as_bytes());
+    base_hasher.update([0u8]);
+
+    if let (Some(cfg_hex), Some(cfg_bytes)) = (
+        report.shard_sha256.get("config.json"),
+        report.shard_bytes.get("config.json"),
+    ) {
+        let cfg_raw =
+            decode_hex_32(cfg_hex).ok_or_else(|| CrossRepoMismatch::InvalidHexDigest("config.json".into()))?;
+        base_hasher.update(b"config.json\0");
+        base_hasher.update(cfg_bytes.to_le_bytes());
+        base_hasher.update(cfg_raw);
+    }
+
+    for shard in &tv_receipt.shards {
+        let Some(sd_hex) = report.shard_sha256.get(&shard.name) else {
+            return Err(CrossRepoMismatch::ShardMissing(shard.name.clone()));
+        };
+        let Some(&sd_bytes) = report.shard_bytes.get(&shard.name) else {
+            return Err(CrossRepoMismatch::ShardMissing(shard.name.clone()));
+        };
+        if sd_bytes != shard.bytes {
+            return Err(CrossRepoMismatch::ShardSizeMismatch {
+                name: shard.name.clone(),
+                sd_bytes,
+                tv_bytes: shard.bytes,
+            });
+        }
+        if !sd_hex.eq_ignore_ascii_case(&shard.sha256) {
+            return Err(CrossRepoMismatch::ShardDigestMismatch {
+                name: shard.name.clone(),
+                sd_sha256: sd_hex.clone(),
+                tv_sha256: shard.sha256.clone(),
+            });
+        }
+        let raw_dig = decode_hex_32(sd_hex).ok_or_else(|| CrossRepoMismatch::InvalidHexDigest(shard.name.clone()))?;
+        base_hasher.update(shard.name.as_bytes());
+        base_hasher.update([0u8]);
+        base_hasher.update(sd_bytes.to_le_bytes());
+        base_hasher.update(raw_dig);
+    }
+
+    let recomputed = encode_hex(&base_hasher.finalize());
+    if !recomputed.eq_ignore_ascii_case(&tv_receipt.base_sha256) {
+        return Err(CrossRepoMismatch::BaseDigestMismatch {
+            recomputed,
+            tv_reported: tv_receipt.base_sha256.clone(),
+        });
+    }
+
+    Ok(CrossRepoDigestProof {
+        model_id: tv_receipt.model_id.clone(),
+        run_id: tv_receipt.run_id.clone(),
+        tv_base_sha256: tv_receipt.base_sha256.clone(),
+        recomputed_base_sha256: recomputed,
+        verified_shards: tv_receipt.shards.len(),
+    })
+}
+
+/// Sanitized PRX audit incident creation payload matching OpenPRX's
+/// `prx audit incident-create --input <FILE>` (`CreateIncidentInput`) schema.
+///
+/// Carries only digests, rule IDs, correlation ID, and policy version; host
+/// paths and raw weights are excluded by construction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrxSanitizedIncidentWire {
+    pub incident_id: String,
+    pub system_reference: String,
+    pub awareness_at: String,
+    pub causal_link: String,
+    pub severity: String,
+    pub jurisdiction: String,
+    pub responsible_owner: String,
+    pub initial_report: String,
+}
+
+impl PrxSanitizedIncidentWire {
+    /// Construct a sanitized PRX incident payload directly from a
+    /// [`PrxReviewEvent`], omitting any host paths or raw payload bytes.
+    #[must_use]
+    pub fn from_review_event(event: &PrxReviewEvent, awareness_at_rfc3339: &str, owner: &str) -> Self {
+        let rules = if event.finding_rule_ids.is_empty() {
+            "none".to_string()
+        } else {
+            event.finding_rule_ids.join(",")
+        };
+        Self {
+            incident_id: format!("sd-model-{}", event.event_id),
+            system_reference: format!(
+                "prx-sd:model-sha256={}:policy=v{}",
+                event.model_sha256, event.policy_version
+            ),
+            awareness_at: awareness_at_rfc3339.to_string(),
+            causal_link: "suspected".to_string(),
+            severity: "general".to_string(),
+            jurisdiction: "local-verification".to_string(),
+            responsible_owner: owner.to_string(),
+            initial_report: format!(
+                "correlation_id={} model_sha256={} format_fingerprint={} coverage_complete={} observe_only={} rules={}",
+                event.correlation_id,
+                event.model_sha256,
+                event.format_fingerprint,
+                event.coverage_complete,
+                event.observe_only,
+                rules
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +618,103 @@ mod tests {
             bridge.evaluate_admission("ev-1", "digest-v1", 5, 200),
             PrxAdmissionOutcome::ReevaluationRequired { .. }
         ));
+    }
+
+    #[test]
+    fn t57_t58_cross_repo_tv_receipt_verifier_and_sanitized_prx_incident_negative_controls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = br#"{"model_type":"qwen2","hidden_size":8}"#;
+        std::fs::write(dir.path().join("config.json"), cfg).expect("write config");
+        let header = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut st = Vec::new();
+        st.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        st.extend_from_slice(header);
+        st.extend_from_slice(&1.0f32.to_le_bytes());
+        std::fs::write(dir.path().join("model.safetensors"), &st).expect("write safetensors");
+
+        let opts = crate::report::ModelScanOptions {
+            compute_full_sha256: true,
+            ..crate::report::ModelScanOptions::default()
+        };
+        let report = crate::report::scan_model_path(dir.path(), &opts).expect("scan hf dir");
+        assert!(report.content_verified);
+        let cfg_sha = report.shard_sha256.get("config.json").expect("cfg sha").clone();
+        let st_sha = report.shard_sha256.get("model.safetensors").expect("st sha").clone();
+
+        // Build matching Tensvode composite base_sha256.
+        let mut h = Sha256::new();
+        h.update(b"hf-safetensors\0");
+        h.update(b"config.json\0");
+        h.update((cfg.len() as u64).to_le_bytes());
+        h.update(decode_hex_32(&cfg_sha).expect("hex"));
+        h.update(b"model.safetensors\0");
+        h.update((st.len() as u64).to_le_bytes());
+        h.update(decode_hex_32(&st_sha).expect("hex"));
+        let base_sha = encode_hex(&h.finalize());
+
+        let receipt = TvIdentityReceiptWire {
+            model_id: "tiny-qwen2".to_string(),
+            model_source: "hf-safetensors".to_string(),
+            is_demo: false,
+            is_demo_model: false,
+            backend: "cpu".to_string(),
+            quantization: "f32".to_string(),
+            base_sha256: base_sha.clone(),
+            adapter_sha256: String::new(),
+            tokenizer_sha256: String::new(),
+            template_sha256: String::new(),
+            run_id: "corr-v08-1".to_string(),
+            shards: vec![TvShardReceiptWire {
+                name: "model.safetensors".to_string(),
+                bytes: st.len() as u64,
+                sha256: st_sha,
+            }],
+        };
+
+        let proof = verify_sd_report_against_tv_receipt(&report, &receipt).expect("exact match");
+        assert_eq!(proof.recomputed_base_sha256, base_sha);
+        assert_eq!(proof.verified_shards, 1);
+
+        // Negative control 1: demo fallback rejected.
+        let mut demo = receipt.clone();
+        demo.is_demo_model = true;
+        assert_eq!(
+            verify_sd_report_against_tv_receipt(&report, &demo),
+            Err(CrossRepoMismatch::DemoModelRejected)
+        );
+
+        // Negative control 2: 1-byte shard digest mutation fails closed.
+        let mut tampered_shard = receipt.clone();
+        if let Some(first) = tampered_shard.shards.first_mut() {
+            first.sha256 = "f".repeat(64);
+        }
+        assert!(matches!(
+            verify_sd_report_against_tv_receipt(&report, &tampered_shard),
+            Err(CrossRepoMismatch::ShardDigestMismatch { .. })
+        ));
+
+        // Negative control 3: base_sha256 tamper fails closed.
+        let mut tampered_base = receipt;
+        tampered_base.base_sha256 = "0".repeat(64);
+        assert!(matches!(
+            verify_sd_report_against_tv_receipt(&report, &tampered_base),
+            Err(CrossRepoMismatch::BaseDigestMismatch { .. })
+        ));
+
+        // Sanitized PRX incident wire omits host directory paths.
+        let ev = PrxReviewEvent {
+            event_id: "ev-v08".to_string(),
+            correlation_id: "corr-v08-1".to_string(),
+            model_sha256: base_sha,
+            format_fingerprint: "safetensors".to_string(),
+            finding_rule_ids: vec!["PM-ST-010".to_string()],
+            coverage_complete: true,
+            observe_only: true,
+            policy_version: 3,
+        };
+        let wire = PrxSanitizedIncidentWire::from_review_event(&ev, "2026-12-21T14:00:00Z", "sec-ops");
+        let wire_json = serde_json::to_string(&wire).expect("json");
+        assert!(!wire_json.contains(dir.path().to_str().unwrap_or("/tmp")));
+        assert!(wire_json.contains("corr-v08-1"));
     }
 }
