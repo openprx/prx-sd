@@ -84,6 +84,33 @@ pub struct Settings {
     pub source: SettingsSource,
 }
 
+/// Explicit distinction between saving `config.json` on disk and confirming
+/// live runtime application (R2-04 / S3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SettingsApplyState {
+    /// Saved atomically to `config.json` and local SDK engine cache invalidated,
+    /// while a background service has not yet confirmed live reload.
+    SavedPendingLiveReload,
+    /// Saved atomically to `config.json` and local SDK engine cache invalidated
+    /// with no running background service requiring reload.
+    SavedAndAppliedToLocalEngine,
+}
+
+/// Structured receipt returned by [`Sdk::save_settings_with_receipt`], ensuring
+/// UI/CLI callers never conflate disk persistence with live service reload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SettingsApplyReceipt {
+    pub saved_to_disk: bool,
+    pub local_engine_invalidated: bool,
+    pub live_service_confirmed: bool,
+    pub apply_state: SettingsApplyState,
+    pub note: String,
+    pub settings: Settings,
+}
+
 /// Change to the `VirusTotal` API key.
 ///
 /// Input only: it implements `Deserialize` but deliberately not `Serialize`,
@@ -546,6 +573,40 @@ impl Sdk {
         })
         .await
     }
+
+    /// Save `patch` atomically and return an explicit [`SettingsApplyReceipt`]
+    /// separating disk save, local SDK cache invalidation, and live service
+    /// reload confirmation (R2-04 / S3).
+    pub async fn save_settings_with_receipt(&self, patch: SettingsPatch) -> Result<SettingsApplyReceipt, SdkError> {
+        let settings = self.save_settings(patch).await?;
+        let svc = self.service_status().await.ok();
+        let service_running = svc.as_ref().is_some_and(|st| {
+            matches!(st.system_service, crate::SystemService::Verified(_))
+                || matches!(st.state, crate::ServiceState::Running { .. })
+        });
+        let (apply_state, note) = if service_running {
+            (
+                SettingsApplyState::SavedPendingLiveReload,
+                "Saved to config.json and invalidated local SDK engine; running background service has not confirmed reload yet."
+                    .to_string(),
+            )
+        } else {
+            (
+                SettingsApplyState::SavedAndAppliedToLocalEngine,
+                "Saved to config.json and invalidated local SDK engine; next scan applies the new settings."
+                    .to_string(),
+            )
+        };
+        Ok(SettingsApplyReceipt {
+            saved_to_disk: true,
+            local_engine_invalidated: true,
+            // Disk write alone NEVER proves a separate daemon reloaded config.
+            live_service_confirmed: false,
+            apply_state,
+            note,
+            settings,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -846,5 +907,30 @@ mod tests {
         }
         // Nothing was written in any case.
         assert_eq!(fs::metadata(&file).unwrap().len(), CONFIG_MAX + 1);
+    }
+
+    #[tokio::test]
+    async fn r2_04_save_settings_receipt_separates_disk_save_from_live_service_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdk = Sdk::open(crate::SdkOptions::new(dir.path())).unwrap();
+
+        // Invalid patch fails cleanly without writing config.json.
+        let bad = SettingsPatch {
+            heuristic_threshold: Some(150),
+            ..SettingsPatch::default()
+        };
+        assert!(sdk.save_settings_with_receipt(bad).await.is_err());
+        assert!(!dir.path().join("config.json").exists());
+
+        // Valid patch saves atomically and never fakes live_service_confirmed=true.
+        let good = SettingsPatch {
+            heuristic_threshold: Some(72),
+            ..SettingsPatch::default()
+        };
+        let receipt = sdk.save_settings_with_receipt(good).await.unwrap();
+        assert!(receipt.saved_to_disk);
+        assert!(receipt.local_engine_invalidated);
+        assert!(!receipt.live_service_confirmed);
+        assert_eq!(receipt.settings.heuristic_threshold, 72);
     }
 }

@@ -676,6 +676,129 @@ pub enum ServiceState {
     NotDetected,
 }
 
+/// High-level protection status notice strictly synchronized with the actual
+/// local service probe (R2-05 / R2 / R5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProtectionAlertState {
+    /// Verified local service is reachable, watching paths for this `data_dir`,
+    /// and enforcing blocking mode.
+    ActiveBlocking,
+    /// Verified local service is reachable and watching, but running detect-only.
+    ActiveDetectOnly,
+    /// Local service is stopped or absent.
+    Stopped,
+    /// Local service is unreachable, stalled, timed out, or watching zero paths.
+    Disconnected,
+    /// Status socket exists but failed trust/peer verification.
+    UntrustedService,
+    /// Platform has no root status socket backend.
+    UnsupportedPlatform,
+}
+
+/// Structured protection alert notice derived solely from [`SystemService`] so
+/// UI/CLI banners never claim active protection when the service is off or
+/// disconnected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ProtectionStatusNotice {
+    pub state: ProtectionAlertState,
+    pub protection_active: bool,
+    pub service_reachable: bool,
+    pub enforcement: Enforcement,
+    pub b0_tier: B0Tier,
+    pub reason: String,
+}
+
+impl ProtectionStatusNotice {
+    /// Derive an honest protection notice directly from a live [`SystemService`]
+    /// probe result.
+    #[must_use]
+    pub fn from_system_service(service: &SystemService) -> Self {
+        match service {
+            SystemService::Absent => Self {
+                state: ProtectionAlertState::Stopped,
+                protection_active: false,
+                service_reachable: false,
+                enforcement: Enforcement::Unknown,
+                b0_tier: B0Tier::Off,
+                reason: "local protection service is stopped or not running".to_string(),
+            },
+            SystemService::Unsupported => Self {
+                state: ProtectionAlertState::UnsupportedPlatform,
+                protection_active: false,
+                service_reachable: false,
+                enforcement: Enforcement::Unknown,
+                b0_tier: B0Tier::Off,
+                reason: "status socket verification is unsupported on this platform".to_string(),
+            },
+            SystemService::Untrusted { reason } => {
+                let disconnected = matches!(
+                    reason,
+                    ServiceProofFailure::ConnectFailed | ServiceProofFailure::Timeout | ServiceProofFailure::Stalled
+                );
+                Self {
+                    state: if disconnected {
+                        ProtectionAlertState::Disconnected
+                    } else {
+                        ProtectionAlertState::UntrustedService
+                    },
+                    protection_active: false,
+                    service_reachable: false,
+                    enforcement: Enforcement::Unknown,
+                    b0_tier: B0Tier::Off,
+                    reason: format!("service verification failed: {reason:?}"),
+                }
+            }
+            SystemService::Verified(proof) => {
+                if !proof.data_dir_matches {
+                    return Self {
+                        state: ProtectionAlertState::Disconnected,
+                        protection_active: false,
+                        service_reachable: true,
+                        enforcement: proof.enforcement,
+                        b0_tier: proof.b0_tier,
+                        reason: "verified service belongs to a different data directory".to_string(),
+                    };
+                }
+                if proof.watching == 0 {
+                    return Self {
+                        state: ProtectionAlertState::Disconnected,
+                        protection_active: false,
+                        service_reachable: true,
+                        enforcement: proof.enforcement,
+                        b0_tier: proof.b0_tier,
+                        reason: "verified service is watching 0 paths".to_string(),
+                    };
+                }
+                if proof.enforcement == Enforcement::Blocking {
+                    Self {
+                        state: ProtectionAlertState::ActiveBlocking,
+                        protection_active: true,
+                        service_reachable: true,
+                        enforcement: proof.enforcement,
+                        b0_tier: proof.b0_tier,
+                        reason: format!("blocking protection active ({})", proof.backend),
+                    }
+                } else {
+                    Self {
+                        state: ProtectionAlertState::ActiveDetectOnly,
+                        protection_active: false,
+                        service_reachable: true,
+                        enforcement: proof.enforcement,
+                        b0_tier: proof.b0_tier,
+                        reason: format!(
+                            "service is detect-only ({:?})",
+                            proof.detect_only_reason.unwrap_or(DetectOnlyReason::NotReported)
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Service status.
 ///
 /// `state` is the evidence of the PID file, which any process of the
@@ -2145,5 +2268,61 @@ mod tests {
         }
         let names: Vec<String> = ordered.newest_first().map(|a| a.threat_name).collect();
         assert_eq!(names, ["h9", "h8"]);
+    }
+
+    #[test]
+    fn r2_05_protection_notice_matches_service_state_when_stopped_disconnected_or_detect_only() {
+        let stopped = ProtectionStatusNotice::from_system_service(&SystemService::Absent);
+        assert_eq!(stopped.state, ProtectionAlertState::Stopped);
+        assert!(!stopped.protection_active);
+        assert!(!stopped.service_reachable);
+
+        let stalled = ProtectionStatusNotice::from_system_service(&SystemService::Untrusted {
+            reason: ServiceProofFailure::Stalled,
+        });
+        assert_eq!(stalled.state, ProtectionAlertState::Disconnected);
+        assert!(!stalled.protection_active);
+        assert!(!stalled.service_reachable);
+
+        let untrusted = ProtectionStatusNotice::from_system_service(&SystemService::Untrusted {
+            reason: ServiceProofFailure::PeerNotRoot,
+        });
+        assert_eq!(untrusted.state, ProtectionAlertState::UntrustedService);
+        assert!(!untrusted.protection_active);
+
+        let base_proof = ServiceProof {
+            pid: 42,
+            started_at: Utc::now(),
+            version: "0.2.3".to_string(),
+            data_dir: SdkPath::from(Path::new("/var/lib/prx-sd")),
+            data_dir_matches: true,
+            watching: 3,
+            backend: "fanotify+ebpf".to_string(),
+            enforcement: Enforcement::Blocking,
+            detect_only_reason: None,
+            b0_tier: B0Tier::T1Lsm,
+            b0_degraded: 0,
+            b0_degraded_unknown: false,
+        };
+        let active = ProtectionStatusNotice::from_system_service(&SystemService::Verified(base_proof.clone()));
+        assert_eq!(active.state, ProtectionAlertState::ActiveBlocking);
+        assert!(active.protection_active);
+        assert!(active.service_reachable);
+
+        // Watching 0 paths -> NOT active.
+        let mut idle = base_proof.clone();
+        idle.watching = 0;
+        let idle_notice = ProtectionStatusNotice::from_system_service(&SystemService::Verified(idle));
+        assert_eq!(idle_notice.state, ProtectionAlertState::Disconnected);
+        assert!(!idle_notice.protection_active);
+
+        // Detect-only -> truthfully labeled detect-only, blocking protection_active=false.
+        let mut detect_only = base_proof;
+        detect_only.enforcement = Enforcement::DetectOnly;
+        detect_only.detect_only_reason = Some(DetectOnlyReason::BlockOff);
+        let det_notice = ProtectionStatusNotice::from_system_service(&SystemService::Verified(detect_only));
+        assert_eq!(det_notice.state, ProtectionAlertState::ActiveDetectOnly);
+        assert!(!det_notice.protection_active);
+        assert!(det_notice.service_reachable);
     }
 }

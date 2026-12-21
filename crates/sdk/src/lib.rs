@@ -59,12 +59,14 @@ pub use scan::{DetectionKind, FileToken, Finding, ScanCoverage, ScanEvent, ScanJ
 pub use service_link::{
     B0Cell, BeaconBackend, BeaconInfo, EnforcementCell, Heartbeat, ServiceBeacon, ServiceLink, SourceLiveness,
 };
-pub use settings::{ConfigLayout, SecretUpdate, Settings, SettingsPatch, SettingsSource};
+pub use settings::{
+    ConfigLayout, SecretUpdate, Settings, SettingsApplyReceipt, SettingsApplyState, SettingsPatch, SettingsSource,
+};
 pub use status::{
     ActionTaken, AlertAction, AlertQuery, AlertRecord, B0Tier, Dashboard, DayCount, DegradedRow, DetectOnlyReason,
-    Enforcement, EngineInfo, FailedRuleFileInfo, HealthWarning, MAX_FAILED_RULE_FILES_INFO, Platform, ServiceProof,
-    ServiceProofFailure, ServiceState, ServiceStatus, SignatureDbInfo, SystemService, Verdict, YaraRulesInfo,
-    yara_rules_info,
+    Enforcement, EngineInfo, FailedRuleFileInfo, HealthWarning, MAX_FAILED_RULE_FILES_INFO, Platform,
+    ProtectionAlertState, ProtectionStatusNotice, ServiceProof, ServiceProofFailure, ServiceState, ServiceStatus,
+    SignatureDbInfo, SystemService, Verdict, YaraRulesInfo, yara_rules_info,
 };
 pub use test_pause::pause_point;
 pub use update::{InstallStage, SignatureSource, UpdateEvent, UpdateJob, UpdateLimits, UpdateOutcome, UpdateRequest};

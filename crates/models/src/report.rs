@@ -271,6 +271,27 @@ fn project_findings(
         .collect()
 }
 
+const fn is_verifiable_weight_format(format: ModelFormat) -> bool {
+    matches!(
+        format,
+        ModelFormat::Gguf
+            | ModelFormat::Safetensors
+            | ModelFormat::Onnx
+            | ModelFormat::PytorchZip
+            | ModelFormat::PytorchLegacy
+            | ModelFormat::Torchscript
+            | ModelFormat::SevenZipTorch
+            | ModelFormat::Npz
+            | ModelFormat::Keras3
+            | ModelFormat::Llamafile
+            | ModelFormat::OciLayout
+            | ModelFormat::Pickle
+            | ModelFormat::Npy
+            | ModelFormat::KerasH5
+            | ModelFormat::TfSavedModel
+    )
+}
+
 fn make_budget(opts: &ModelScanOptions) -> Arc<Budget> {
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(opts.timeout_ms))
@@ -498,6 +519,18 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
                     "partial".to_string(),
                     "analysis_incomplete".to_string(),
                 )
+            } else if !is_verifiable_weight_format(out.format) {
+                incomplete.push("no_verifiable_weights".to_string());
+                (
+                    Some(1),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    vec![file_label],
+                    Vec::new(),
+                    "partial".to_string(),
+                    "no_verifiable_weights".to_string(),
+                )
             } else {
                 (
                     Some(1),
@@ -515,7 +548,10 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
                 )
             };
 
-        let content_verified = out.full_sha256.is_some() && out.unchanged_verified;
+        let content_verified = out.full_sha256.is_some()
+            && out.unchanged_verified
+            && is_verifiable_weight_format(out.format)
+            && coverage == "complete";
         let decision = if !findings.is_empty() || coverage != "complete" {
             "review".to_string()
         } else {
@@ -609,6 +645,7 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
     let mut peak_mem = 0u64;
     let mut all_unchanged = true;
     let mut all_content_verified = true;
+    let mut verified_weight_files: usize = 0;
     let mut detected_format = "repository".to_string();
 
     if let Some((idx_name, idx_path)) = &index_file {
@@ -676,6 +713,9 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
                         }
                     } else {
                         checked.push(shard.clone());
+                        if is_verifiable_weight_format(out.format) {
+                            verified_weight_files = verified_weight_files.saturating_add(1);
+                        }
                     }
                 }
                 Err(e) => {
@@ -728,6 +768,9 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
                         partial.push(name.clone());
                     } else {
                         checked.push(name.clone());
+                        if is_verifiable_weight_format(out.format) {
+                            verified_weight_files = verified_weight_files.saturating_add(1);
+                        }
                     }
                 }
                 Err(e) => {
@@ -746,11 +789,15 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
     };
     let empty_directory = dir_files.is_empty();
     let empty_index = index_file.is_some() && expected == Some(0);
-    let no_files_verified = empty_directory || empty_index || (checked.is_empty() && findings.is_empty());
+    let no_verifiable_weights = !empty_directory && !empty_index && verified_weight_files == 0;
+    let no_files_verified =
+        empty_directory || empty_index || no_verifiable_weights || (checked.is_empty() && findings.is_empty());
     if empty_directory {
         incomplete.push("empty_model_directory".to_string());
     } else if empty_index {
         incomplete.push("empty_shard_index".to_string());
+    } else if no_verifiable_weights {
+        incomplete.push("no_verifiable_weights".to_string());
     } else if checked.is_empty() && findings.is_empty() && incomplete.is_empty() {
         incomplete.push("no_model_files_verified".to_string());
     }
@@ -775,6 +822,8 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
         "shard_unread".to_string()
     } else if !changed.is_empty() {
         "shard_changed_during_scan".to_string()
+    } else if no_verifiable_weights {
+        "no_verifiable_weights".to_string()
     } else if !partial.is_empty() || expected.is_none() || no_files_verified {
         "analysis_incomplete".to_string()
     } else if !findings.is_empty() {
@@ -1025,5 +1074,54 @@ mod tests {
         assert_eq!(rep.decision, "review");
         assert_eq!(rep.reason, "empty_shard_index");
         assert!(rep.incomplete.iter().any(|item| item == "empty_shard_index"));
+    }
+
+    #[test]
+    fn metadata_only_directory_without_weights_reports_unverified_across_all_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README.md"), b"# Synthetic model card\n").unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type":"qwen2"}"#).unwrap();
+
+        for profile in [Profile::Quick, Profile::Standard, Profile::Deep] {
+            let opts = ModelScanOptions {
+                profile,
+                compute_full_sha256: true,
+                ..ModelScanOptions::default()
+            };
+            let rep = scan_model_path(dir.path(), &opts).unwrap();
+            assert_eq!(rep.coverage, "partial", "{profile:?}");
+            assert!(
+                !rep.content_verified,
+                "metadata-only dir must not claim content_verified"
+            );
+            assert_eq!(rep.decision, "review", "{profile:?}");
+            assert_eq!(rep.reason, "no_verifiable_weights", "{profile:?}");
+            assert!(rep.incomplete.iter().any(|item| item == "no_verifiable_weights"));
+        }
+
+        // Control: adding a valid SafeTensors weight shard verifies identically across Quick/Standard/Deep.
+        std::fs::write(
+            dir.path().join("model.safetensors"),
+            minimal_safetensors_bytes("layers.0.weight"),
+        )
+        .unwrap();
+        let mut baseline_decision = None;
+        for profile in [Profile::Quick, Profile::Standard, Profile::Deep] {
+            let opts = ModelScanOptions {
+                profile,
+                compute_full_sha256: true,
+                ..ModelScanOptions::default()
+            };
+            let rep = scan_model_path(dir.path(), &opts).unwrap();
+            assert_eq!(rep.coverage, "complete", "{profile:?}");
+            assert!(rep.content_verified, "{profile:?}");
+            assert_eq!(rep.decision, "allow_observe", "{profile:?}");
+            assert_eq!(rep.reason, "repository_checked", "{profile:?}");
+            if let Some(prev) = &baseline_decision {
+                assert_eq!(*prev, rep.decision, "scan depth must not alter base verdict");
+            } else {
+                baseline_decision = Some(rep.decision);
+            }
+        }
     }
 }

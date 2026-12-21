@@ -7,7 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -288,6 +289,248 @@ pub fn verify_before_load(
     }
 }
 
+/// Kind of discovered agent or skill metadata artifact (AG01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentArtifactKind {
+    AgentConfig,
+    SkillBundleFile,
+}
+
+/// Minimal-metadata inventory record (AG01). Intentionally omits file contents
+/// and credential values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInventoryItem {
+    pub relative_path: String,
+    pub kind: AgentArtifactKind,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+/// Discover agent configuration and skill files under `root`, recording only
+/// minimal metadata (relative path, kind, SHA-256, byte length) and never
+/// exporting file contents or credentials (AG01).
+pub fn discover_agent_inventory(root: &Path) -> Result<Vec<AgentInventoryItem>> {
+    let mut items = Vec::new();
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = entry.with_context(|| format!("failed to walk agent root {}", root.display()))?;
+        let path = entry.path();
+        if path == root || !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .with_context(|| format!("failed to strip prefix from {}", path.display()))?;
+        let rel_norm = normalize_relative_path(rel);
+        let lower = rel_norm.to_ascii_lowercase();
+        let kind = if lower.contains("skill") {
+            AgentArtifactKind::SkillBundleFile
+        } else {
+            AgentArtifactKind::AgentConfig
+        };
+        let (sha256, size_bytes) = hash_file_sha256(path)?;
+        items.push(AgentInventoryItem {
+            relative_path: rel_norm,
+            kind,
+            sha256,
+            size_bytes,
+        });
+    }
+    items.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(items)
+}
+
+/// File-system change event kind for monitored agent/skill roots (AG02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileEventKind {
+    Created,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+/// Minimal-metadata file event record (AG02).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillFileEvent {
+    pub event_kind: FileEventKind,
+    pub relative_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub observed_at: DateTime<Utc>,
+}
+
+/// Writer process and session attribution record with redacted arguments (AG03).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriterAttribution {
+    pub pid: u32,
+    pub uid: u32,
+    pub process_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub redacted_command: String,
+}
+
+impl WriterAttribution {
+    /// Build a writer attribution record with credential/secret arguments
+    /// stripped before storage or notification.
+    #[must_use]
+    pub fn new(
+        pid: u32,
+        uid: u32,
+        process_name: impl Into<String>,
+        session_id: Option<String>,
+        raw_args: &[&str],
+    ) -> Self {
+        Self {
+            pid,
+            uid,
+            process_name: process_name.into(),
+            session_id,
+            redacted_command: redact_sensitive_args(raw_args),
+        }
+    }
+}
+
+/// Redact credential-bearing flags, bearer tokens, and `KEY=VALUE` pairs so
+/// attribution records never leak secrets (AG03).
+#[must_use]
+pub fn redact_sensitive_args(args: &[&str]) -> String {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for &arg in args {
+        if redact_next {
+            out.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        let lower = arg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "--token" | "--api-key" | "--apikey" | "--secret" | "--password" | "-p" | "bearer"
+        ) {
+            out.push(arg.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some((k, _)) = arg.split_once('=') {
+            let kl = k.to_ascii_lowercase();
+            if kl.contains("token")
+                || kl.contains("key")
+                || kl.contains("secret")
+                || kl.contains("pass")
+                || kl.contains("auth")
+            {
+                out.push(format!("{k}=[REDACTED]"));
+                continue;
+            }
+        }
+        if lower.starts_with("sk-")
+            || lower.starts_with("ghp_")
+            || lower.starts_with("github_pat_")
+            || lower.starts_with("bearer ")
+        {
+            out.push("[REDACTED]".to_string());
+            continue;
+        }
+        out.push(arg.to_string());
+    }
+    out.join(" ")
+}
+
+/// Operator approval action recorded for a skill change notification (AG05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalActionKind {
+    Approve,
+    Deny,
+    Revoke,
+}
+
+/// Minimal-metadata notification emitted when an agent/skill bundle drifts (AG05).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillChangeNotification {
+    pub notification_id: String,
+    pub skill_id: String,
+    pub diff: SkillVersionDiff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<WriterAttribution>,
+    pub events: Vec<SkillFileEvent>,
+    pub emitted_at: DateTime<Utc>,
+}
+
+/// Persisted approval decision audit record (AG05).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillApprovalAuditEntry {
+    pub audit_id: String,
+    pub notification_id: String,
+    pub skill_id: String,
+    pub bundle_sha256: String,
+    pub action: ApprovalActionKind,
+    pub actor: String,
+    pub reason: String,
+    pub recorded_at: DateTime<Utc>,
+}
+
+impl SkillApprovalAuditEntry {
+    /// Append this approval audit entry as one JSONL line to `path`.
+    pub fn append_jsonl(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create skill audit directory {}", parent.display()))?;
+        }
+        let mut line = serde_json::to_string(self).context("failed to serialize skill approval audit entry")?;
+        line.push('\n');
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("failed to open skill audit log {}", path.display()))?;
+        file.write_all(line.as_bytes())
+            .with_context(|| format!("failed to write skill audit log {}", path.display()))?;
+        file.flush()
+            .with_context(|| format!("failed to flush skill audit log {}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// Minimal-metadata pre-load verification receipt consumed by PRX loader / tool
+/// executor before loading a skill bundle (AG06).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrxLoadVerificationReceipt {
+    pub schema: String,
+    pub skill_id: String,
+    pub version: String,
+    pub bundle_sha256: String,
+    pub decision: SkillLoadDecision,
+    pub allowed_to_load: bool,
+    pub verified_at: DateTime<Utc>,
+}
+
+/// Schema identifier for [`PrxLoadVerificationReceipt`].
+pub const PRX_SKILL_LOAD_RECEIPT_SCHEMA: &str = "sd.skill-load-receipt/1";
+
+/// Re-verify `current` against `approval` and return a structured
+/// [`PrxLoadVerificationReceipt`] suitable for PRX pre-load enforcement (AG06).
+#[must_use]
+pub fn verify_before_load_with_receipt(
+    approval: &SkillApprovalRecord,
+    current: &SkillBundleSnapshot,
+    now: DateTime<Utc>,
+) -> PrxLoadVerificationReceipt {
+    let decision = verify_before_load(approval, current, now);
+    let allowed_to_load = matches!(decision, SkillLoadDecision::Approved { .. });
+    PrxLoadVerificationReceipt {
+        schema: PRX_SKILL_LOAD_RECEIPT_SCHEMA.to_string(),
+        skill_id: current.skill_id.clone(),
+        version: current.version.clone(),
+        bundle_sha256: current.bundle_sha256.clone(),
+        decision,
+        allowed_to_load,
+        verified_at: now,
+    }
+}
+
 fn normalize_relative_path(rel: &Path) -> String {
     rel.components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -447,5 +690,94 @@ mod tests {
             verify_before_load(&revoked, &empty_snap, now),
             SkillLoadDecision::DeniedEmptyBundle { .. }
         ));
+    }
+
+    #[test]
+    fn ag01_to_ag06_minimal_metadata_inventory_redacted_writer_approval_and_prx_load_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret_body = "API_KEY=sk-secret-synthetic-99999\n";
+        std::fs::create_dir_all(tmp.path().join("skills/demo")).unwrap();
+        std::fs::write(tmp.path().join("agent.toml"), secret_body).unwrap();
+        std::fs::write(tmp.path().join("skills/demo/SKILL.md"), "# Demo\n").unwrap();
+
+        // AG01: inventory exports metadata only, never file body or secret values.
+        let inv = discover_agent_inventory(tmp.path()).unwrap();
+        assert_eq!(inv.len(), 2);
+        let inv_json = serde_json::to_string(&inv).unwrap();
+        assert!(!inv_json.contains("sk-secret-synthetic-99999"));
+        assert!(!inv_json.contains("API_KEY"));
+
+        // AG03: writer attribution redacts tokens and key=value args.
+        let writer = WriterAttribution::new(
+            4242,
+            1000,
+            "agent-cli",
+            Some("sess-01".to_string()),
+            &[
+                "agent-cli",
+                "--token",
+                "tok-synthetic-abc",
+                "API_KEY=sk-secret-synthetic-99999",
+                "sk-live-synthetic-123",
+                "sync",
+            ],
+        );
+        let writer_json = serde_json::to_string(&writer).unwrap();
+        assert!(!writer_json.contains("tok-synthetic-abc"));
+        assert!(!writer_json.contains("sk-secret-synthetic-99999"));
+        assert!(!writer_json.contains("sk-live-synthetic-123"));
+        assert!(writer_json.contains("[REDACTED]"));
+
+        // AG02 + AG04 + AG05 + AG06: drift notification, persisted approval audit, and PRX load receipt.
+        let now = Utc::now();
+        let skill_dir = tmp.path().join("skills/demo");
+        let base = SkillBundleSnapshot::capture_dir(&skill_dir, "demo", "1.0.0", "local", now).unwrap();
+        let approval = SkillApprovalRecord {
+            approval_id: "apr-ag-1".to_string(),
+            approved_by: "owner".to_string(),
+            approved_at: now,
+            expires_at: None,
+            revoked: false,
+            baseline: base.clone(),
+        };
+        let ok_receipt = verify_before_load_with_receipt(&approval, &base, now);
+        assert!(ok_receipt.allowed_to_load);
+
+        std::fs::write(skill_dir.join("SKILL.md"), "# Demo v2\n").unwrap();
+        let drifted = SkillBundleSnapshot::capture_dir(&skill_dir, "demo", "1.0.0", "local", now).unwrap();
+        let blocked_receipt = verify_before_load_with_receipt(&approval, &drifted, now);
+        assert!(!blocked_receipt.allowed_to_load);
+
+        let notif = SkillChangeNotification {
+            notification_id: "notif-1".to_string(),
+            skill_id: "demo".to_string(),
+            diff: diff_snapshots(&base, &drifted),
+            writer: Some(writer),
+            events: vec![SkillFileEvent {
+                event_kind: FileEventKind::Modified,
+                relative_path: "SKILL.md".to_string(),
+                sha256: Some(drifted.files["SKILL.md"].sha256.clone()),
+                observed_at: now,
+            }],
+            emitted_at: now,
+        };
+        let notif_json = serde_json::to_string(&notif).unwrap();
+        assert!(!notif_json.contains("sk-secret-synthetic-99999"));
+
+        let audit_log = tmp.path().join("audit/skill_approvals.jsonl");
+        let audit_entry = SkillApprovalAuditEntry {
+            audit_id: "aud-1".to_string(),
+            notification_id: notif.notification_id,
+            skill_id: "demo".to_string(),
+            bundle_sha256: drifted.bundle_sha256,
+            action: ApprovalActionKind::Deny,
+            actor: "reviewer".to_string(),
+            reason: "unexpected drift".to_string(),
+            recorded_at: now,
+        };
+        audit_entry.append_jsonl(&audit_log).unwrap();
+        let parsed: SkillApprovalAuditEntry =
+            serde_json::from_str(std::fs::read_to_string(&audit_log).unwrap().trim()).unwrap();
+        assert_eq!(parsed.action, ApprovalActionKind::Deny);
     }
 }

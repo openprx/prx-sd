@@ -4,6 +4,7 @@
 //! model code, returning SDK-owned report types that preserve the SDK/TUI type
 //! boundary.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -50,18 +51,40 @@ impl ModelScanRequest {
     }
 }
 
-/// SDK-owned wrapper around the `sd.model-report/1` JSON payload.
+/// SDK-owned wrapper around the `sd.model-report/1` JSON payload, propagating
+/// manifest and shard reconciliation state directly from `prx-sd-models`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelScanReport {
     pub schema: String,
     pub mode: String,
     pub format: String,
+    pub profile: ModelScanProfile,
     pub coverage: String,
     pub decision: String,
     pub reason: String,
     pub content_verified: bool,
     pub source_verified: bool,
     pub unchanged_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<usize>,
+    #[serde(default)]
+    pub checked: Vec<String>,
+    #[serde(default)]
+    pub missing: Vec<String>,
+    #[serde(default)]
+    pub unread: Vec<String>,
+    #[serde(default)]
+    pub partial: Vec<String>,
+    #[serde(default)]
+    pub changed: Vec<String>,
+    #[serde(default)]
+    pub extra_files: Vec<String>,
+    #[serde(default)]
+    pub shard_sha256: BTreeMap<String, String>,
+    #[serde(default)]
+    pub shard_bytes: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub incomplete: Vec<String>,
     /// Full `sd.model-report/1` JSON document.
     pub raw: serde_json::Value,
 }
@@ -85,6 +108,7 @@ impl Sdk {
                 compute_full_sha256: req.verify_content,
                 ..prx_sd_models::report::ModelScanOptions::default()
             };
+            let requested_profile = req.profile;
             let report = prx_sd_models::report::scan_model_path(&req.path, &opts)
                 .map_err(|msg| SdkError::invalid("path", msg))?;
             let raw = serde_json::to_value(&report)
@@ -93,15 +117,92 @@ impl Sdk {
                 schema: report.schema,
                 mode: report.mode,
                 format: report.format,
+                profile: requested_profile,
                 coverage: report.coverage,
                 decision: report.decision,
                 reason: report.reason,
                 content_verified: report.content_verified,
                 source_verified: report.source_verified,
                 unchanged_verified: report.unchanged_verified,
+                expected: report.expected,
+                checked: report.checked,
+                missing: report.missing,
+                unread: report.unread,
+                partial: report.partial,
+                changed: report.changed,
+                extra_files: report.extra_files,
+                shard_sha256: report.shard_sha256,
+                shard_bytes: report.shard_bytes,
+                incomplete: report.incomplete,
                 raw,
             })
         })
         .await
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+mod tests {
+    use super::*;
+    use crate::SdkOptions;
+
+    fn minimal_safetensors(tensor_name: &str) -> Vec<u8> {
+        let header = format!(r#"{{"{tensor_name}":{{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}}}"#);
+        let mut out = Vec::new();
+        out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        out
+    }
+
+    #[tokio::test]
+    async fn sdk_scan_model_propagates_shards_fails_closed_without_weights_and_keeps_profile_invariance() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let model_dir = tempfile::tempdir().unwrap();
+        let sdk = Sdk::open(SdkOptions::new(data_dir.path())).unwrap();
+
+        // 1. Metadata-only directory without weights must fail closed through SDK.
+        std::fs::write(model_dir.path().join("README.md"), b"docs only").unwrap();
+        for profile in [
+            ModelScanProfile::Quick,
+            ModelScanProfile::Standard,
+            ModelScanProfile::Deep,
+        ] {
+            let mut req = ModelScanRequest::new(model_dir.path());
+            req.profile = profile;
+            req.verify_content = true;
+            let rep = sdk.scan_model(req).await.unwrap();
+            assert!(!rep.content_verified);
+            assert_eq!(rep.coverage, "partial");
+            assert_eq!(rep.decision, "review");
+            assert_eq!(rep.reason, "no_verifiable_weights");
+            assert!(rep.incomplete.iter().any(|x| x == "no_verifiable_weights"));
+        }
+
+        // 2. Indexed repo with one present shard and one missing shard propagates exact lists.
+        std::fs::write(
+            model_dir.path().join("model.safetensors.index.json"),
+            r#"{"weight_map":{"t1":"shard-1.safetensors","t2":"shard-2.safetensors"}}"#,
+        )
+        .unwrap();
+        std::fs::write(model_dir.path().join("shard-1.safetensors"), minimal_safetensors("t1")).unwrap();
+        for profile in [
+            ModelScanProfile::Quick,
+            ModelScanProfile::Standard,
+            ModelScanProfile::Deep,
+        ] {
+            let mut req = ModelScanRequest::new(model_dir.path());
+            req.profile = profile;
+            req.verify_content = true;
+            let rep = sdk.scan_model(req).await.unwrap();
+            assert_eq!(rep.expected, Some(2));
+            assert_eq!(rep.checked, vec!["shard-1.safetensors"]);
+            assert_eq!(rep.missing, vec!["shard-2.safetensors"]);
+            assert!(rep.shard_sha256.contains_key("shard-1.safetensors"));
+            assert!(!rep.content_verified);
+            assert_eq!(rep.decision, "review");
+            assert_eq!(rep.reason, "missing_expected_shards");
+        }
     }
 }

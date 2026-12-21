@@ -154,6 +154,8 @@ pub struct DeviceRecord {
     pub revocation_reason: Option<String>,
     pub effective_policy_version: Option<u64>,
     pub target_policy_version: Option<u64>,
+    #[serde(default)]
+    pub policy_epoch: u64,
 }
 
 /// Structured policy payload restricted to validated engine settings (C06).
@@ -462,6 +464,7 @@ impl FleetRegistry {
             revocation_reason: None,
             effective_policy_version: None,
             target_policy_version: None,
+            policy_epoch: 0,
         };
         self.devices
             .insert((tenant_id.to_string(), device_id.clone()), rec.clone());
@@ -672,6 +675,7 @@ impl FleetRegistry {
         for dev_id in &canary_set {
             if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), dev_id.clone())) {
                 dev.target_policy_version = Some(policy_version);
+                dev.policy_epoch = dev.policy_epoch.saturating_add(1);
             }
             self.acks.insert(
                 (tenant_id.to_string(), batch_id.to_string(), dev_id.clone()),
@@ -751,6 +755,7 @@ impl FleetRegistry {
             if updated_batch.target_devices.insert(dev_id.clone()) {
                 if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), dev_id.clone())) {
                     dev.target_policy_version = Some(updated_batch.policy_version);
+                    dev.policy_epoch = dev.policy_epoch.saturating_add(1);
                 }
                 self.acks.insert(
                     (tenant_id.to_string(), batch_id.to_string(), dev_id.clone()),
@@ -799,18 +804,38 @@ impl FleetRegistry {
     ) -> Result<bool, FleetError> {
         let _ = self.verify_reconnect(tenant_id, device_id)?;
         let batch_key = (tenant_id.to_string(), batch_id.to_string());
-        if !self.batches.contains_key(&batch_key) {
+        let Some(batch_snapshot) = self.batches.get(&batch_key).cloned() else {
             return Err(FleetError::BatchNotFound(batch_id.to_string()));
+        };
+        if !batch_snapshot.target_devices.contains(device_id) {
+            return Ok(false);
+        }
+        // A rolled-back batch never accepts late Applied/Received receipts for
+        // its superseded policy version (R2-01 / L1).
+        if batch_snapshot.stage == RolloutStage::RolledBack && state != AckState::RolledBack {
+            return Ok(false);
         }
         let ack_key = (tenant_id.to_string(), batch_id.to_string(), device_id.to_string());
-        if let Some(existing) = self.acks.get(&ack_key)
-            && (policy_version < existing.policy_version
-                || (policy_version == existing.policy_version && seq <= existing.seq))
-        {
-            return Ok(false);
+        if let Some(existing) = self.acks.get(&ack_key) {
+            if existing.state == AckState::RolledBack && state != AckState::RolledBack {
+                return Ok(false);
+            }
+            if policy_version < existing.policy_version
+                || (policy_version == existing.policy_version && seq <= existing.seq)
+            {
+                return Ok(false);
+            }
         }
 
         if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), device_id.to_string())) {
+            // Stale receipts targeting a policy version that is no longer the
+            // device's current assigned target never mutate effective policy.
+            if let Some(target) = dev.target_policy_version
+                && policy_version != target
+                && matches!(state, AckState::Applied | AckState::RolledBack)
+            {
+                return Ok(false);
+            }
             if let Some(eff) = dev.effective_policy_version
                 && policy_version < eff
                 && state != AckState::RolledBack
@@ -896,6 +921,7 @@ impl FleetRegistry {
             if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), dev_id.clone())) {
                 dev.target_policy_version = Some(rollback_ver);
                 dev.effective_policy_version = Some(rollback_ver);
+                dev.policy_epoch = dev.policy_epoch.saturating_add(1);
             }
             let ack_key = (tenant_id.to_string(), batch_id.to_string(), dev_id.clone());
             let next_seq = self.acks.get(&ack_key).map_or(1, |a| a.seq.saturating_add(1));
@@ -1465,5 +1491,115 @@ mod tests {
 
         let restored = FleetRegistry::restore_backup(&backup).expect("restore");
         assert_eq!(restored, reg);
+    }
+
+    #[test]
+    fn r2_01_stale_receipts_never_overwrite_effective_or_rolled_back_policy() {
+        let mut reg = FleetRegistry::default();
+        let admin = FleetActor {
+            actor_id: "admin-1".to_string(),
+            tenant_id: "t1".to_string(),
+            role: FleetRole::TenantAdmin,
+        };
+        let dev = reg.enroll_device(&admin, "t1", "prod", "host-01", 100).expect("enroll");
+        let base_policy = StructuredPolicy {
+            max_file_size_bytes: 64 * 1024 * 1024,
+            heuristic_threshold: 60,
+            observe_only: false,
+            allowed_actions: vec!["quarantine".to_string()],
+        };
+        reg.create_policy_revision(&admin, "t1", 1, "prod", None, None, 500, base_policy.clone(), 101)
+            .expect("v1");
+        reg.create_policy_revision(&admin, "t1", 2, "prod", Some(1), Some(1), 500, base_policy.clone(), 102)
+            .expect("v2");
+        reg.create_policy_revision(&admin, "t1", 3, "prod", Some(2), Some(2), 500, base_policy, 103)
+            .expect("v3");
+
+        // Roll out v1 and apply.
+        reg.start_canary_rollout(&admin, "t1", "b1", 1, std::slice::from_ref(&dev.device_id), 2000, 110)
+            .expect("b1");
+        assert!(
+            reg.record_device_ack("t1", &dev.device_id, "b1", 1, 2, AckState::Applied, None, 111)
+                .expect("ack v1")
+        );
+        assert_eq!(
+            reg.devices
+                .get(&("t1".to_string(), dev.device_id.clone()))
+                .expect("dev")
+                .effective_policy_version,
+            Some(1)
+        );
+
+        // Roll out v2, then immediately roll back b2 -> v1 before a delayed Applied(v2) arrives.
+        reg.start_canary_rollout(&admin, "t1", "b2", 2, std::slice::from_ref(&dev.device_id), 2000, 120)
+            .expect("b2");
+        reg.rollback_batch(&admin, "t1", "b2", 121).expect("rollback b2");
+        assert_eq!(
+            reg.devices
+                .get(&("t1".to_string(), dev.device_id.clone()))
+                .expect("dev")
+                .effective_policy_version,
+            Some(1)
+        );
+
+        // Stale Applied(v2) arriving after rollback MUST be ignored and MUST NOT revive v2.
+        assert!(
+            !reg.record_device_ack("t1", &dev.device_id, "b2", 2, 99, AckState::Applied, None, 122)
+                .expect("stale applied after rollback")
+        );
+        assert_eq!(
+            reg.devices
+                .get(&("t1".to_string(), dev.device_id.clone()))
+                .expect("dev")
+                .effective_policy_version,
+            Some(1)
+        );
+
+        // Advance cleanly to v3.
+        reg.start_canary_rollout(&admin, "t1", "b3", 3, std::slice::from_ref(&dev.device_id), 2000, 130)
+            .expect("b3");
+        assert!(
+            reg.record_device_ack("t1", &dev.device_id, "b3", 3, 2, AckState::Applied, None, 131)
+                .expect("ack v3")
+        );
+        assert_eq!(
+            reg.devices
+                .get(&("t1".to_string(), dev.device_id.clone()))
+                .expect("dev")
+                .effective_policy_version,
+            Some(3)
+        );
+
+        // Stale RolledBack(v1) from old batch b2 MUST NOT downgrade active v3.
+        assert_eq!(
+            reg.devices
+                .get(&("t1".to_string(), dev.device_id.clone()))
+                .expect("dev")
+                .target_policy_version,
+            Some(3)
+        );
+        assert!(
+            !reg.record_device_ack("t1", &dev.device_id, "b2", 1, 100, AckState::RolledBack, None, 132)
+                .expect("stale rollback from old batch")
+        );
+        assert_eq!(
+            reg.devices
+                .get(&("t1".to_string(), dev.device_id.clone()))
+                .expect("dev")
+                .effective_policy_version,
+            Some(3)
+        );
+        // Stale Applied(v1) from old batch b1 MUST NOT downgrade active v3.
+        assert!(
+            !reg.record_device_ack("t1", &dev.device_id, "b1", 1, 100, AckState::Applied, None, 133)
+                .expect("stale applied from old batch")
+        );
+        assert_eq!(
+            reg.devices
+                .get(&("t1".to_string(), dev.device_id.clone()))
+                .expect("dev")
+                .effective_policy_version,
+            Some(3)
+        );
     }
 }
