@@ -744,7 +744,18 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
     } else {
         Some(dir_files.len())
     };
+    let empty_directory = dir_files.is_empty();
+    let empty_index = index_file.is_some() && expected == Some(0);
+    let no_files_verified = empty_directory || empty_index || (checked.is_empty() && findings.is_empty());
+    if empty_directory {
+        incomplete.push("empty_model_directory".to_string());
+    } else if empty_index {
+        incomplete.push("empty_shard_index".to_string());
+    } else if checked.is_empty() && findings.is_empty() && incomplete.is_empty() {
+        incomplete.push("no_model_files_verified".to_string());
+    }
     let coverage = if expected.is_none()
+        || no_files_verified
         || !missing.is_empty()
         || !unread.is_empty()
         || !partial.is_empty()
@@ -754,13 +765,17 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
     } else {
         "complete".to_string()
     };
-    let reason = if !missing.is_empty() {
+    let reason = if empty_directory {
+        "empty_model_directory".to_string()
+    } else if empty_index {
+        "empty_shard_index".to_string()
+    } else if !missing.is_empty() {
         "missing_expected_shards".to_string()
     } else if !unread.is_empty() {
         "shard_unread".to_string()
     } else if !changed.is_empty() {
         "shard_changed_during_scan".to_string()
-    } else if !partial.is_empty() || expected.is_none() {
+    } else if !partial.is_empty() || expected.is_none() || no_files_verified {
         "analysis_incomplete".to_string()
     } else if !findings.is_empty() {
         "static_findings_observed".to_string()
@@ -773,7 +788,7 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
         "allow_observe".to_string()
     };
 
-    let content_verified = all_content_verified && all_unchanged && coverage == "complete";
+    let content_verified = !no_files_verified && all_content_verified && all_unchanged && coverage == "complete";
     Ok(ModelReport {
         schema: MODEL_REPORT_SCHEMA.to_string(),
         mode: "observe".to_string(),
@@ -972,5 +987,43 @@ mod tests {
         assert_eq!(rep.decision, "review");
         assert!(rep.shard_sets_disjoint());
         assert!(!rep.content_verified);
+    }
+
+    #[test]
+    fn empty_model_directory_fails_closed_and_never_verifies_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = ModelScanOptions {
+            compute_full_sha256: true,
+            ..ModelScanOptions::default()
+        };
+        let rep = scan_model_path(dir.path(), &opts).unwrap();
+        assert_eq!(rep.expected, Some(0));
+        assert_eq!(rep.checked, Vec::<String>::new());
+        assert_eq!(rep.coverage, "partial");
+        assert!(!rep.content_verified, "empty dir must never report content_verified");
+        assert_eq!(rep.decision, "review");
+        assert_eq!(rep.reason, "empty_model_directory");
+        assert!(rep.incomplete.iter().any(|item| item == "empty_model_directory"));
+    }
+
+    #[test]
+    fn empty_safetensors_index_weight_map_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
+        let opts = ModelScanOptions {
+            compute_full_sha256: true,
+            ..ModelScanOptions::default()
+        };
+        let rep = scan_model_path(dir.path(), &opts).unwrap();
+        assert_eq!(rep.expected, Some(0));
+        assert_eq!(rep.checked, Vec::<String>::new());
+        assert_eq!(rep.coverage, "partial");
+        assert!(
+            !rep.content_verified,
+            "empty shard index must never report content_verified"
+        );
+        assert_eq!(rep.decision, "review");
+        assert_eq!(rep.reason, "empty_shard_index");
+        assert!(rep.incomplete.iter().any(|item| item == "empty_shard_index"));
     }
 }

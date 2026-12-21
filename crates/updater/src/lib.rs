@@ -60,7 +60,10 @@ pub use open::{OpenSet, SignedSet, open_current, role_floors};
 pub use release::{
     RELEASE_MANIFEST_SCHEMA, RELEASE_TARGETS, ReleaseAsset, ReleaseManifest, verify_signed_release_manifest,
 };
-pub use reload::{ConsumerAck, ConsumerKind, ReloadLedger, ReloadState};
+pub use reload::{
+    ConsumerAck, ConsumerKind, ReloadLedger, ReloadState, UPDATE_PIPELINE_RECEIPT_SCHEMA, UpdatePipelineReceipt,
+    UpdatePipelineStage,
+};
 pub use rollback::{RollbackOptions, recover, rollback};
 pub use store::DataDir;
 pub use update::{BAD_SIGNATURE_RETRY, UpdateOptions, update};

@@ -7,6 +7,7 @@ use prx_sd_quarantine::{
     EntryOutcome, KeptReason, ListLimits, OwnerChangeReason, RestoreDenied, RestoreOptions, RestoreStage, RestoreTo,
     VaultListing,
 };
+use prx_sd_remediation::{ActionState, QuarantineOpKind, QuarantineReceipt};
 use prx_sd_safefs::error::SymlinkReason;
 
 use crate::QuarantineAction;
@@ -497,6 +498,22 @@ fn link_dir_uid(denied: &RestoreDenied) -> Option<u32> {
     None
 }
 
+/// Persist a structured quarantine/restore action receipt under
+/// `<data_dir>/audit/quarantine_receipts.jsonl`. Failures are logged and never
+/// silently dropped.
+fn record_quarantine_receipt(data_dir: &Path, receipt: &QuarantineReceipt) {
+    let path = data_dir.join("audit").join("quarantine_receipts.jsonl");
+    if let Err(err) = receipt.append_jsonl(&path) {
+        tracing::warn!(
+            path = %path.display(),
+            operation = ?receipt.operation,
+            state = ?receipt.state,
+            error = %err,
+            "failed to persist quarantine receipt"
+        );
+    }
+}
+
 fn cmd_restore(data_dir: &Path, id: &str, dest: Option<&Path>, flags: RestoreFlags) -> Result<()> {
     let q = open_quarantine(data_dir)?;
     let entries = q.list()?;
@@ -532,27 +549,109 @@ fn cmd_restore(data_dir: &Path, id: &str, dest: Option<&Path>, flags: RestoreFla
             Ok(report) => break report,
             Err(e) => {
                 let Some(denied) = e.downcast_ref::<RestoreDenied>() else {
-                    if let Some(text) = restore_error_message(&e, requested) {
-                        anyhow::bail!(text);
-                    }
-                    // The chain can name the target: escape it (F-5).
-                    anyhow::bail!(output::untrusted_text(&format!("failed to restore {full_id}: {e:#}")));
+                    let msg = restore_error_message(&e, requested)
+                        .unwrap_or_else(|| output::untrusted_text(&format!("failed to restore {full_id}: {e:#}")));
+                    record_quarantine_receipt(
+                        data_dir,
+                        &QuarantineReceipt::new(
+                            QuarantineOpKind::Restore,
+                            ActionState::Failed,
+                            Some(full_id.to_string()),
+                            Some(requested.display().to_string()),
+                            "cli",
+                            true,
+                            Some(msg.clone()),
+                        ),
+                    );
+                    anyhow::bail!(msg);
                 };
                 if let RestoreDenied::Symlink { .. } = denied {
-                    anyhow::bail!(refusal_message(denied, euid, link_dir_uid(denied)));
+                    let msg = refusal_message(denied, euid, link_dir_uid(denied));
+                    record_quarantine_receipt(
+                        data_dir,
+                        &QuarantineReceipt::new(
+                            QuarantineOpKind::Restore,
+                            ActionState::Refused,
+                            Some(full_id.to_string()),
+                            Some(requested.display().to_string()),
+                            "cli",
+                            true,
+                            Some(msg.clone()),
+                        ),
+                    );
+                    anyhow::bail!(msg);
                 }
                 let ask: Ask<'_> = if interactive { Some(&mut terminal) } else { None };
                 match next_step(denied, options, flags, ask, euid) {
                     Next::Retry(next) if attempts < MAX_ATTEMPTS => options = next,
-                    Next::Retry(_) => anyhow::bail!("Not restored: the target kept changing; run the command again."),
-                    Next::Stop(text) => anyhow::bail!(text),
+                    Next::Retry(_) => {
+                        let msg = "Not restored: the target kept changing; run the command again.".to_string();
+                        record_quarantine_receipt(
+                            data_dir,
+                            &QuarantineReceipt::new(
+                                QuarantineOpKind::Restore,
+                                ActionState::Failed,
+                                Some(full_id.to_string()),
+                                Some(requested.display().to_string()),
+                                "cli",
+                                true,
+                                Some(msg.clone()),
+                            ),
+                        );
+                        anyhow::bail!(msg);
+                    }
+                    Next::Stop(text) => {
+                        record_quarantine_receipt(
+                            data_dir,
+                            &QuarantineReceipt::new(
+                                QuarantineOpKind::Restore,
+                                ActionState::Refused,
+                                Some(full_id.to_string()),
+                                Some(requested.display().to_string()),
+                                "cli",
+                                true,
+                                Some(text.clone()),
+                            ),
+                        );
+                        anyhow::bail!(text);
+                    }
                 }
             }
         }
     };
 
-    // Delete from quarantine after successful restore
-    q.delete(*full_id).ok();
+    // Delete from quarantine after successful restore; never silently ignore a
+    // vault removal failure — record `vault_preserved = true` and warn.
+    let (vault_preserved, cleanup_reason) = match q.delete(*full_id) {
+        Ok(()) => (false, None),
+        Err(err) => {
+            tracing::warn!(
+                id = %full_id,
+                error = %err,
+                "restored file but failed to remove quarantine vault entry"
+            );
+            let reason = format!("vault_delete_failed_after_restore: {err}");
+            eprintln!(
+                "{} Restored file, but vault copy {} was preserved because removal failed: {}",
+                "WARN".yellow().bold(),
+                id,
+                output::untrusted_text(&err.to_string())
+            );
+            (true, Some(reason))
+        }
+    };
+    record_quarantine_receipt(
+        data_dir,
+        &QuarantineReceipt::new(
+            QuarantineOpKind::Restore,
+            ActionState::Succeeded,
+            Some(full_id.to_string()),
+            Some(report.path.display().to_string()),
+            "cli",
+            vault_preserved,
+            cleanup_reason,
+        ),
+    );
 
     let owner = report.uid.map_or_else(|| "?".to_string(), |u| u.to_string());
     let mode = report.mode.map_or_else(|| "?".to_string(), |m| format!("{m:04o}"));
@@ -612,7 +711,33 @@ fn cmd_delete(data_dir: &Path, id: &str) -> Result<()> {
         return Ok(());
     }
 
-    q.delete(*full_id)?;
+    if let Err(err) = q.delete(*full_id) {
+        record_quarantine_receipt(
+            data_dir,
+            &QuarantineReceipt::new(
+                QuarantineOpKind::Delete,
+                ActionState::Failed,
+                Some(full_id.to_string()),
+                Some(meta.original_path.display().to_string()),
+                "cli",
+                true,
+                Some(err.to_string()),
+            ),
+        );
+        return Err(err);
+    }
+    record_quarantine_receipt(
+        data_dir,
+        &QuarantineReceipt::new(
+            QuarantineOpKind::Delete,
+            ActionState::Succeeded,
+            Some(full_id.to_string()),
+            Some(meta.original_path.display().to_string()),
+            "cli",
+            false,
+            None,
+        ),
+    );
     println!("{} Deleted quarantine entry {}", "OK".green().bold(), id);
     Ok(())
 }
@@ -645,19 +770,56 @@ fn cmd_delete_all(data_dir: &Path, skip_confirm: bool) -> Result<()> {
     }
 
     let mut deleted = 0u64;
+    let mut failed = 0u64;
     for (id, _) in &entries {
-        if q.delete(*id).is_ok() {
-            deleted += 1;
+        match q.delete(*id) {
+            Ok(()) => deleted += 1,
+            Err(err) => {
+                failed += 1;
+                tracing::warn!(id = %id, error = %err, "failed to delete quarantine entry");
+            }
         }
     }
     let removed_orphans = q.delete_orphaned_files()?;
+    let state = if failed == 0 {
+        ActionState::Succeeded
+    } else {
+        ActionState::Failed
+    };
+    let reason = if failed == 0 {
+        None
+    } else {
+        Some(format!("{failed} quarantine entry deletion(s) failed"))
+    };
+    record_quarantine_receipt(
+        data_dir,
+        &QuarantineReceipt::new(
+            QuarantineOpKind::DeleteAll,
+            state,
+            None,
+            None,
+            "cli",
+            failed > 0,
+            reason,
+        ),
+    );
 
     println!("{} Deleted {} quarantine entries", "OK".green().bold(), deleted);
+    if failed > 0 {
+        eprintln!(
+            "{} Failed to delete {} quarantine entries (preserved in vault)",
+            "WARN".yellow().bold(),
+            failed
+        );
+    }
     if removed_orphans > 0 {
         println!(
             "{} Removed {removed_orphans} orphaned encrypted file(s)",
             "OK".green().bold()
         );
+    }
+    if failed > 0 {
+        anyhow::bail!("failed to delete {failed} quarantine entry(s)");
     }
     Ok(())
 }
@@ -1171,5 +1333,68 @@ mod tests {
         let text = symlink_message(link, SymlinkReason::Dangling, Some(0), Some(evil), None, 1000, None);
         assert!(text.contains(r#""/x\x1b[2J\u{202e}""#), "{text}");
         assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn cmd_restore_refusal_preserves_vault_and_persists_refused_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let src = dir.path().join("sample.txt");
+        std::fs::write(&src, b"harmless-quarantine-test").unwrap();
+
+        let q = open_quarantine(&data_dir).unwrap();
+        let added = q
+            .add(&src, "Test.Harmless", prx_sd_quarantine::AddOptions::new())
+            .unwrap();
+        assert!(!src.exists());
+
+        // Pre-populate destination so non-interactive restore without --force refuses.
+        let occupied = dir.path().join("occupied.txt");
+        std::fs::write(&occupied, b"existing-data").unwrap();
+        let err = cmd_restore(
+            &data_dir,
+            &added.id.to_string(),
+            Some(&occupied),
+            RestoreFlags::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exists"), "{err}");
+
+        // Vault entry MUST remain intact after refused restore (atomic safety).
+        let remaining = open_quarantine(&data_dir).unwrap().list().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining.first().unwrap().0, added.id);
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"existing-data");
+
+        // Durable receipt recorded with Refused + vault_preserved=true.
+        let receipt_log = data_dir.join("audit").join("quarantine_receipts.jsonl");
+        let lines = std::fs::read_to_string(&receipt_log).unwrap();
+        let receipts: Vec<QuarantineReceipt> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(receipts.len(), 1);
+        let first = receipts.first().unwrap();
+        assert_eq!(first.operation, QuarantineOpKind::Restore);
+        assert_eq!(first.state, ActionState::Refused);
+        assert!(first.vault_preserved);
+        assert_eq!(first.quarantine_id.as_deref(), Some(added.id.to_string().as_str()));
+
+        // Control: restore to a clean path succeeds, clears vault, and emits Succeeded receipt.
+        let clean_dest = dir.path().join("restored.txt");
+        cmd_restore(
+            &data_dir,
+            &added.id.to_string(),
+            Some(&clean_dest),
+            RestoreFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&clean_dest).unwrap(), b"harmless-quarantine-test");
+        assert_eq!(open_quarantine(&data_dir).unwrap().list().unwrap().len(), 0);
+
+        let lines = std::fs::read_to_string(&receipt_log).unwrap();
+        let receipts: Vec<QuarantineReceipt> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(receipts.len(), 2);
+        let second = receipts.get(1).unwrap();
+        assert_eq!(second.state, ActionState::Succeeded);
+        assert!(!second.vault_preserved);
     }
 }

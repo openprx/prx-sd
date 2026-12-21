@@ -1,0 +1,451 @@
+//! Agent and skill bundle auditing: deterministic file snapshots, file-change
+//! attribution, version diffing, and pre-load re-verification.
+//!
+//! Ensures an approved agent skill bundle cannot silently drift on disk
+//! (added, modified, or removed files, or version mismatch) without forcing
+//! explicit re-evaluation before load.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::Read;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use walkdir::WalkDir;
+
+/// Digest and size metadata for a single file within a skill bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillFileDigest {
+    /// Relative path inside the bundle, normalized with `/` separators.
+    pub relative_path: String,
+    /// Lowercase hex SHA-256 of the file contents.
+    pub sha256: String,
+    /// File length in bytes.
+    pub size_bytes: u64,
+}
+
+/// Deterministic content snapshot of an Agent / Skill directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillBundleSnapshot {
+    /// Logical skill or agent identifier (e.g. `"code-review"`).
+    pub skill_id: String,
+    /// Declared bundle version (e.g. `"1.2.0"`).
+    pub version: String,
+    /// Origin/source label (e.g. `"local"`, `"registry:internal"`).
+    pub source: String,
+    /// Ordered map of relative path -> digest metadata.
+    pub files: BTreeMap<String, SkillFileDigest>,
+    /// Composite SHA-256 over the sorted `(relative_path, size_bytes, sha256)` list.
+    pub bundle_sha256: String,
+    /// UTC timestamp when the snapshot was captured.
+    pub captured_at: DateTime<Utc>,
+}
+
+impl SkillBundleSnapshot {
+    /// Walk `dir` and compute a deterministic SHA-256 snapshot of all regular
+    /// files under it. Refuses symlinks (recorded as error) and empty bundles
+    /// without failing silently.
+    pub fn capture_dir(
+        dir: &Path,
+        skill_id: impl Into<String>,
+        version: impl Into<String>,
+        source: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Self> {
+        let mut files = BTreeMap::new();
+        for entry in WalkDir::new(dir).follow_links(false) {
+            let entry = entry.with_context(|| format!("failed to walk skill directory {}", dir.display()))?;
+            let path = entry.path();
+            if path == dir {
+                continue;
+            }
+            let file_type = entry.file_type();
+            if file_type.is_symlink() {
+                anyhow::bail!("skill bundle contains symbolic link: {}", path.display());
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(dir)
+                .with_context(|| format!("failed to strip prefix from {}", path.display()))?;
+            let rel_norm = normalize_relative_path(rel);
+            let (sha256, size_bytes) = hash_file_sha256(path)?;
+            files.insert(
+                rel_norm.clone(),
+                SkillFileDigest {
+                    relative_path: rel_norm,
+                    sha256,
+                    size_bytes,
+                },
+            );
+        }
+        let bundle_sha256 = compute_bundle_digest(&files);
+        Ok(Self {
+            skill_id: skill_id.into(),
+            version: version.into(),
+            source: source.into(),
+            files,
+            bundle_sha256,
+            captured_at: now,
+        })
+    }
+}
+
+/// Classification of a single file change between two snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeKind {
+    Added,
+    Modified,
+    Removed,
+}
+
+/// Attributed change for one relative path between two skill snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillFileChange {
+    pub relative_path: String,
+    pub kind: FileChangeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_size_bytes: Option<u64>,
+}
+
+/// Version and file-level diff between two snapshots of a skill bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillVersionDiff {
+    pub skill_id: String,
+    pub old_version: String,
+    pub new_version: String,
+    pub version_changed: bool,
+    pub old_bundle_sha256: String,
+    pub new_bundle_sha256: String,
+    pub changes: Vec<SkillFileChange>,
+}
+
+impl SkillVersionDiff {
+    /// Whether any file or declared version changed.
+    #[must_use]
+    pub const fn has_drift(&self) -> bool {
+        self.version_changed || !self.changes.is_empty()
+    }
+}
+
+/// Compute exact file-change attribution and version diff between `baseline`
+/// and `current`.
+#[must_use]
+pub fn diff_snapshots(baseline: &SkillBundleSnapshot, current: &SkillBundleSnapshot) -> SkillVersionDiff {
+    let mut changes = Vec::new();
+    for (path, old_file) in &baseline.files {
+        match current.files.get(path) {
+            None => changes.push(SkillFileChange {
+                relative_path: path.clone(),
+                kind: FileChangeKind::Removed,
+                old_sha256: Some(old_file.sha256.clone()),
+                new_sha256: None,
+                old_size_bytes: Some(old_file.size_bytes),
+                new_size_bytes: None,
+            }),
+            Some(new_file) if new_file.sha256 != old_file.sha256 || new_file.size_bytes != old_file.size_bytes => {
+                changes.push(SkillFileChange {
+                    relative_path: path.clone(),
+                    kind: FileChangeKind::Modified,
+                    old_sha256: Some(old_file.sha256.clone()),
+                    new_sha256: Some(new_file.sha256.clone()),
+                    old_size_bytes: Some(old_file.size_bytes),
+                    new_size_bytes: Some(new_file.size_bytes),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    for (path, new_file) in &current.files {
+        if !baseline.files.contains_key(path) {
+            changes.push(SkillFileChange {
+                relative_path: path.clone(),
+                kind: FileChangeKind::Added,
+                old_sha256: None,
+                new_sha256: Some(new_file.sha256.clone()),
+                old_size_bytes: None,
+                new_size_bytes: Some(new_file.size_bytes),
+            });
+        }
+    }
+    changes.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+
+    SkillVersionDiff {
+        skill_id: current.skill_id.clone(),
+        old_version: baseline.version.clone(),
+        new_version: current.version.clone(),
+        version_changed: baseline.version != current.version,
+        old_bundle_sha256: baseline.bundle_sha256.clone(),
+        new_bundle_sha256: current.bundle_sha256.clone(),
+        changes,
+    }
+}
+
+/// Recorded review approval bound to an exact [`SkillBundleSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillApprovalRecord {
+    pub approval_id: String,
+    pub approved_by: String,
+    pub approved_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked: bool,
+    pub baseline: SkillBundleSnapshot,
+}
+
+/// Outcome of pre-load re-verification for a skill bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum SkillLoadDecision {
+    /// Current bundle matches the active, unexpired approval bit-for-bit.
+    Approved { approval_id: String, bundle_sha256: String },
+    /// Bundle is empty and cannot be approved for loading.
+    DeniedEmptyBundle { skill_id: String },
+    /// Approval has been explicitly revoked.
+    DeniedRevoked { approval_id: String },
+    /// Approval has expired before `now`.
+    DeniedExpired {
+        approval_id: String,
+        expired_at: DateTime<Utc>,
+    },
+    /// Bundle identity, version, or file contents drifted from the approved baseline.
+    ReevaluationRequired {
+        approval_id: String,
+        reason: String,
+        diff: SkillVersionDiff,
+    },
+}
+
+/// Re-verify `current` against `approval` at `now` before loading the skill.
+#[must_use]
+pub fn verify_before_load(
+    approval: &SkillApprovalRecord,
+    current: &SkillBundleSnapshot,
+    now: DateTime<Utc>,
+) -> SkillLoadDecision {
+    if current.files.is_empty() {
+        return SkillLoadDecision::DeniedEmptyBundle {
+            skill_id: current.skill_id.clone(),
+        };
+    }
+    if approval.revoked {
+        return SkillLoadDecision::DeniedRevoked {
+            approval_id: approval.approval_id.clone(),
+        };
+    }
+    if let Some(expires_at) = approval.expires_at
+        && now >= expires_at
+    {
+        return SkillLoadDecision::DeniedExpired {
+            approval_id: approval.approval_id.clone(),
+            expired_at: expires_at,
+        };
+    }
+    let diff = diff_snapshots(&approval.baseline, current);
+    if approval.baseline.skill_id != current.skill_id {
+        return SkillLoadDecision::ReevaluationRequired {
+            approval_id: approval.approval_id.clone(),
+            reason: format!(
+                "skill_id mismatch: approved '{}' != current '{}'",
+                approval.baseline.skill_id, current.skill_id
+            ),
+            diff,
+        };
+    }
+    if diff.has_drift() || approval.baseline.bundle_sha256 != current.bundle_sha256 {
+        let reason = if !diff.changes.is_empty() && diff.version_changed {
+            format!(
+                "version changed ({} -> {}) with {} file change(s)",
+                diff.old_version,
+                diff.new_version,
+                diff.changes.len()
+            )
+        } else if !diff.changes.is_empty() {
+            format!("{} file change(s) detected since approval", diff.changes.len())
+        } else {
+            format!("version changed ({} -> {})", diff.old_version, diff.new_version)
+        };
+        return SkillLoadDecision::ReevaluationRequired {
+            approval_id: approval.approval_id.clone(),
+            reason,
+            diff,
+        };
+    }
+    SkillLoadDecision::Approved {
+        approval_id: approval.approval_id.clone(),
+        bundle_sha256: current.bundle_sha256.clone(),
+    }
+}
+
+fn normalize_relative_path(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn hash_file_sha256(path: &Path) -> Result<(String, u64)> {
+    let mut file = std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        if let Some(chunk) = buf.get(..n) {
+            hasher.update(chunk);
+            total = total.saturating_add(n as u64);
+        }
+    }
+    Ok((hex_lower(&hasher.finalize()), total))
+}
+
+fn compute_bundle_digest(files: &BTreeMap<String, SkillFileDigest>) -> String {
+    let mut hasher = Sha256::new();
+    for entry in files.values() {
+        hasher.update(entry.relative_path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(entry.size_bytes.to_le_bytes());
+        hasher.update(b"\0");
+        hasher.update(entry.sha256.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex_lower(&hasher.finalize())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use chrono::Duration;
+
+    use super::*;
+
+    fn write_synthetic_skill(dir: &Path) {
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "# Synthetic Review Skill\nSafe text only.\n").unwrap();
+        std::fs::write(dir.join("scripts/check.txt"), "step=1\n").unwrap();
+    }
+
+    #[test]
+    fn clean_skill_bundle_passes_and_mutations_force_reevaluation_with_attribution() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_synthetic_skill(tmp.path());
+        let now = Utc::now();
+        let baseline = SkillBundleSnapshot::capture_dir(tmp.path(), "synthetic-skill", "1.0.0", "local", now).unwrap();
+        assert_eq!(baseline.files.len(), 2);
+
+        let approval = SkillApprovalRecord {
+            approval_id: "apr-001".to_string(),
+            approved_by: "reviewer".to_string(),
+            approved_at: now,
+            expires_at: Some(now + Duration::hours(24)),
+            revoked: false,
+            baseline: baseline.clone(),
+        };
+
+        // 1. Unmodified bundle approves cleanly.
+        let fresh = SkillBundleSnapshot::capture_dir(tmp.path(), "synthetic-skill", "1.0.0", "local", now).unwrap();
+        assert_eq!(
+            verify_before_load(&approval, &fresh, now),
+            SkillLoadDecision::Approved {
+                approval_id: "apr-001".to_string(),
+                bundle_sha256: baseline.bundle_sha256.clone(),
+            }
+        );
+
+        // 2. 1-byte modification in SKILL.md triggers ReevaluationRequired with Modified attribution.
+        std::fs::write(
+            tmp.path().join("SKILL.md"),
+            "# Synthetic Review Skill\nSafe text only!\n",
+        )
+        .unwrap();
+        let modified = SkillBundleSnapshot::capture_dir(tmp.path(), "synthetic-skill", "1.0.0", "local", now).unwrap();
+        match verify_before_load(&approval, &modified, now) {
+            SkillLoadDecision::ReevaluationRequired { diff, .. } => {
+                assert_eq!(diff.changes.len(), 1);
+                assert_eq!(diff.changes[0].relative_path, "SKILL.md");
+                assert_eq!(diff.changes[0].kind, FileChangeKind::Modified);
+                assert_ne!(diff.changes[0].old_sha256, diff.changes[0].new_sha256);
+            }
+            other => panic!("expected ReevaluationRequired, got {other:?}"),
+        }
+
+        // 3. Added file and removed file are attributed separately.
+        std::fs::write(
+            tmp.path().join("SKILL.md"),
+            "# Synthetic Review Skill\nSafe text only.\n",
+        )
+        .unwrap();
+        std::fs::remove_file(tmp.path().join("scripts/check.txt")).unwrap();
+        std::fs::write(tmp.path().join("extra.txt"), "new-file").unwrap();
+        let added_removed =
+            SkillBundleSnapshot::capture_dir(tmp.path(), "synthetic-skill", "1.0.0", "local", now).unwrap();
+        match verify_before_load(&approval, &added_removed, now) {
+            SkillLoadDecision::ReevaluationRequired { diff, .. } => {
+                assert_eq!(diff.changes.len(), 2);
+                assert_eq!(diff.changes[0].relative_path, "extra.txt");
+                assert_eq!(diff.changes[0].kind, FileChangeKind::Added);
+                assert_eq!(diff.changes[1].relative_path, "scripts/check.txt");
+                assert_eq!(diff.changes[1].kind, FileChangeKind::Removed);
+            }
+            other => panic!("expected ReevaluationRequired, got {other:?}"),
+        }
+
+        // 4. Version drift without content change also forces re-evaluation.
+        let bumped = SkillBundleSnapshot {
+            version: "1.1.0".to_string(),
+            ..baseline.clone()
+        };
+        match verify_before_load(&approval, &bumped, now) {
+            SkillLoadDecision::ReevaluationRequired { diff, .. } => {
+                assert!(diff.version_changed);
+                assert_eq!(diff.changes, Vec::<SkillFileChange>::new());
+            }
+            other => panic!("expected ReevaluationRequired for version bump, got {other:?}"),
+        }
+
+        // 5. Expired and revoked approvals are denied even on identical content.
+        assert!(matches!(
+            verify_before_load(&approval, &baseline, now + Duration::hours(25)),
+            SkillLoadDecision::DeniedExpired { .. }
+        ));
+        let mut revoked = approval;
+        revoked.revoked = true;
+        assert!(matches!(
+            verify_before_load(&revoked, &baseline, now),
+            SkillLoadDecision::DeniedRevoked { .. }
+        ));
+
+        // 6. Empty skill directory is denied fail-closed.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_snap =
+            SkillBundleSnapshot::capture_dir(empty_dir.path(), "synthetic-skill", "1.0.0", "local", now).unwrap();
+        assert!(matches!(
+            verify_before_load(&revoked, &empty_snap, now),
+            SkillLoadDecision::DeniedEmptyBundle { .. }
+        ));
+    }
+}

@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Duration as Days, TimeZone, Utc};
 use parking_lot::Mutex;
 use prx_sd_updater::{
-    ClientInfo, Clock, Keyring, KindResult, RollbackOptions, Semver, SetKind, UpdateCoordinator, UpdateError,
-    UpdateOptions, UpdateSource,
+    ClientInfo, Clock, ConsumerKind, Keyring, KindResult, ReloadLedger, ReloadState, RollbackOptions, Semver, SetKind,
+    UpdateCoordinator, UpdateError, UpdateOptions, UpdatePipelineReceipt, UpdatePipelineStage, UpdateSource,
 };
 
 use common::{Built, Release, TestKeys};
@@ -381,4 +381,142 @@ fn local_overlay_survives_remote_revocation_and_rollback_and_reinstall_respects_
     let _ = ClientInfo {
         version: client_version(),
     };
+}
+
+#[test]
+fn four_state_update_pipeline_receipt_separates_fetch_install_load_and_rollback() {
+    let keys = TestKeys::new();
+    let keyring: Keyring = keys.keyring.clone();
+    let clock = TestClock::new(t(2026, 12, 12, 10, 0, 0));
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let mirror = tempfile::tempdir().unwrap();
+    let coord = UpdateCoordinator::new(data_dir.path(), client_version());
+    let receipt_path = data_dir.path().join("audit").join("update_pipeline_receipt.json");
+
+    // Stage 1 (Fetched): check_only verifies remote G1 without installing on disk.
+    let g1 = Release::new(SetKind::Signatures, t(2026, 12, 12, 9, 0, 0)).build_with(&keys.sig[0]);
+    write_offline_mirror(mirror.path(), &g1);
+    let src = UpdateSource::Directory {
+        root: mirror.path().to_path_buf(),
+    };
+    let check_opts = UpdateOptions {
+        check_only: true,
+        clock: &clock,
+        ..UpdateOptions::default()
+    };
+    let checked = coord
+        .run(&keyring, &src, &[SetKind::Signatures], &check_opts, &|_| {})
+        .unwrap();
+    assert!(matches!(
+        checked.outcome(SetKind::Signatures),
+        Some(KindResult::UpdateAvailable { serial, .. }) if serial.get() == g1.serial
+    ));
+    let fetched_receipt = UpdatePipelineReceipt::fetched(g1.serial.to_string(), None, clock.now());
+    fetched_receipt.save_atomic(&receipt_path).unwrap();
+    let reloaded = UpdatePipelineReceipt::load(&receipt_path).unwrap();
+    assert_eq!(reloaded.stage, UpdatePipelineStage::Fetched);
+    assert_eq!(reloaded.active_generation, None);
+
+    // Stage 2 (InstalledAtomically): real install of G1 on disk, before consumer load.
+    let apply_opts = UpdateOptions {
+        clock: &clock,
+        ..UpdateOptions::default()
+    };
+    let installed_g1 = coord
+        .run(&keyring, &src, &[SetKind::Signatures], &apply_opts, &|_| {})
+        .unwrap();
+    assert!(matches!(
+        installed_g1.outcome(SetKind::Signatures),
+        Some(KindResult::Updated { serial, from: None }) if serial.get() == g1.serial
+    ));
+    let mut ledger = ReloadLedger::default();
+    ledger.register_consumer(ConsumerKind::Daemon, None);
+    ledger.register_consumer(ConsumerKind::Sdk, None);
+    ledger.record_installed(g1.serial.to_string());
+    // Negative control: before consumers load G1, EngineLoaded MUST NOT be constructed.
+    assert!(UpdatePipelineReceipt::from_engine_loaded(&g1.serial.to_string(), None, &ledger, clock.now()).is_none());
+    let installed_receipt = UpdatePipelineReceipt::installed_atomically(g1.serial.to_string(), None, clock.now());
+    installed_receipt.save_atomic(&receipt_path).unwrap();
+    assert_eq!(
+        UpdatePipelineReceipt::load(&receipt_path).unwrap().stage,
+        UpdatePipelineStage::InstalledAtomically
+    );
+
+    // Stage 3 (EngineLoaded): both registered consumers acknowledge G1.
+    ledger.ack_loaded(ConsumerKind::Daemon, g1.serial.to_string(), clock.now());
+    // Still partial -> EngineLoaded must remain None.
+    assert!(UpdatePipelineReceipt::from_engine_loaded(&g1.serial.to_string(), None, &ledger, clock.now()).is_none());
+    ledger.ack_loaded(ConsumerKind::Sdk, g1.serial.to_string(), clock.now());
+    let loaded_receipt = UpdatePipelineReceipt::from_engine_loaded(&g1.serial.to_string(), None, &ledger, clock.now())
+        .expect("all consumers loaded G1");
+    loaded_receipt.save_atomic(&receipt_path).unwrap();
+    let reloaded_g1 = UpdatePipelineReceipt::load(&receipt_path).unwrap();
+    assert_eq!(reloaded_g1.stage, UpdatePipelineStage::EngineLoaded);
+    assert_eq!(
+        reloaded_g1.active_generation.as_deref(),
+        Some(g1.serial.to_string().as_str())
+    );
+    assert_eq!(reloaded_g1.loaded_consumers.len(), 2);
+
+    // Stage 4 Negative Control (RolledBack): install G2 atomically, simulate engine
+    // reload failure on Daemon, then execute real UpdateCoordinator::rollback -> G1.
+    clock.advance(Days::minutes(10));
+    let g2 = Release::new(SetKind::Signatures, t(2026, 12, 12, 10, 5, 0)).build_with(&keys.sig[0]);
+    write_offline_mirror(mirror.path(), &g2);
+    let installed_g2 = coord
+        .run(&keyring, &src, &[SetKind::Signatures], &apply_opts, &|_| {})
+        .unwrap();
+    assert!(matches!(
+        installed_g2.outcome(SetKind::Signatures),
+        Some(KindResult::Updated { serial, .. }) if serial.get() == g2.serial
+    ));
+    ledger.record_installed(g2.serial.to_string());
+    ledger.ack_failed(ConsumerKind::Daemon, "engine_reload_failed", clock.now());
+    assert_eq!(ledger.overall_state(), ReloadState::ReloadFailed);
+    // Negative control: failed reload MUST NEVER construct EngineLoaded.
+    assert!(
+        UpdatePipelineReceipt::from_engine_loaded(
+            &g2.serial.to_string(),
+            Some(g1.serial.to_string()),
+            &ledger,
+            clock.now(),
+        )
+        .is_none()
+    );
+
+    let rb = coord
+        .rollback(
+            &keyring,
+            SetKind::Signatures,
+            &RollbackOptions {
+                clock: &clock,
+                ..RollbackOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rb.result,
+        KindResult::RolledBack { serial, .. } if serial.get() == g1.serial
+    ));
+    let rollback_receipt = UpdatePipelineReceipt::rolled_back(
+        g2.serial.to_string(),
+        g1.serial.to_string(),
+        vec![ConsumerKind::Daemon],
+        "engine_reload_failed",
+        clock.now(),
+    );
+    rollback_receipt.save_atomic(&receipt_path).unwrap();
+    let reloaded_rb = UpdatePipelineReceipt::load(&receipt_path).unwrap();
+    assert_eq!(reloaded_rb.stage, UpdatePipelineStage::RolledBack);
+    assert_eq!(reloaded_rb.target_generation, g2.serial.to_string());
+    assert_eq!(
+        reloaded_rb.active_generation.as_deref(),
+        Some(g1.serial.to_string().as_str())
+    );
+    assert_eq!(reloaded_rb.failed_consumers, vec![ConsumerKind::Daemon]);
+
+    // Verify real on-disk active generation is back to G1.
+    let active = coord.active_generation(&keyring, SetKind::Signatures, &clock).unwrap();
+    assert_eq!(active.serial.map(prx_sd_updater::Serial::get), Some(g1.serial));
 }

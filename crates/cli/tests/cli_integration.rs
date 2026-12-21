@@ -3587,3 +3587,98 @@ fn release_five_target_asset_names_aligned_across_workflow_installer_and_self_up
         "install.sh naming drift"
     );
 }
+
+#[test]
+fn cli_scan_strict_exit_reports_incomplete_for_truncated_zip_and_detects_eicar_zip() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let sample_dir = tempfile::tempdir().unwrap();
+
+    // Truncated ZIP must never report Clean and must return exit code 3 under --strict-exit.
+    let truncated_zip = sample_dir.path().join("truncated.zip");
+    fs::write(&truncated_zip, b"PK\x03\x04\x14\x00\x00\x00truncated").unwrap();
+    let out = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            "--json",
+            "--strict-exit",
+            truncated_zip.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "truncated zip should exit 3 under --strict-exit; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let docs: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(docs[0]["threat_level"], "Suspicious");
+    assert_ne!(docs[0]["incomplete"].as_array().unwrap().len(), 0);
+
+    // Valid gzip containing EICAR must be detected as Malicious (exit code 1).
+    let mut gz_bytes = Vec::new();
+    {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let mut enc = GzEncoder::new(&mut gz_bytes, Compression::default());
+        enc.write_all(b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")
+            .unwrap();
+        enc.finish().unwrap();
+    }
+    let eicar_gz = sample_dir.path().join("eicar.txt.gz");
+    fs::write(&eicar_gz, &gz_bytes).unwrap();
+    let out_eicar = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            "--json",
+            "--strict-exit",
+            eicar_gz.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_eicar.status.code(),
+        Some(1),
+        "eicar gzip should exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&out_eicar.stdout),
+        String::from_utf8_lossy(&out_eicar.stderr)
+    );
+    let docs_eicar: serde_json::Value = serde_json::from_slice(&out_eicar.stdout).unwrap();
+    assert_eq!(docs_eicar[0]["threat_level"], "Malicious");
+}
+
+#[test]
+fn cli_model_scan_empty_directory_fails_closed_even_with_verify_content() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let empty_model_dir = tempfile::tempdir().unwrap();
+
+    let out = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "model",
+            "scan",
+            "--json",
+            "--verify-content",
+            empty_model_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sd model scan failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["schema"], "sd.model-report/1");
+    assert_eq!(doc["coverage"], "partial");
+    assert_eq!(doc["content_verified"], false);
+    assert_eq!(doc["decision"], "review");
+    assert_eq!(doc["reason"], "empty_model_directory");
+}

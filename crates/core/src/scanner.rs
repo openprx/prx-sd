@@ -6,7 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use prx_sd_engine::{EngineCtx, ScanObject};
+use prx_sd_engine::{EngineCtx, EngineId, Limit, ScanObject};
+use prx_sd_parsers::archive::{ArchiveFormat, detect_archive_format, extract_archive};
 use prx_sd_safefs::FileStamp;
 use prx_sd_signatures::ScanLimits;
 use rayon::prelude::*;
@@ -16,7 +17,10 @@ use walkdir::WalkDir;
 use crate::engine::ScanEngine;
 use crate::magic;
 use crate::orchestrator::ScanOptions;
-use crate::result::{Detection, DetectionType, LevelSource, ScanResult, Severity, SkipReason, ThreatLevel};
+use crate::result::{
+    ChildResult, ChildSummary, Detection, DetectionType, Incomplete, LevelSource, ScanResult, Severity, SkipReason,
+    ThreatLevel,
+};
 use crate::scan_summary::{DirectoryScanSummary, FileScanError, WalkError};
 use crate::virustotal::VtVerdict;
 
@@ -553,13 +557,147 @@ impl ScanEngine {
         Ok(self.scan_object(&mut obj))
     }
 
-    /// Every engine on `obj` through the orchestrator, then the
-    /// report-only mark of an engine whose data directory is not trusted
-    /// (P008 batch 2 design 5.5).
+    /// Every engine on `obj` through the orchestrator, plus recursive archive
+    /// member scanning when `scan_archives` is enabled, then the report-only
+    /// mark of an engine whose data directory is not trusted (P008 batch 2
+    /// design 5.5).
     fn scan_object(&self, obj: &mut ScanObject) -> ScanResult {
         let mut result = self.orchestrator.scan(obj, ScanOptions::default());
+        if self.config.scan_archives
+            && let Some(format) = detect_archive_format(obj.prefix())
+        {
+            self.scan_archive_members(obj, format, &mut result);
+        }
         result.report_only = self.report_only();
         result
+    }
+
+    /// Extract and scan members of a detected archive container, folding child
+    /// verdicts and exact accounting into `result`. Any extraction failure,
+    /// unsupported container format, depth limit, or skipped member marks the
+    /// result incomplete so it is never reported as complete and clean.
+    fn scan_archive_members(&self, obj: &ScanObject, format: ArchiveFormat, result: &mut ScanResult) {
+        const MAX_LISTED_CHILDREN: usize = 64;
+        const ARCHIVE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+        const ARCHIVE_MAX_ENTRIES: u32 = 10_000;
+        const ARCHIVE_RATIO_CAP: u32 = 100;
+
+        let mut summary = ChildSummary::default();
+        let mut archive_incompletes: Vec<Incomplete> = Vec::new();
+        let mut ctx = EngineCtx::new(
+            Duration::from_millis(self.config.timeout_per_file_ms.max(1_000)),
+            self.config.max_file_size,
+            None,
+        );
+        let data = match obj.buffer(&mut ctx, self.config.max_file_size) {
+            Ok(bytes) => bytes,
+            Err(limit) => {
+                summary.children_seen = 1;
+                summary.children_skipped = 1;
+                result.child_summary = Some(summary);
+                result.mark_incomplete(vec![archive_incomplete(limit)]);
+                return;
+            }
+        };
+
+        let extracted = match extract_archive(&data, format, self.config.max_archive_depth) {
+            Ok(res) => res,
+            Err(err) => {
+                summary.children_seen = 1;
+                summary.children_skipped = 1;
+                result.child_summary = Some(summary);
+                let limit = if format == ArchiveFormat::SevenZip {
+                    result
+                        .details
+                        .push(format!("archive extraction unsupported ({format:?}): {err}"));
+                    EngineId::new("archive")
+                        .map_or(Limit::Io { errno: 0 }, |engine| Limit::EngineUnavailable { engine })
+                } else {
+                    result
+                        .details
+                        .push(format!("archive extraction failed ({format:?}): {err}"));
+                    Limit::Io { errno: 0 }
+                };
+                result.mark_incomplete(vec![archive_incomplete(limit)]);
+                return;
+            }
+        };
+
+        for (member_name, member_bytes) in extracted.files {
+            summary.children_seen = summary.children_seen.saturating_add(1);
+            let mut child_obj = ScanObject::from_buffer(Arc::from(member_bytes), PathBuf::from(&member_name));
+            let child_res = self.orchestrator.scan(&mut child_obj, ScanOptions::default());
+
+            if child_res.incomplete.is_empty() {
+                summary.children_finished = summary.children_finished.saturating_add(1);
+            } else {
+                summary.children_incomplete = summary.children_incomplete.saturating_add(1);
+            }
+
+            if child_res.threat_level != ThreatLevel::Clean || !child_res.incomplete.is_empty() {
+                if result.children.len() < MAX_LISTED_CHILDREN {
+                    result.children.push(ChildResult::new(
+                        vec![member_name.clone()],
+                        child_res.threat_level,
+                        child_res.detections.clone(),
+                        child_res.incomplete.clone(),
+                    ));
+                } else {
+                    summary.children_omitted = summary.children_omitted.saturating_add(1);
+                }
+
+                let label = child_res.threat_name.as_deref().unwrap_or("finding");
+                result.details.push(format!(
+                    "archive member '{member_name}': {} ({label})",
+                    child_res.threat_level
+                ));
+                result.detections.extend(child_res.detections);
+                if child_res.threat_level > result.threat_level {
+                    result.threat_level = child_res.threat_level;
+                    result.detection_type = child_res.detection_type.or_else(|| result.detection_type.take());
+                    result.threat_name = child_res.threat_name.or_else(|| result.threat_name.take());
+                }
+                for inc in child_res.incomplete {
+                    if !archive_incompletes.contains(&inc) {
+                        archive_incompletes.push(inc);
+                    }
+                }
+            }
+        }
+
+        for skipped in &extracted.skipped {
+            summary.children_seen = summary.children_seen.saturating_add(1);
+            summary.children_skipped = summary.children_skipped.saturating_add(1);
+            result
+                .details
+                .push(format!("archive member '{}' skipped: {}", skipped.name, skipped.reason));
+            let limit = map_archive_skip_limit(
+                &skipped.reason,
+                self.config.max_archive_depth,
+                ARCHIVE_MAX_ENTRIES,
+                ARCHIVE_BUDGET_BYTES,
+                ARCHIVE_RATIO_CAP,
+            );
+            let entry = archive_incomplete(limit);
+            if result.children.len() < MAX_LISTED_CHILDREN {
+                result.children.push(ChildResult::new(
+                    vec![skipped.name.clone()],
+                    ThreatLevel::Suspicious,
+                    Vec::new(),
+                    vec![entry.clone()],
+                ));
+            } else {
+                summary.children_omitted = summary.children_omitted.saturating_add(1);
+            }
+            if !archive_incompletes.contains(&entry) {
+                archive_incompletes.push(entry);
+            }
+        }
+
+        result.child_summary = Some(summary);
+        if !archive_incompletes.is_empty() {
+            result.mark_incomplete(archive_incompletes);
+        }
     }
 
     /// The YARA time limits for a scan of `len` bytes (design 7.2): tier 1
@@ -612,6 +750,29 @@ const fn file_type_to_parser(ft: magic::FileType) -> prx_sd_parsers::FileType {
         magic::FileType::Script => prx_sd_parsers::FileType::Script,
         magic::FileType::SevenZip => prx_sd_parsers::FileType::SevenZip,
         magic::FileType::Unknown => prx_sd_parsers::FileType::Unknown,
+    }
+}
+
+/// Build an archive-scoped [`Incomplete`] marker without panicking.
+fn archive_incomplete(limit: Limit) -> Incomplete {
+    match EngineId::new("archive") {
+        Ok(engine) => Incomplete::Engine { engine, limit },
+        Err(_) => Incomplete::Object { limit },
+    }
+}
+
+/// Map a parser skip reason string to a structured [`Limit`] variant.
+fn map_archive_skip_limit(reason: &str, max_depth: u32, max_entries: u32, max_bytes: u64, ratio_cap: u32) -> Limit {
+    if reason.contains("max depth") {
+        Limit::Depth { limit: max_depth }
+    } else if reason.contains("entry limit") {
+        Limit::ChildCount { limit: max_entries }
+    } else if reason.contains("size limit") || reason.contains("size budget") {
+        Limit::ChildBytes { limit_bytes: max_bytes }
+    } else if reason.contains("decompression limit") {
+        Limit::Ratio { limit: ratio_cap }
+    } else {
+        Limit::Io { errno: 0 }
     }
 }
 
@@ -1562,5 +1723,175 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         let ms = elapsed_ms(&start);
         assert!(ms >= 1, "expected at least 1ms elapsed, got {ms}");
+    }
+
+    // ── Archive scanning & incomplete coverage tests ──
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    /// Build a minimal valid stored-method ZIP archive in memory.
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let crc = crc32(data);
+            let len = data.len() as u32;
+
+            // Local file header
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method = store
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            central.extend_from_slice(&0u16.to_le_bytes()); // flags
+            central.extend_from_slice(&0u16.to_le_bytes()); // method = store
+            central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            central.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            central.extend_from_slice(&0u16.to_le_bytes()); // disk number
+            central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+
+        // End of central directory record
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn clean_zip_archive_is_clean_with_complete_child_summary() {
+        let (_dir, engine) = engine_with_rules(&[]);
+        let zip = build_stored_zip(&[("notes.txt", b"harmless archive text")]);
+        let r = engine.scan_bytes(&zip, "clean.zip");
+        assert_eq!(r.threat_level, ThreatLevel::Clean);
+        assert_eq!(r.incomplete, Vec::<Incomplete>::new());
+        let summary = r.child_summary.expect("archive child_summary");
+        assert_eq!(summary.children_seen, 1);
+        assert_eq!(summary.children_finished, 1);
+        assert_eq!(summary.children_skipped, 0);
+        assert_eq!(summary.children_incomplete, 0);
+    }
+
+    #[test]
+    fn zip_containing_eicar_is_detected_as_malicious() {
+        let (_dir, engine) = engine_with_rules(&[]);
+        let eicar = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+        let zip = build_stored_zip(&[("nested/eicar.com", eicar)]);
+        let r = engine.scan_bytes(&zip, "eicar.zip");
+        assert_eq!(r.threat_level, ThreatLevel::Malicious);
+        assert_eq!(r.incomplete, Vec::<Incomplete>::new());
+        assert_eq!(r.children.len(), 1);
+        assert_eq!(r.children[0].lineage, vec!["nested/eicar.com"]);
+        assert_eq!(r.children[0].threat_level, ThreatLevel::Malicious);
+        assert!(r.permits_automatic_action());
+    }
+
+    #[test]
+    fn truncated_zip_marks_incomplete_and_never_reports_clean() {
+        let (_dir, engine) = engine_with_rules(&[]);
+        let valid = build_stored_zip(&[("readme.txt", b"hello world")]);
+        let truncated = &valid[..16];
+        let r = engine.scan_bytes(truncated, "truncated.zip");
+        assert_eq!(r.threat_level, ThreatLevel::Suspicious);
+        assert_ne!(r.incomplete, Vec::<Incomplete>::new());
+        assert!(!r.permits_automatic_action());
+        let summary = r.child_summary.expect("child_summary");
+        assert_eq!(summary.children_skipped, 1);
+    }
+
+    #[test]
+    fn depth_exceeded_nested_zip_marks_incomplete_depth() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = ScanConfig::default()
+            .with_signatures_dir(dir.path().join("signatures"))
+            .with_yara_rules_dir(dir.path().join("yara"))
+            .with_quarantine_dir(dir.path().join("quarantine"));
+        config.max_archive_depth = 1;
+        let engine = ScanEngine::new(config).expect("engine");
+
+        let inner = build_stored_zip(&[("deep.txt", b"harmless leaf")]);
+        let outer = build_stored_zip(&[("inner.zip", &inner)]);
+        let r = engine.scan_bytes(&outer, "nested.zip");
+        assert_eq!(r.threat_level, ThreatLevel::Suspicious);
+        assert!(
+            r.incomplete.iter().any(|inc| matches!(
+                inc,
+                Incomplete::Engine {
+                    limit: Limit::Depth { .. },
+                    ..
+                }
+            )),
+            "expected Limit::Depth in {:?}",
+            r.incomplete
+        );
+        let summary = r.child_summary.expect("child_summary");
+        assert!(summary.children_skipped >= 1, "{summary:?}");
+    }
+
+    #[test]
+    fn unsupported_7z_archive_marks_incomplete_and_never_clean() {
+        let (_dir, engine) = engine_with_rules(&[]);
+        let synthetic_7z = b"7z\xBC\xAF\x27\x1C\x00\x04synthetic-header-only";
+        let r = engine.scan_bytes(synthetic_7z, "archive.7z");
+        assert_eq!(r.threat_level, ThreatLevel::Suspicious);
+        assert!(
+            r.incomplete.iter().any(|inc| matches!(
+                inc,
+                Incomplete::Engine {
+                    limit: Limit::EngineUnavailable { .. },
+                    ..
+                }
+            )),
+            "expected EngineUnavailable in {:?}",
+            r.incomplete
+        );
+        assert!(!r.permits_automatic_action());
     }
 }

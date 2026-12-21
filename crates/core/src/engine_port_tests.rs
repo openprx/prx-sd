@@ -51,6 +51,9 @@ fn engine_with_rules(files: &[(&str, String)], timeout_ms: Option<u64>) -> (temp
         .with_signatures_dir(sig_dir)
         .with_yara_rules_dir(yara_dir)
         .with_quarantine_dir(dir.path().join("quarantine"));
+    // The frozen pre-E1 `legacy_scan` pipeline never extracted archive members;
+    // disable archive recursion here so this test verifies orchestrator parity.
+    config.scan_archives = false;
     if let Some(ms) = timeout_ms {
         config = config.with_timeout(ms);
     }
@@ -335,10 +338,11 @@ fn engine_port_preserves_verdicts_on_corpus() {
     let dir = tempfile::tempdir().expect("temp dir");
     let yara_dir = std::env::var_os("PRX_SD_GOLDEN_YARA_DIR").map_or_else(|| dir.path().join("yara"), PathBuf::from);
     std::fs::create_dir_all(&yara_dir).expect("create yara dir");
-    let config = ScanConfig::default()
+    let mut config = ScanConfig::default()
         .with_signatures_dir(dir.path().join("signatures"))
         .with_yara_rules_dir(yara_dir)
         .with_quarantine_dir(dir.path().join("quarantine"));
+    config.scan_archives = false;
     let engine = ScanEngine::new(config).expect("engine init");
     let mut compared = 0usize;
     for entry in walkdir::WalkDir::new(corpus).into_iter().filter_map(Result::ok) {

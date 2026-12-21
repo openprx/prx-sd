@@ -23,7 +23,7 @@ pub mod windows;
 
 pub use approval::{ApprovalRecord, ApprovalRefusal, ApprovalState, BaselineDecision, TrustBaseline, TrustEntry};
 pub use outbox::{DeliveryOutbox, OutboxConfig, OutboxDeliveryReceipt, OutboxEntry};
-pub use receipt::{ActionReceipt, ActionState, BlockProof, ThreatContext};
+pub use receipt::{ActionReceipt, ActionState, BlockProof, QuarantineOpKind, QuarantineReceipt, ThreatContext};
 
 use serde::{Deserialize, Serialize};
 

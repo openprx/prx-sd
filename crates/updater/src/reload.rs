@@ -5,6 +5,8 @@
 //! failed reloads and detection of externally installed generations.
 
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -188,6 +190,186 @@ impl ReloadLedger {
         } else {
             ReloadState::PendingReload
         }
+    }
+}
+
+/// Strict 4-state pipeline stage separating artifact acquisition, atomic
+/// on-disk installation, live engine loading, and failure rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePipelineStage {
+    /// Remote or offline release artifact fetched and verified, not yet installed.
+    Fetched,
+    /// Generation atomically switched on disk, not yet loaded by running engines.
+    InstalledAtomically,
+    /// Active generation confirmed loaded by every registered running consumer.
+    EngineLoaded,
+    /// Candidate generation failed reload/verification and rolled back to a prior generation.
+    RolledBack,
+}
+
+/// Durable on-disk receipt recording the exact 4-state update pipeline outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatePipelineReceipt {
+    /// Schema identifier (`"sd.update-pipeline-receipt/1"`).
+    pub schema: String,
+    /// Strict 4-state pipeline stage.
+    pub stage: UpdatePipelineStage,
+    /// Candidate generation targeted by this update attempt.
+    pub target_generation: String,
+    /// Generation currently active on disk after this transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_generation: Option<String>,
+    /// Prior generation active before this transition (populated on switch/rollback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_generation: Option<String>,
+    /// Consumers confirmed to have loaded `active_generation`.
+    #[serde(default)]
+    pub loaded_consumers: Vec<ConsumerKind>,
+    /// Consumers that failed to load `target_generation`.
+    #[serde(default)]
+    pub failed_consumers: Vec<ConsumerKind>,
+    /// Failure or rollback reason when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// UTC timestamp of this transition.
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Schema version for [`UpdatePipelineReceipt`].
+pub const UPDATE_PIPELINE_RECEIPT_SCHEMA: &str = "sd.update-pipeline-receipt/1";
+
+impl UpdatePipelineReceipt {
+    /// Record stage 1: artifact fetched and verified, not yet installed.
+    #[must_use]
+    pub fn fetched(
+        target_generation: impl Into<String>,
+        active_generation: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            schema: UPDATE_PIPELINE_RECEIPT_SCHEMA.to_string(),
+            stage: UpdatePipelineStage::Fetched,
+            target_generation: target_generation.into(),
+            active_generation,
+            previous_generation: None,
+            loaded_consumers: Vec::new(),
+            failed_consumers: Vec::new(),
+            reason: None,
+            timestamp: now,
+        }
+    }
+
+    /// Record stage 2: generation atomically switched on disk; running engines
+    /// have NOT yet confirmed loading it.
+    #[must_use]
+    pub fn installed_atomically(
+        target_generation: impl Into<String>,
+        previous_generation: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let gen_id = target_generation.into();
+        Self {
+            schema: UPDATE_PIPELINE_RECEIPT_SCHEMA.to_string(),
+            stage: UpdatePipelineStage::InstalledAtomically,
+            target_generation: gen_id.clone(),
+            active_generation: Some(gen_id),
+            previous_generation,
+            loaded_consumers: Vec::new(),
+            failed_consumers: Vec::new(),
+            reason: None,
+            timestamp: now,
+        }
+    }
+
+    /// Record stage 3: every registered consumer in `ledger` confirmed loading
+    /// `target_generation`. Returns `None` if any consumer has not yet loaded
+    /// `target_generation`, preventing premature `EngineLoaded` claims.
+    #[must_use]
+    pub fn from_engine_loaded(
+        target_generation: &str,
+        previous_generation: Option<String>,
+        ledger: &ReloadLedger,
+        now: DateTime<Utc>,
+    ) -> Option<Self> {
+        if ledger.installed_generation.as_deref() != Some(target_generation)
+            || ledger.overall_state() != ReloadState::Current
+            || ledger.consumers.is_empty()
+        {
+            return None;
+        }
+        let loaded_consumers: Vec<ConsumerKind> = ledger
+            .consumers
+            .iter()
+            .filter_map(|(&kind, ack)| (ack.loaded_generation.as_deref() == Some(target_generation)).then_some(kind))
+            .collect();
+        if loaded_consumers.len() != ledger.consumers.len() {
+            return None;
+        }
+        Some(Self {
+            schema: UPDATE_PIPELINE_RECEIPT_SCHEMA.to_string(),
+            stage: UpdatePipelineStage::EngineLoaded,
+            target_generation: target_generation.to_string(),
+            active_generation: Some(target_generation.to_string()),
+            previous_generation,
+            loaded_consumers,
+            failed_consumers: Vec::new(),
+            reason: None,
+            timestamp: now,
+        })
+    }
+
+    /// Record stage 4: candidate `failed_generation` rolled back to
+    /// `restored_generation`.
+    #[must_use]
+    pub fn rolled_back(
+        failed_generation: impl Into<String>,
+        restored_generation: impl Into<String>,
+        failed_consumers: Vec<ConsumerKind>,
+        reason: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let restored = restored_generation.into();
+        Self {
+            schema: UPDATE_PIPELINE_RECEIPT_SCHEMA.to_string(),
+            stage: UpdatePipelineStage::RolledBack,
+            target_generation: failed_generation.into(),
+            active_generation: Some(restored.clone()),
+            previous_generation: Some(restored),
+            loaded_consumers: Vec::new(),
+            failed_consumers,
+            reason: Some(reason.into()),
+            timestamp: now,
+        }
+    }
+
+    /// Atomically persist this receipt to `path` via a sibling temporary file
+    /// and rename so readers never observe a half-written JSON document.
+    pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let payload =
+            serde_json::to_vec_pretty(self).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp_name = format!(
+            ".{}.tmp-{}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("receipt"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        {
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(&payload)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    /// Load a persisted receipt from `path`.
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        serde_json::from_slice(&bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 }
 

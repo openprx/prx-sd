@@ -3,6 +3,11 @@
 //! Separates action intent, authorization, execution proof, and final receipt
 //! so that unsupported or refused actions never emit synthetic success.
 
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::policy::ActionType;
@@ -158,5 +163,131 @@ impl ThreatContext {
     pub fn with_actor(mut self, actor: impl Into<String>) -> Self {
         self.actor = actor.into();
         self
+    }
+}
+
+/// Kind of quarantine or restore operation recorded in a [`QuarantineReceipt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantineOpKind {
+    Quarantine,
+    Restore,
+    Delete,
+    DeleteAll,
+}
+
+/// Structured, durable receipt for quarantine, restore, and vault deletion
+/// operations aligned with [`ActionState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineReceipt {
+    /// Unique identifier for this receipt.
+    pub receipt_id: String,
+    /// Which quarantine lifecycle operation was requested.
+    pub operation: QuarantineOpKind,
+    /// Terminal lifecycle state (`succeeded`, `failed`, `refused`, ...).
+    pub state: ActionState,
+    /// Quarantine vault entry UUID when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_id: Option<String>,
+    /// Target filesystem path involved in the operation, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    /// Component or identity executing the operation (e.g. `"cli"`, `"sdk"`).
+    pub actor: String,
+    /// True when the encrypted vault copy remains intact (mandatory on failed
+    /// or refused restores, or when post-restore vault cleanup fails).
+    pub vault_preserved: bool,
+    /// Human-readable reason for refusal, failure, or partial cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// UTC timestamp when this receipt was produced.
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+}
+
+impl QuarantineReceipt {
+    /// Construct a new quarantine lifecycle receipt.
+    #[must_use]
+    pub fn new(
+        operation: QuarantineOpKind,
+        state: ActionState,
+        quarantine_id: Option<String>,
+        target_path: Option<String>,
+        actor: impl Into<String>,
+        vault_preserved: bool,
+        reason: Option<String>,
+    ) -> Self {
+        Self {
+            receipt_id: uuid::Uuid::new_v4().to_string(),
+            operation,
+            state,
+            quarantine_id,
+            target_path,
+            actor: actor.into(),
+            vault_preserved,
+            reason,
+            timestamp: chrono::Utc::now(),
+        }
+    }
+
+    /// Append this receipt as a single JSONL line to `path`, creating parent
+    /// directories if needed and flushing to disk.
+    pub fn append_jsonl(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create receipt directory {}", parent.display()))?;
+        }
+        let mut line = serde_json::to_string(self).context("failed to serialize quarantine receipt")?;
+        line.push('\n');
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("failed to open receipt log {}", path.display()))?;
+        file.write_all(line.as_bytes())
+            .with_context(|| format!("failed to write receipt log {}", path.display()))?;
+        file.flush()
+            .with_context(|| format!("failed to flush receipt log {}", path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quarantine_receipt_jsonl_preserves_state_and_vault_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("audit").join("quarantine_receipts.jsonl");
+
+        let refused = QuarantineReceipt::new(
+            QuarantineOpKind::Restore,
+            ActionState::Refused,
+            Some("entry-1".to_string()),
+            Some("/tmp/target".to_string()),
+            "cli",
+            true,
+            Some("destination exists".to_string()),
+        );
+        let succeeded = QuarantineReceipt::new(
+            QuarantineOpKind::Restore,
+            ActionState::Succeeded,
+            Some("entry-1".to_string()),
+            Some("/tmp/target".to_string()),
+            "cli",
+            false,
+            None,
+        );
+        refused.append_jsonl(&log).unwrap();
+        succeeded.append_jsonl(&log).unwrap();
+
+        let text = std::fs::read_to_string(&log).unwrap();
+        let parsed: Vec<QuarantineReceipt> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].state, ActionState::Refused);
+        assert!(parsed[0].vault_preserved);
+        assert_eq!(parsed[1].state, ActionState::Succeeded);
+        assert!(!parsed[1].vault_preserved);
     }
 }

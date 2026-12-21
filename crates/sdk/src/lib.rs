@@ -25,6 +25,7 @@ mod quarantine;
 mod scan;
 mod service_link;
 mod settings;
+pub mod skill_audit;
 mod status;
 mod test_pause;
 mod update;
