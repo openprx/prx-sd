@@ -82,7 +82,12 @@ fn escape_markup(s: &str) -> String {
 /// notification server actually accepted it (`status.success()`, R2-11).
 fn notify(title: &str, body: &str) -> bool {
     match std::process::Command::new("notify-send")
-        .args(["--app-name=PRX-SD", "--icon=security-high", title, &escape_markup(body)])
+        .args([
+            "--app-name=Sylvode SD",
+            "--icon=security-high",
+            title,
+            &escape_markup(body),
+        ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -119,7 +124,7 @@ struct Offer {
 fn offer(o: &Offer) {
     let out = std::process::Command::new("notify-send")
         .args([
-            "--app-name=PRX-SD",
+            "--app-name=Sylvode SD",
             "--icon=security-high",
             &format!("--action=allow={}", o.label),
             &o.title,

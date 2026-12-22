@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build an AppImage for PRX-SD antivirus engine.
+# Build an AppImage for Sylvode SD antivirus engine.
 #
 # Usage:
 #   ./tools/build-appimage.sh
@@ -10,7 +10,7 @@
 #     If not found, the script creates the AppDir structure without
 #     producing the final .AppImage file.
 #
-# Output: target/appimage/PRX-SD-<version>-<arch>.AppImage
+# Output: target/appimage/Sylvode-SD-<version>-<arch>.AppImage
 #
 
 set -euo pipefail
@@ -19,7 +19,7 @@ PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION=$(grep '^version' "$PROJECT_DIR/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' | tr -d '[:space:]')
 ARCH=$(uname -m)
 
-APPDIR="$PROJECT_DIR/target/appimage-staging/PRX-SD.AppDir"
+APPDIR="$PROJECT_DIR/target/appimage-staging/Sylvode-SD.AppDir"
 OUTPUT_DIR="$PROJECT_DIR/target/appimage"
 
 log()  { echo -e "\033[1;34m[INFO]\033[0m $*"; }
@@ -28,7 +28,7 @@ warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
 err()  { echo -e "\033[1;31m[ERR ]\033[0m $*"; exit 1; }
 
 # ─── 1. Build release binary ────────────────────────────────────────────────
-log "Building PRX-SD v${VERSION} (release)..."
+log "Building Sylvode SD v${VERSION} (release)..."
 cd "$PROJECT_DIR"
 cargo build --release --bin sd --features ebpf 2>&1 | tail -3
 
@@ -83,7 +83,7 @@ cp "$ICON_SRC" "$APPDIR/prx-sd.svg"
 cat > "$APPDIR/AppRun" << 'APPRUN_EOF'
 #!/usr/bin/env bash
 #
-# AppRun — entry point for the PRX-SD AppImage.
+# AppRun — entry point for the Sylvode SD AppImage.
 # Sets up the environment so the bundled sd binary can find its
 # signatures database, then forwards all arguments to sd.
 #
@@ -105,7 +105,7 @@ ok "AppDir created at $APPDIR"
 
 # ─── 7. Build AppImage ───────────────────────────────────────────────────────
 mkdir -p "$OUTPUT_DIR"
-APPIMAGE_NAME="PRX-SD-${VERSION}-${ARCH}.AppImage"
+APPIMAGE_NAME="Sylvode-SD-${VERSION}-${ARCH}.AppImage"
 APPIMAGE_PATH="$OUTPUT_DIR/$APPIMAGE_NAME"
 
 if command -v appimagetool >/dev/null 2>&1; then

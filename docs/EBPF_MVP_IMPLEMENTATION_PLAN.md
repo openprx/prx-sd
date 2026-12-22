@@ -1,4 +1,4 @@
-# PRX-SD Linux eBPF MVP Implementation Plan
+# Sylvode SD Linux eBPF MVP Implementation Plan
 
 ## 1. Objective
 

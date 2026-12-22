@@ -1,4 +1,4 @@
-//! Native analysis of AI model files for PRX-SD (plan P011, design MF0).
+//! Native analysis of AI model files for Sylvode SD (plan P011, design MF0).
 //!
 //! This crate parses model formats without running them: no Python, no
 //! unpickler, no template rendering, no deserialiser of a machine-learning

@@ -1,6 +1,6 @@
 [Unit]
-Description=Run PRX-SD signature updates periodically (single host writer)
-Documentation=https://github.com/openprx/prx-sd
+Description=Run Sylvode SD signature updates periodically (single host writer)
+Documentation=https://github.com/sylvode/sd
 
 [Timer]
 OnBootSec=15min

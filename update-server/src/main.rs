@@ -1,4 +1,4 @@
-//! prx-sd update server.
+//! Sylvode SD update server.
 //!
 //! Serves signature database updates over HTTP. Clients fetch version info,
 //! delta patches, and full snapshots, all signed with Ed25519.
@@ -94,7 +94,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .with_state(state);
 
-    info!(%listen_addr, "starting prx-sd update server");
+    info!(%listen_addr, "starting Sylvode SD update server");
 
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     axum::serve(listener, app).await?;

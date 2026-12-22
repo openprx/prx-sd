@@ -35,8 +35,8 @@ brew install pkg-config openssl
 ## بناء واجهة سطر الأوامر
 
 ```bash
-git clone https://github.com/openprx/prx-sd.git
-cd prx-sd
+git clone https://github.com/sylvode/sd.git
+cd sd
 
 # بناء التصحيح
 cargo build

@@ -232,7 +232,7 @@ pub async fn run(device: Option<&str>, auto_quarantine: bool, data_dir: &Path) -
     };
 
     println!(
-        "{} PRX-SD USB scan: {} device(s) detected",
+        "{} Sylvode SD USB scan: {} device(s) detected",
         ">>>".cyan().bold(),
         mounts.len(),
     );

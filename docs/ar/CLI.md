@@ -2,7 +2,7 @@
 
 # مرجع واجهة سطر الأوامر
 
-يوفر PRX-SD أداة سطر الأوامر `sd` للكشف عن التهديدات وحماية النظام.
+يوفر Sylvode SD أداة سطر الأوامر `sd` للكشف عن التهديدات وحماية النظام.
 
 ## الخيارات العامة
 
@@ -419,7 +419,7 @@ sd self-update --check-only
 
 ```bash
 # التثبيت
-curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sylvode/sd/main/install.sh | bash
 
 # استيراد توقيعات إضافية
 sd import my-custom-hashes.txt

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# PRX-SD Uninstaller
+# Sylvode SD Uninstaller
 # Usage: ./uninstall.sh [--yes] [--keep-data]
 #
-# Removes the PRX-SD binary, services, completions, and optionally data.
+# Removes the Sylvode SD binary, services, completions, and optionally data.
 
 set -euo pipefail
 
@@ -34,7 +34,7 @@ while [ $# -gt 0 ]; do
             KEEP_DATA=1; shift ;;
         -h|--help)
             cat <<'USAGE'
-PRX-SD Uninstaller
+Sylvode SD Uninstaller
 
 Usage:
   uninstall.sh [OPTIONS]
@@ -72,7 +72,7 @@ DATA_DIR="${PRX_SD_DATA_DIR:-${HOME}/.prx-sd}"
 # --- Confirmation ------------------------------------------------------------
 
 if [ "$AUTO_YES" != "1" ]; then
-    printf "${BOLD}This will uninstall PRX-SD from your system.${RESET}\n"
+    printf "${BOLD}This will uninstall Sylvode SD from your system.${RESET}\n"
     printf "Continue? [y/N] "
     read -r reply
     if [ "$reply" != "y" ] && [ "$reply" != "Y" ]; then
@@ -120,12 +120,12 @@ BINARY_LOCATIONS=(
 for bin_path in "${BINARY_LOCATIONS[@]}"; do
     if [ -f "$bin_path" ]; then
         # Verify it is our binary
-        if "$bin_path" --version 2>&1 | grep -q "PRX-SD\|prx-sd\|sd " 2>/dev/null; then
+        if "$bin_path" --version 2>&1 | grep -q "Sylvode SD\|prx-sd\|sd " 2>/dev/null; then
             info "Removing ${bin_path}..."
             $MAYBE_SUDO rm -f "$bin_path" 2>/dev/null || rm -f "$bin_path" 2>/dev/null || true
             success "Removed ${bin_path}"
         else
-            warn "Skipping ${bin_path} (does not appear to be PRX-SD)"
+            warn "Skipping ${bin_path} (does not appear to be Sylvode SD)"
         fi
     fi
 done
@@ -184,5 +184,5 @@ fi
 # --- Done --------------------------------------------------------------------
 
 echo ""
-printf "${GREEN}${BOLD}PRX-SD has been uninstalled.${RESET}\n"
+printf "${GREEN}${BOLD}Sylvode SD has been uninstalled.${RESET}\n"
 echo ""

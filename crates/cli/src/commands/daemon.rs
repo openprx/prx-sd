@@ -244,7 +244,7 @@ fn send_notification(title: &str, body: &str) {
              $textNodes.Item(0).AppendChild($template.CreateTextNode('{safe_title}')) > $null; \
              $textNodes.Item(1).AppendChild($template.CreateTextNode('{safe_body}')) > $null; \
              $toast = [Windows.UI.Notifications.ToastNotification]::new($template); \
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('PRX-SD').Show($toast)"
+             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Sylvode SD').Show($toast)"
         );
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -521,7 +521,7 @@ pub async fn run(
     }
 
     println!(
-        "{} PRX-SD daemon starting (PID {})",
+        "{} Sylvode SD daemon starting (PID {})",
         ">>>".cyan().bold(),
         std::process::id()
     );
@@ -634,7 +634,7 @@ pub async fn run(
                         // Notify the main loop to reload.
                         let _ = update_tx.send(true).await;
                         send_notification(
-                            "PRX-SD: Signatures Updated",
+                            "Sylvode SD: Signatures Updated",
                             "Malware signatures have been updated to the latest version.",
                         );
                     }
@@ -712,7 +712,7 @@ pub async fn run(
                                 "ransomware behaviour detected"
                             );
                             send_notification(
-                                "PRX-SD: RANSOMWARE DETECTED",
+                                "Sylvode SD: RANSOMWARE DETECTED",
                                 &format!("{process_name} (PID {pid}) - {reason}"),
                             );
                         }
@@ -740,7 +740,7 @@ pub async fn run(
                             "protected directory violation"
                         );
                         send_notification(
-                            "PRX-SD: Protected Directory Violation",
+                            "Sylvode SD: Protected Directory Violation",
                             &format!("{} (PID {}) tried to modify {}", process_name, blocked_pid, path.display()),
                         );
                     }
@@ -775,7 +775,7 @@ pub async fn run(
 
                                 // Send desktop notification.
                                 send_notification(
-                                    &format!("PRX-SD: {level_label} File Detected"),
+                                    &format!("Sylvode SD: {level_label} File Detected"),
                                     &format!("{}: {}", file_path.display(), threat_name),
                                 );
 
@@ -891,12 +891,12 @@ async fn start_ebpf_sidecar(policy_path: Option<&Path>, trust: &Arc<DataDirTrust
                 }
                 ebpf::PipelineOutput::Alert(alert) => {
                     tracing::warn!(target: "ebpf_alert", "{alert}");
-                    send_notification(&format!("PRX-SD: {} Alert", alert.severity), &alert.description);
+                    send_notification(&format!("Sylvode SD: {} Alert", alert.severity), &alert.description);
                 }
                 ebpf::PipelineOutput::Policy(policy_match) => {
                     tracing::warn!(target: "ebpf_policy", "{policy_match}");
                     send_notification(
-                        &format!("PRX-SD: Policy Match ({})", policy_match.severity),
+                        &format!("Sylvode SD: Policy Match ({})", policy_match.severity),
                         &policy_match.description,
                     );
                 }

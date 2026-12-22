@@ -1,6 +1,6 @@
 [package]
 name = "prx-sd-engine"
-description = "Engine contract of PRX-SD: detector traits, scan objects, budgets, result types and the verdict merge"
+description = "Engine contract of Sylvode SD: detector traits, scan objects, budgets, result types and the verdict merge"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

@@ -33,7 +33,7 @@ use crate::theme::Token;
 use crate::wrap::wrap;
 
 /// The public repository the update comes from.
-pub const SOURCE_REPO: &str = "https://github.com/openprx/prx-sd-signatures";
+pub const SOURCE_REPO: &str = "https://github.com/sylvode/sd-signatures";
 /// Characters of a commit hash shown.
 const COMMIT_CHARS: usize = 12;
 /// Width of the progress gauge between its brackets.
@@ -1114,7 +1114,7 @@ pub mod tests {
         for expected in [
             "Local commit: 0123456789ab",
             "Remote commit: fedcba987654",
-            "https://github.com/openprx/prx-sd-signatures",
+            "https://github.com/sylvode/sd-signatures",
         ] {
             assert!(shown.contains(expected), "{expected}\n{shown}");
         }

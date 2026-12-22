@@ -1,4 +1,4 @@
-//! Front-end API of the PRX-SD antivirus engine.
+//! Front-end API of the Sylvode SD antivirus engine.
 //!
 //! [`Sdk`] is the single entry point for the terminal UI and any later front
 //! end. It wraps the engine crates behind an async API on tokio: every call

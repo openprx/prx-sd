@@ -1,4 +1,4 @@
-# Bash completion for PRX-SD (sd)
+# Bash completion for Sylvode SD (sd)
 # Source this file or place in /etc/bash_completion.d/
 
 _sd_completions() {

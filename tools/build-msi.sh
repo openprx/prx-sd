@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build a .msi installer for PRX-SD on Windows.
+# Build a .msi installer for Sylvode SD on Windows.
 #
 # Usage:
 #   ./tools/build-msi.sh
@@ -10,7 +10,7 @@
 #   - WiX Toolset v4: dotnet tool install --global wix
 #   - Rust toolchain targeting x86_64-pc-windows-msvc (or -gnu)
 #
-# Output: target/windows/PRX-SD-<version>.msi
+# Output: target/windows/Sylvode-SD-<version>.msi
 #
 
 set -euo pipefail
@@ -43,7 +43,7 @@ else
     err "Unsupported platform for MSI build: $(uname -s)"
 fi
 
-log "Building PRX-SD v${VERSION} for ${WINDOWS_TARGET}..."
+log "Building Sylvode SD v${VERSION} for ${WINDOWS_TARGET}..."
 cd "$PROJECT_DIR"
 cargo build --release --bin sd --target "$WINDOWS_TARGET" 2>&1 | tail -5
 
@@ -58,7 +58,7 @@ ok "Binary built: $(ls -lh "$BINARY_DIR/sd.exe" | awk '{print $5}')"
 log "Building .msi with WiX..."
 mkdir -p "$OUTPUT_DIR"
 
-MSI_PATH="$OUTPUT_DIR/PRX-SD-${VERSION}.msi"
+MSI_PATH="$OUTPUT_DIR/Sylvode-SD-${VERSION}.msi"
 
 wix build \
     -d "Version=${VERSION}" \

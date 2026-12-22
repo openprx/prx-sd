@@ -47,7 +47,7 @@ fn install_linux() -> Result<()> {
 
     // Nautilus (GNOME Files)
     let nautilus_dir = home.join(".local/share/nautilus/scripts");
-    if let Err(e) = install_file(&nautilus_dir, "Scan with PRX-SD", assets::NAUTILUS_SCRIPT, true) {
+    if let Err(e) = install_file(&nautilus_dir, "Scan with Sylvode SD", assets::NAUTILUS_SCRIPT, true) {
         tracing::debug!("Skipping Nautilus integration: {e:#}");
     } else {
         eprintln!("  Installed Nautilus (GNOME Files) integration");
@@ -84,7 +84,7 @@ fn install_linux() -> Result<()> {
     // Thunar hint
     eprintln!();
     eprintln!("Note: Thunar (XFCE) requires manual setup via Edit > Configure custom actions.");
-    eprintln!("  Name: Scan with PRX-SD");
+    eprintln!("  Name: Scan with Sylvode SD");
     eprintln!("  Command: sd scan %F");
 
     Ok(())
@@ -95,21 +95,21 @@ fn install_linux() -> Result<()> {
 fn install_macos() -> Result<()> {
     let home = std::env::var("HOME").context("HOME environment variable not set")?;
     let services_dir = Path::new(&home).join("Library/Services");
-    let workflow_dir = services_dir.join("Scan with PRX-SD.workflow/Contents");
+    let workflow_dir = services_dir.join("Scan with Sylvode SD.workflow/Contents");
 
     std::fs::create_dir_all(&workflow_dir).context("failed to create workflow directory in ~/Library/Services")?;
 
     // Write Info.plist
     let info_plist =
-        include_str!("../../../../packaging/filemanager/macos/Scan with PRX-SD.workflow/Contents/Info.plist");
+        include_str!("../../../../packaging/filemanager/macos/Scan with Sylvode SD.workflow/Contents/Info.plist");
     std::fs::write(workflow_dir.join("Info.plist"), info_plist).context("failed to write Info.plist")?;
 
     // Write document.wflow
     let document_wflow =
-        include_str!("../../../../packaging/filemanager/macos/Scan with PRX-SD.workflow/Contents/document.wflow");
+        include_str!("../../../../packaging/filemanager/macos/Scan with Sylvode SD.workflow/Contents/document.wflow");
     std::fs::write(workflow_dir.join("document.wflow"), document_wflow).context("failed to write document.wflow")?;
 
-    eprintln!("  Installed Finder Quick Action: \"Scan with PRX-SD\"");
+    eprintln!("  Installed Finder Quick Action: \"Scan with Sylvode SD\"");
     eprintln!();
     eprintln!("The action is now available in Finder's right-click menu under Quick Actions.");
     eprintln!("You can also find it in System Settings > Extensions > Finder.");

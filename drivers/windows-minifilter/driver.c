@@ -1,8 +1,8 @@
 /*
- * PRX-SD Windows Minifilter Driver
+ * Sylvode SD Windows Minifilter Driver
  *
  * A file system minifilter driver that intercepts file I/O operations
- * and communicates with the PRX-SD user-mode antivirus engine for
+ * and communicates with the Sylvode SD user-mode antivirus engine for
  * real-time file scanning.
  *
  * Build Requirements:

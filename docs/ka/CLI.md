@@ -2,7 +2,7 @@
 
 # CLI ცნობარი
 
-PRX-SD გთავაზობთ `sd` ბრძანების ხაზის ინსტრუმენტს საფრთხეების აღმოჩენისა და სისტემის დაცვისთვის.
+Sylvode SD გთავაზობთ `sd` ბრძანების ხაზის ინსტრუმენტს საფრთხეების აღმოჩენისა და სისტემის დაცვისთვის.
 
 ## გლობალური პარამეტრები
 
@@ -419,7 +419,7 @@ sd self-update --check-only
 
 ```bash
 # დაყენება
-curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sylvode/sd/main/install.sh | bash
 
 # დამატებითი ხელმოწერების იმპორტი
 sd import my-custom-hashes.txt

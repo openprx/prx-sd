@@ -1,6 +1,6 @@
 [package]
 name = "prx-sd-tui"
-description = "Terminal user interface of the PRX-SD antivirus engine"
+description = "Terminal user interface of the Sylvode SD antivirus engine"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

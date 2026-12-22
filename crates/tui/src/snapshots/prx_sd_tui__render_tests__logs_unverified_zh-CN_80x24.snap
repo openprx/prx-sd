@@ -2,7 +2,7 @@
 source: crates/tui/src/render_tests.rs
 expression: text(&screen)
 ---
- PRX-SD 9.9.9  /var/folder…/tmp.M7UjuRn4ss  普通用户   服务：未验证（PID 60648）
+ Sylvode SD 9.9.9  /var/fo…/tmp.M7UjuRn4ss  普通用户   服务：未验证（PID 60648）
   1 状态  2 扫描  3 隔离区  4 防护  5 特征库  6 网络  7 设置 ▶8 日志            
 ┌ 日志 ────────────────────────────────────────────────────────────────────────┐
 │                                                                              │

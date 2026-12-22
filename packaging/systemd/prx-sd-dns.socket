@@ -1,5 +1,5 @@
 [Unit]
-Description=PRX-SD DNS proxy socket for governed programs
+Description=Sylvode SD DNS proxy socket for governed programs
 Documentation=https://github.com/prx-sd/prx-sd
 # B0 design 4.4 and 4.5: the kernel rewrites the DNS traffic of governed
 # (untrusted) programs to this address, which is distinct from the

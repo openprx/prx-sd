@@ -1,4 +1,4 @@
-//! PRX-SD trust index and provenance store (P000 B0 design, batch B0-L1).
+//! Sylvode SD trust index and provenance store (P000 B0 design, batch B0-L1).
 //!
 //! - [`key`]: object keys and identity keys (design 1.2);
 //! - [`provenance`] and [`records`]: the stored records (1.3);

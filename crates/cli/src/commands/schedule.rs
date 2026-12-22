@@ -110,7 +110,7 @@ fn install_systemd_timer(scan_path: &str, frequency: &str, data_dir: &Path) -> R
     // Service unit.
     let service_content = format!(
         "[Unit]\n\
-         Description=PRX-SD scheduled scan of {scan_path}\n\
+         Description=Sylvode SD scheduled scan of {scan_path}\n\
          \n\
          [Service]\n\
          Type=oneshot\n\
@@ -122,7 +122,7 @@ fn install_systemd_timer(scan_path: &str, frequency: &str, data_dir: &Path) -> R
     // Timer unit.
     let timer_content = format!(
         "[Unit]\n\
-         Description=PRX-SD scheduled scan timer\n\
+         Description=Sylvode SD scheduled scan timer\n\
          \n\
          [Timer]\n\
          OnCalendar={calendar}\n\
@@ -454,7 +454,7 @@ fn install_task_scheduler(scan_path: &str, frequency: &str, data_dir: &Path) -> 
             "/Create",
             "/F",
             "/TN",
-            "PRX-SD Scheduled Scan",
+            "Sylvode SD Scheduled Scan",
             "/SC",
             schtasks_freq,
             "/TR",
@@ -470,7 +470,7 @@ fn install_task_scheduler(scan_path: &str, frequency: &str, data_dir: &Path) -> 
     }
 
     println!("{} Windows scheduled task created", "success:".green().bold());
-    println!("  Task name: PRX-SD Scheduled Scan");
+    println!("  Task name: Sylvode SD Scheduled Scan");
     println!("  Frequency: {frequency}");
     println!("  Scan path: {scan_path}");
     Ok(())
@@ -479,7 +479,7 @@ fn install_task_scheduler(scan_path: &str, frequency: &str, data_dir: &Path) -> 
 #[cfg(target_os = "windows")]
 fn remove_task_scheduler() -> Result<()> {
     let _ = std::process::Command::new("schtasks")
-        .args(["/Delete", "/F", "/TN", "PRX-SD Scheduled Scan"])
+        .args(["/Delete", "/F", "/TN", "Sylvode SD Scheduled Scan"])
         .status();
     println!("{} Windows scheduled task removed", "success:".green().bold());
     Ok(())
@@ -488,7 +488,7 @@ fn remove_task_scheduler() -> Result<()> {
 #[cfg(target_os = "windows")]
 fn show_task_scheduler_status() -> Result<()> {
     let output = std::process::Command::new("schtasks")
-        .args(["/Query", "/TN", "PRX-SD Scheduled Scan", "/V", "/FO", "LIST"])
+        .args(["/Query", "/TN", "Sylvode SD Scheduled Scan", "/V", "/FO", "LIST"])
         .output();
 
     match output {

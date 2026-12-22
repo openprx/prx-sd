@@ -26,10 +26,10 @@ if [ "$1" = configure ] && [ -d /run/systemd/system ] && command -v systemctl >/
         if systemctl enable prx-sd-dns.socket prx-sd.service >/dev/null 2>&1; then
             : > "$MARKER"
             systemctl --no-block restart prx-sd.service || true
-            echo "PRX-SD protection is on. Status: sd status"
+            echo "Sylvode SD protection is on. Status: sd status"
             echo "  Turn it off with: sudo systemctl disable --now prx-sd"
         else
-            echo "PRX-SD: the protection service could not be enabled; see: systemctl status prx-sd"
+            echo "Sylvode SD: the protection service could not be enabled; see: systemctl status prx-sd"
         fi
     elif [ -n "$2" ]; then
         systemctl --no-block try-restart prx-sd.service || true
@@ -37,6 +37,6 @@ if [ "$1" = configure ] && [ -d /run/systemd/system ] && command -v systemctl >/
 fi
 
 echo ""
-echo "PRX-SD installed."
+echo "Sylvode SD installed."
 echo "  Scan:    sd scan /path/to/check"
 echo "  Update:  sd update"

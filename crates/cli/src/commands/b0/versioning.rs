@@ -1249,7 +1249,7 @@ impl State {
                 continue;
             }
             follow.tree_stopped(&path, "B0.RuleM.MassDestruction", m.member.tgid, tree, true);
-            // Drop PRX-SD's own version-store mirror link before quarantine so
+            // Drop Sylvode SD's own version-store mirror link before quarantine so
             // it does not refuse our mirror as `hard_linked`; genuine external
             // hard links keep nlink > 1 and remain refused.
             if let Some(store) = self.store_for(md.dev(), &path) {

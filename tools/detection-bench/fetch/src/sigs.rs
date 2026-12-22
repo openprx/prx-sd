@@ -14,7 +14,7 @@ use crate::redact::Redactor;
 use crate::store::write_file;
 
 /// The repository, fixed.
-pub const REPO: &str = "openprx/prx-sd-signatures";
+pub const REPO: &str = "sylvode/sd-signatures";
 
 /// The tarball cap: 2 GiB.
 pub const TARBALL_CAP: u64 = 2 << 30;

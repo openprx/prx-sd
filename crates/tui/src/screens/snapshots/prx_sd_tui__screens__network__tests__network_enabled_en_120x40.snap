@@ -1,9 +1,8 @@
 ---
 source: crates/tui/src/screens/network.rs
-assertion_line: 2455
 expression: "render_text(&snapshot_app(Locale::En, \"enabled\"), 120, 40)"
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
+ Sylvode SD 9.9.9  /home/user/.prx-sd                                                       USER   Service: not running 
                ┌ Network ──────────────────────────────────────────────────────────────────────────────────────────────┐
  1 Status      │                                                                                                       │
  2 Scan        │ Ad blocking: on                                                                                       │

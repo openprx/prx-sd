@@ -628,7 +628,7 @@ fn screen_parser() -> impl clap::builder::TypedValueParser<Value = prx_sd_tui::S
 }
 
 #[derive(Parser)]
-#[command(name = "sd", version, about = "PRX-SD: Open-source Rust antivirus engine")]
+#[command(name = "sd", version, about = "Sylvode SD: Open-source Rust antivirus engine")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

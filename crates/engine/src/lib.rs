@@ -1,4 +1,4 @@
-//! `prx-sd-engine`: the engine contract of PRX-SD (P010 E0).
+//! `prx-sd-engine`: the engine contract of Sylvode SD (P010 E0).
 //!
 //! The traits every engine implements ([`EngineCore`], [`Detector`]), the
 //! object it examines ([`ScanObject`]) and the budget it runs under

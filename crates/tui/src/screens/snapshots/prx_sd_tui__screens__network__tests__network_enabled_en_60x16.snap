@@ -1,9 +1,8 @@
 ---
 source: crates/tui/src/screens/network.rs
-assertion_line: 2489
 expression: "render_text(&app, 60, 16)"
 ---
- PRX-SD 9.9.9  /home/u…/.prx-sd  USER   Service: not running
+ Sylvode SD 9.9.9  /ho…/.prx-sd  USER   Service: not running
   1…  2…  3…  4 Prot.  5 Sigs. ▶6 Net.  7 Config  8 Logs    
 ┌ Network ─────────────────────────────────────────────────┐
 │                                                          │

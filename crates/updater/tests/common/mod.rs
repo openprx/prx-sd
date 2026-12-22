@@ -430,7 +430,7 @@ impl Release {
             "created": fmt_time(self.created),
             "expires": fmt_time(self.expires),
             "min_client": self.min_client,
-            "source": {"repository": "openprx/prx-sd-signatures", "commit": "a".repeat(40)},
+            "source": {"repository": "sylvode/sd-signatures", "commit": "a".repeat(40)},
             "index": {"tag": self.tag, "name": index_name, "size": index_zst.len(),
                       "sha256": hex(&sha256(&index_zst)), "digest": hex(&digest),
                       "files": self.files.len(), "unpacked_size": unpacked},

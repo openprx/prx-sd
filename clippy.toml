@@ -1,4 +1,4 @@
-# Clippy configuration — OpenPRX production standard
+# Clippy configuration — Sylvode production standard
 
 cognitive-complexity-threshold = 25
 too-many-arguments-threshold = 8
@@ -44,4 +44,4 @@ disallowed-types = [
     { path = "once_cell::sync::Lazy", reason = "use std::sync::LazyLock; never around keys (P007-update-format 3.3)", allow-invalid = true },
 ]
 
-doc-valid-idents = ["LLM", "AI", "API", "PRX", "OpenPRX", "SDK", "UUID", "URL", "WASM", "MCP", "WAF", "YARA", "LMDB", "PE", "ELF", "MachO", "EICAR", ".."]
+doc-valid-idents = ["LLM", "AI", "API", "PRX", "Sylvode", "SDK", "UUID", "URL", "WASM", "MCP", "WAF", "YARA", "LMDB", "PE", "ELF", "MachO", "EICAR", ".."]

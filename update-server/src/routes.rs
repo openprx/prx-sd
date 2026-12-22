@@ -1,4 +1,4 @@
-//! Axum route handlers for the prx-sd update server.
+//! Axum route handlers for the Sylvode SD update server.
 
 use std::sync::Arc;
 

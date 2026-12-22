@@ -2,8 +2,8 @@
 source: crates/tui/src/render_tests.rs
 expression: sidebar
 ---
-00 | PRX-SD 9.9.9  /home/user/.prx-sd                                       USER   Service: not running |
-   0-1:text 1-13:accent 13-71:text 71-77:badge 77-79:text 79-99:key_hint 99-100:text
+00 | Sylvode SD 9.9.9  /home/user/.prx-sd                                   USER   Service: not running |
+   0-1:text 1-17:accent 17-71:text 71-77:badge 77-79:text 79-99:key_hint 99-100:text
 01 |               ┌ Quarantine ───────────────────────────────────────────────────────────────────────┐|
    0-17:text 17-27:accent 27-100:text
 02 | 1 Status      │                                                                                   │|

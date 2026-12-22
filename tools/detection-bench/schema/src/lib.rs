@@ -1,4 +1,4 @@
-//! Shared types of the PRX-SD detection-quality harness (design P010-H, revision 4).
+//! Shared types of the Sylvode SD detection-quality harness (design P010-H, revision 4).
 //!
 //! - [`forms`]: the allowed string forms of every `prx-bench*` schema (11.1);
 //! - [`canonical`]: the canonical JSON writer (sorted keys, two-space indentation, no floats);

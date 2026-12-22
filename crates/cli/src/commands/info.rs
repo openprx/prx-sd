@@ -375,7 +375,7 @@ pub fn run(data_dir: &Path, json: bool, refresh_counts: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!("{}", "PRX-SD Antivirus Engine".cyan().bold());
+    println!("{}", "Sylvode SD Antivirus Engine".cyan().bold());
     println!();
 
     // Version.

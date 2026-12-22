@@ -77,7 +77,7 @@ fn install_refusal(version: &str, tag: &str, asset: &str) -> String {
     format!(
         "sd self-update does not install v{version}: release binaries are not signed yet, and sd replaces itself only \
          with a verified binary. Install it with your package manager, or download {asset} from \
-         https://github.com/openprx/prx-sd/releases/tag/{tag} and compare it with {asset}.sha256"
+         https://github.com/sylvode/sd/releases/tag/{tag} and compare it with {asset}.sha256"
     )
 }
 
@@ -94,7 +94,7 @@ pub async fn run(check_only: bool, _data_dir: &Path) -> Result<()> {
         .context("failed to build HTTP client")?;
 
     let release: Release = client
-        .get("https://api.github.com/repos/openprx/prx-sd/releases/latest")
+        .get("https://api.github.com/repos/sylvode/sd/releases/latest")
         .send()
         .await
         .context("failed to query GitHub releases")?

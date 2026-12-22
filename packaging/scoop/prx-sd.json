@@ -1,21 +1,25 @@
 {
     "version": "0.1.0",
-    "description": "Open-source antivirus engine with YARA-X, hash matching, and real-time protection",
-    "homepage": "https://github.com/openprx/prx-sd",
+    "description": "Open-source antivirus engine (deprecated alias for sd)",
+    "homepage": "https://github.com/sylvode/sd",
+    "notes": [
+        "The 'prx-sd' manifest has been renamed to 'sd'.",
+        "Migrate with: scoop uninstall prx-sd && scoop install sylvode/sd"
+    ],
     "license": {
         "identifier": "MIT|Apache-2.0",
-        "url": "https://github.com/openprx/prx-sd/blob/main/LICENSE-MIT"
+        "url": "https://github.com/sylvode/sd/blob/main/LICENSE-MIT"
     },
-    "url": "https://github.com/openprx/prx-sd/releases/download/v0.1.0/sd-windows-x86_64.exe",
+    "url": "https://github.com/sylvode/sd/releases/download/v0.1.0/sd-windows-x86_64.exe",
     "hash": "PLACEHOLDER_SHA256",
     "bin": [["sd-windows-x86_64.exe", "sd"]],
     "checkver": {
-        "url": "https://api.github.com/repos/openprx/prx-sd/releases/latest",
+        "url": "https://api.github.com/repos/sylvode/sd/releases/latest",
         "jsonpath": "$.tag_name",
         "regex": "v([\\d.]+)"
     },
     "autoupdate": {
-        "url": "https://github.com/openprx/prx-sd/releases/download/v$version/sd-windows-x86_64.exe",
+        "url": "https://github.com/sylvode/sd/releases/download/v$version/sd-windows-x86_64.exe",
         "hash": {
             "url": "$baseurl/sd-windows-x86_64.exe.sha256",
             "regex": "^([a-f0-9]{64})"

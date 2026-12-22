@@ -1,6 +1,6 @@
 [Unit]
-Description=PRX-SD real-time and default protection
-Documentation=https://github.com/openprx/prx-sd
+Description=Sylvode SD real-time and default protection
+Documentation=https://github.com/sylvode/sd
 After=local-fs.target
 # Restart on any exit without a start limit: a failed monitoring source must
 # not leave the host unprotected.

@@ -1,4 +1,4 @@
-# Fish completion for PRX-SD (sd)
+# Fish completion for Sylvode SD (sd)
 # Place in ~/.config/fish/completions/sd.fish
 
 # Disable file completions by default

@@ -2,7 +2,7 @@
 source: crates/tui/src/screens/signatures.rs
 expression: "render_text(&dialog, 80, 24)"
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+ Sylvode SD 9.9.9  /home/user/.prx-sd               USER   Service: not running 
   1 Status  2 Scan  3 Quar.  4 Prot. ▶5 Signatures  6 Network  7 Config  8 Logs 
 ┌ Signatures ──────────────────────────────────────────────────────────────────┐
 │                                                                              │
@@ -14,7 +14,7 @@ expression: "render_text(&dialog, 80, 24)"
 │ Health│                                                              │       │
 │       │ Remote commit: fedcba987654                                  │       │
 │ Update│                                                              │       │
-│ A new │ Source: https://github.com/openprx/prx-sd-signatures         │       │
+│ A new │ Source: https://github.com/sylvode/sd-signatures             │       │
 │ Remote│                                                              │       │
 │ Messag│                   ▶[ Cancel ]   [ Update ]                   │       │
 │       │                                                              │       │

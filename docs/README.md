@@ -1,6 +1,6 @@
 # Documentation / 文档
 
-PRX-SD documentation is available in multiple languages.
+Sylvode SD documentation is available in multiple languages.
 
 ## Languages
 

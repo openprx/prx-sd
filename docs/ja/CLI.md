@@ -2,7 +2,7 @@
 
 # CLI リファレンス
 
-PRX-SD は脅威検出およびシステム保護のためのコマンドラインツール `sd` を提供します。
+Sylvode SD は脅威検出およびシステム保護のためのコマンドラインツール `sd` を提供します。
 
 ## グローバルオプション
 
@@ -419,7 +419,7 @@ sd self-update --check-only
 
 ```bash
 # インストール
-curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sylvode/sd/main/install.sh | bash
 
 # 追加シグネチャのインポート
 sd import my-custom-hashes.txt

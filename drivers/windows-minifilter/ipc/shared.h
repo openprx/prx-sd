@@ -1,5 +1,5 @@
 /*
- * PRX-SD Minifilter ↔ User-mode IPC Shared Definitions
+ * Sylvode SD Minifilter ↔ User-mode IPC Shared Definitions
  *
  * Include this header in both the kernel driver and the Rust user-mode
  * component (via bindgen or manual FFI definitions).

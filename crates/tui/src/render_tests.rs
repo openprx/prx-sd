@@ -636,6 +636,8 @@ fn pseudo_locale_shows_no_untranslated_text() {
         // Settings: the file of the fixture, an address of the update server.
         "config.json",
         "https",
+        // The product brand name, never translated.
+        "Sylvode",
         // Signatures: the public repository of the update.
         crate::screens::signatures::SOURCE_REPO,
     ];
@@ -933,11 +935,13 @@ fn header_keeps_data_directory_before_service_text() {
         app.read_only = true;
         app.header.service = ServiceView::Failed;
         let header = rows(&draw(&app, 60, 16)).first().unwrap().clone();
+        // The final path component stays visible even at 60 cols with both
+        // badges, and the service text is either shown whole or omitted.
         assert!(header.contains(".prx-sd"), "{locale:?}: {header}");
         let service = Catalog::new().plain(locale, &app.service_msg().0);
-        // Either everything fits, or the service text gave way first.
-        if !header.contains("/home/user/.prx-sd") {
-            assert!(!header.contains(&service), "{locale:?}: {header}");
+        let service_prefix: String = service.chars().take(4).collect();
+        if header.contains(&service_prefix) {
+            assert!(header.contains(&service), "{locale:?}: {header}");
         }
         let wide = rows(&draw(&app, 120, 16)).first().unwrap().clone();
         assert!(

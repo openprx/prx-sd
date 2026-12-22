@@ -78,7 +78,7 @@ pub fn format_slack_payload(alert: &ThreatAlert) -> serde_json::Value {
                 "type": "header",
                 "text": {
                     "type": "plain_text",
-                    "text": "\u{1f6a8} PRX-SD Threat Alert"
+                    "text": "\u{1f6a8} Sylvode SD Threat Alert"
                 }
             },
             {
@@ -104,7 +104,7 @@ pub fn format_slack_payload(alert: &ThreatAlert) -> serde_json::Value {
 pub fn format_discord_payload(alert: &ThreatAlert) -> serde_json::Value {
     serde_json::json!({
         "embeds": [{
-            "title": "\u{1f6a8} PRX-SD Threat Alert",
+            "title": "\u{1f6a8} Sylvode SD Threat Alert",
             "color": 16_711_680,
             "fields": [
                 { "name": "Threat", "value": &alert.threat_name, "inline": true },
@@ -114,7 +114,7 @@ pub fn format_discord_payload(alert: &ThreatAlert) -> serde_json::Value {
                 { "name": "Detection", "value": &alert.detection_type, "inline": true },
                 { "name": "Action", "value": &alert.action_taken, "inline": true }
             ],
-            "footer": { "text": "PRX-SD Antivirus" },
+            "footer": { "text": "Sylvode SD Antivirus" },
             "timestamp": &alert.timestamp
         }]
     })

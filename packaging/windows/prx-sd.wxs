@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  WiX v4 manifest for PRX-SD antivirus engine.
+  WiX v4 manifest for Sylvode SD antivirus engine.
 
   Build with:
-    wix build -d Version=0.1.0 -d BinaryPath=..\..\target\release packaging\windows\prx-sd.wxs -o target\windows\PRX-SD-0.1.0.msi
+    wix build -d Version=0.1.0 -d BinaryPath=..\..\target\release packaging\windows\prx-sd.wxs -o target\windows\Sylvode-SD-0.1.0.msi
 
   Requirements:
     - .NET 6+ runtime
@@ -12,21 +12,21 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
 
   <Package
-    Name="PRX-SD Antivirus"
+    Name="Sylvode SD Antivirus"
     Version="$(var.Version)"
     Manufacturer="Sylvode LLC"
     UpgradeCode="a3e7c1d0-5f8b-4e2a-9c6d-1b0f3e7a5d92">
 
     <SummaryInformation
-      Description="PRX-SD open-source antivirus engine"
+      Description="Sylvode SD open-source antivirus engine"
       Manufacturer="Sylvode LLC" />
 
     <MajorUpgrade
-      DowngradeErrorMessage="A newer version of PRX-SD is already installed." />
+      DowngradeErrorMessage="A newer version of Sylvode SD is already installed." />
 
     <MediaTemplate EmbedCab="yes" />
 
-    <Feature Id="Complete" Title="PRX-SD Antivirus" Level="1">
+    <Feature Id="Complete" Title="Sylvode SD Antivirus" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
       <ComponentGroupRef Id="SignatureComponents" />
     </Feature>
@@ -36,7 +36,7 @@
   <!-- Main installation directory and binary -->
   <Fragment>
     <StandardDirectory Id="ProgramFiles6432Folder">
-      <Directory Id="INSTALLFOLDER" Name="PRX-SD">
+      <Directory Id="INSTALLFOLDER" Name="Sylvode SD">
         <Directory Id="SignaturesFolder" Name="signatures-db">
           <Directory Id="YaraFolder" Name="yara" />
           <Directory Id="HashesFolder" Name="hashes" />
@@ -63,7 +63,7 @@
           System="yes" />
         <RegistryValue
           Root="HKLM"
-          Key="Software\PRX-SD"
+          Key="Software\Sylvode SD"
           Name="InstallDir"
           Type="string"
           Value="[INSTALLFOLDER]"

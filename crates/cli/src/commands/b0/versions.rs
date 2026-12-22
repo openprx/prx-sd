@@ -618,7 +618,7 @@ impl Store {
         Ok(true)
     }
 
-    /// Removes PRX-SD's own mirror link for `(dev, ino)` when present.
+    /// Removes Sylvode SD's own mirror link for `(dev, ino)` when present.
     /// Used before quarantining an offending file so our own version mirror
     /// does not trigger the `hard_linked` quarantine refusal while genuine
     /// external hard links stay refused.

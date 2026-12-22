@@ -12,13 +12,13 @@ use serde::Deserialize;
 use super::update_staging;
 
 /// GitHub repository that hosts the signature database.
-const SIGNATURES_REPO: &str = "openprx/prx-sd-signatures";
+const SIGNATURES_REPO: &str = "sylvode/sd-signatures";
 
 /// GitHub API endpoint for the latest commit on main.
-const GITHUB_API_COMMITS: &str = "https://api.github.com/repos/openprx/prx-sd-signatures/commits?per_page=1&sha=main";
+const GITHUB_API_COMMITS: &str = "https://api.github.com/repos/sylvode/sd-signatures/commits?per_page=1&sha=main";
 
 /// Start of the tarball URL of one commit (`<prefix><sha>.tar.gz`).
-const TARBALL_URL_PREFIX: &str = "https://github.com/openprx/prx-sd-signatures/archive/";
+const TARBALL_URL_PREFIX: &str = "https://github.com/sylvode/sd-signatures/archive/";
 
 /// User-Agent header required by GitHub API.
 const USER_AGENT: &str = "prx-sd-updater";
@@ -744,7 +744,7 @@ mod tests {
         // never the moving head of `main`.
         assert_eq!(
             requests.get(1).map(String::as_str),
-            Some(format!("GET /openprx/prx-sd-signatures/archive/{TEST_COMMIT}.tar.gz HTTP/1.1").as_str()),
+            Some(format!("GET /sylvode/sd-signatures/archive/{TEST_COMMIT}.tar.gz HTTP/1.1").as_str()),
             "{requests:?}"
         );
         assert_eq!(read_local_commit(dir.path()).as_deref(), Some(TEST_COMMIT));
@@ -803,7 +803,7 @@ mod tests {
     fn tarball_url_is_pinned_to_a_full_commit_id() {
         assert_eq!(
             tarball_url(TEST_COMMIT).unwrap(),
-            format!("https://github.com/openprx/prx-sd-signatures/archive/{TEST_COMMIT}.tar.gz")
+            format!("https://github.com/sylvode/sd-signatures/archive/{TEST_COMMIT}.tar.gz")
         );
         for bad in [
             "",

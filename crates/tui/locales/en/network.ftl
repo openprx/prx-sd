@@ -21,7 +21,7 @@ network-state-recorded-disabled = Ad blocking: off, as recorded in the untrusted
 
 # Network, first line, after root turned blocking off on an untrusted data
 # directory: the hosts file no longer blocks anything.
-network-state-hosts-cleared = Ad blocking: off (PRX-SD's lines were removed from the hosts file)
+network-state-hosts-cleared = Ad blocking: off (Sylvode SD's lines were removed from the hosts file)
 
 # Network, first line, until the state has been read.
 network-state-unknown = Ad blocking: not read yet
@@ -43,9 +43,9 @@ network-busy-syncing = Downloading the filter lists…
 network-untrusted-notice = Read-only: the data directory is not trusted because another user can change it. The lists are shown as configured and none was read. Nothing is downloaded, checked or changed.
 
 # Network, notice under the first line, running as root: the data directory
-# is not trusted, and the only action left is removing PRX-SD's lines from
+# is not trusted, and the only action left is removing Sylvode SD's lines from
 # the hosts file.
-network-untrusted-notice-root = The data directory is not trusted. Only turning blocking off is possible: PRX-SD's lines are removed from the hosts file; lists and settings are not changed.
+network-untrusted-notice-root = The data directory is not trusted. Only turning blocking off is possible: Sylvode SD's lines are removed from the hosts file; lists and settings are not changed.
 
 # Network, note after root turned blocking off on an untrusted data
 # directory, while the setting recorded there still says on. Replaces the
@@ -221,7 +221,7 @@ network-confirm-disable-consequence = Domains on the enabled filter lists ({ $ru
 network-confirm-disable-consequence-unread = Domains on the filter lists, malware domains included, will no longer be blocked on this computer, for every user.
 
 # Dialog body, last paragraph: how turning ad blocking off changes the hosts file.
-network-confirm-disable-body = PRX-SD's lines are removed from the hosts file; every other line stays as it is.
+network-confirm-disable-body = Sylvode SD's lines are removed from the hosts file; every other line stays as it is.
 
 # Dialog button: turn ad blocking on. One or two words.
 network-button-enable = Turn on
@@ -241,7 +241,7 @@ network-done-disabled = Ad blocking is off.
 
 # Status line: root turned ad blocking off on an untrusted data directory;
 # only the hosts file changed.
-network-done-disabled-untrusted = PRX-SD's lines were removed from the hosts file. The on/off setting in the untrusted data directory was left as it is.
+network-done-disabled-untrusted = Sylvode SD's lines were removed from the hosts file. The on/off setting in the untrusted data directory was left as it is.
 
 # Status line: the lists were downloaded again.
 # $synced (Number) lists downloaded

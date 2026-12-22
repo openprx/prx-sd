@@ -5,7 +5,7 @@
 ## Header
 
 # Header, left: product name and version. Keep short.
-# $product (Text) the product name, never translated (PRX-SD)
+# $product (Text) the product name, never translated (Sylvode SD)
 # $version (Text) the version number, for example 0.3.0
 common-header-title = { $product } { $version }
 

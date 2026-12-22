@@ -80,7 +80,7 @@ impl TvArtifactLineage {
     }
 }
 
-/// Sanitized event delivered from PRX-SD to PRX for review (B08).
+/// Sanitized event delivered from Sylvode SD to PRX for review (B08).
 ///
 /// Contains only digests, rule IDs, coverage state, and mode flags; host paths
 /// and raw model bytes are omitted by construction.
@@ -449,7 +449,7 @@ pub fn verify_sd_report_against_tv_receipt(
     })
 }
 
-/// Sanitized PRX audit incident creation payload matching OpenPRX's
+/// Sanitized PRX audit incident creation payload matching PRX's
 /// `prx audit incident-create --input <FILE>` (`CreateIncidentInput`) schema.
 ///
 /// Carries only digests, rule IDs, correlation ID, and policy version; host

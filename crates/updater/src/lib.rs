@@ -1,4 +1,4 @@
-//! The verified update client of PRX-SD (P007 batch 4,
+//! The verified update client of Sylvode SD (P007 batch 4,
 //! `docs/plans/P007-update-format.md` section 6).
 //!
 //! One implementation for `sd update`, the daemon and the SDK job:

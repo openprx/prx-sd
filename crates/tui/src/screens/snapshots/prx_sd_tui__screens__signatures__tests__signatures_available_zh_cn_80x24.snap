@@ -2,7 +2,7 @@
 source: crates/tui/src/screens/signatures.rs
 expression: "render_text(&zh, 80, 24)"
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd                       普通用户   服务：未运行 
+ Sylvode SD 9.9.9  /home/user/.prx-sd                   普通用户   服务：未运行 
   1 状态  2 扫描  3 隔离区  4 防护 ▶5 特征库  6 网络  7 设置  8 日志            
 ┌ 特征库 ──────────────────────────────────────────────────────────────────────┐
 │                                                                              │

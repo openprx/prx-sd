@@ -2,7 +2,7 @@
 
 # 아키텍처
 
-PRX-SD는 Cargo 워크스페이스로 구성되며, 각 크레이트가 특정 도메인을 담당하는 모듈형 구조입니다.
+Sylvode SD는 Cargo 워크스페이스로 구성되며, 각 크레이트가 특정 도메인을 담당하는 모듈형 구조입니다.
 
 ## 워크스페이스 구조
 
@@ -179,7 +179,7 @@ cli
 - 핵심 YARA 규칙 (랜섬웨어, 트로이 목마, 백도어 등)
 - 알려진 악성코드 해시 (WannaCry, Emotet, NotPetya)
 
-### 외부 서명 ([prx-sd-signatures](https://github.com/openprx/prx-sd-signatures))
+### 외부 서명 ([sd-signatures](https://github.com/sylvode/sd-signatures))
 
 포괄적이고 자주 업데이트되는 위협 인텔리전스:
 - 9개 출처의 38,800+ YARA 규칙
@@ -194,7 +194,7 @@ cli
 
 ## 플러그인 시스템
 
-PRX-SD는 Wasmtime을 통한 WebAssembly 플러그인을 지원합니다:
+Sylvode SD는 Wasmtime을 통한 WebAssembly 플러그인을 지원합니다:
 
 - 플러그인은 매니페스트(`plugin.json`)를 포함한 `.wasm` 파일입니다
 - 파일 시스템 및 환경 접근을 위한 WASI 지원

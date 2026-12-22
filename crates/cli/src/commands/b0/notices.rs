@@ -302,7 +302,7 @@ mod tests {
         assert_eq!(back, vec![n.clone(), s.clone()]);
         let en = prx_sd_tui::NoticeText::for_tag("en");
         let (title, body) = en.text(&n.facts());
-        assert_eq!(title, "PRX-SD blocked a program");
+        assert_eq!(title, "Sylvode SD blocked a program");
         assert!(body.iter().any(|l| l.contains("passwords, keys or other secrets")));
         assert!(
             body.iter()

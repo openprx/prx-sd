@@ -237,7 +237,7 @@ mod tests {
     fn english_notices_name_the_program_and_the_next_step() {
         let t = NoticeText::in_locale(Locale::En);
         let (title, body) = t.text(&facts(NoticeKind::Refused, "A1"));
-        assert_eq!(title, "PRX-SD blocked a program");
+        assert_eq!(title, "Sylvode SD blocked a program");
         assert_eq!(
             body,
             vec![
@@ -373,7 +373,7 @@ mod tests {
     fn chinese_notices_keep_the_commands_untranslated() {
         let t = NoticeText::in_locale(Locale::ZhCn);
         let (title, body) = t.text(&facts(NoticeKind::Refused, "A2"));
-        assert_eq!(title, "PRX-SD 拦截了一个程序");
+        assert_eq!(title, "Sylvode SD 拦截了一个程序");
         assert!(
             body.iter()
                 .any(|l| l.ends_with("sudo sd trust allow /home/a/Downloads/tool"))

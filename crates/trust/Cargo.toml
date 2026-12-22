@@ -1,6 +1,6 @@
 [package]
 name = "prx-sd-trust"
-description = "PRX-SD trust index and provenance store: object keys, trust classes, object sets and the B0 decision function"
+description = "Sylvode SD trust index and provenance store: object keys, trust classes, object sets and the B0 decision function"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

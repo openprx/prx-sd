@@ -2,7 +2,7 @@
 
 # Справочник по CLI
 
-PRX-SD предоставляет инструмент командной строки `sd` для обнаружения угроз и защиты системы.
+Sylvode SD предоставляет инструмент командной строки `sd` для обнаружения угроз и защиты системы.
 
 ## Глобальные параметры
 
@@ -419,7 +419,7 @@ sd self-update --check-only
 
 ```bash
 # Установка
-curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sylvode/sd/main/install.sh | bash
 
 # Импорт дополнительных сигнатур
 sd import my-custom-hashes.txt

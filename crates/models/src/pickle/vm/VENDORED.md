@@ -21,7 +21,7 @@ picklescan list (commit `5e7ab22`).
 
 ## Local changes
 
-- Rewritten for the PRX-SD crate rules: no `unwrap`, `expect`, panics or
+- Rewritten for the Sylvode SD crate rules: no `unwrap`, `expect`, panics or
   indexing, safe Rust only, checked arithmetic; every cap is charged to the
   crate's `Budget` (opcodes, stack depth, memo entries, nested depth and bytes,
   memory in 1 MiB reservations, deadline every 4096 opcodes).
@@ -53,10 +53,10 @@ picklescan list (commit `5e7ab22`).
 ## Not ported
 
 - `pybridge.rs` (Python bindings), `report.rs` and `options.rs` (upstream
-  report and option types; PRX-SD uses `ModelFinding`, `Analysis` and
+  report and option types; Sylvode SD uses `ModelFinding`, `Analysis` and
   `Budget`), `lib.rs`.
 - `strings.rs`, `strings_policy.rs` and `nested_surface.rs`: free-text scanning
   of string literals for shell commands and code, and the regex-based nested
-  surface probe. PRX-SD probes only the start of a literal for a nested pickle.
+  surface probe. Sylvode SD probes only the start of a literal for a nested pickle.
 - Callback and future modelling (`concurrent.futures`, `atexit` and similar
   are matched by the denylist instead).

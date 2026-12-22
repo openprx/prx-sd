@@ -1,4 +1,4 @@
-//! Terminal user interface of the PRX-SD antivirus engine (`sd tui`).
+//! Terminal user interface of the Sylvode SD antivirus engine (`sd tui`).
 //!
 //! [`run`] takes over the terminal, runs the event loop on tokio and always
 //! restores the terminal: on return, on error, on panic and on `SIGTERM`,

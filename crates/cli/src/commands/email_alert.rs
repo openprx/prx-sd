@@ -105,7 +105,7 @@ fn build_html_body(alert: &ThreatAlert) -> String {
 <body style="font-family: Arial, sans-serif; margin: 0; padding: 20px; background: #f5f5f5;">
 <div style="max-width: 600px; margin: 0 auto; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1);">
   <div style="background: #dc3545; color: white; padding: 16px 24px;">
-    <h2 style="margin: 0;">PRX-SD Threat Alert</h2>
+    <h2 style="margin: 0;">Sylvode SD Threat Alert</h2>
   </div>
   <div style="padding: 24px;">
     <table style="width: 100%; border-collapse: collapse;">
@@ -119,7 +119,7 @@ fn build_html_body(alert: &ThreatAlert) -> String {
     </table>
   </div>
   <div style="padding: 12px 24px; background: #f8f9fa; font-size: 12px; color: #6c757d;">
-    Sent by PRX-SD Antivirus Engine
+    Sent by Sylvode SD Antivirus Engine
   </div>
 </div>
 </body>
@@ -144,7 +144,7 @@ pub async fn send_threat_alert(config: &EmailConfig, alert: &ThreatAlert) -> Res
         .map_err(|e| anyhow::anyhow!("invalid from address '{}': {}", config.from, e))?;
 
     let html_body = build_html_body(alert);
-    let subject = format!("[PRX-SD ALERT] {} — {}", alert.threat_level, alert.threat_name);
+    let subject = format!("[Sylvode SD ALERT] {} — {}", alert.threat_level, alert.threat_name);
 
     let creds = Credentials::new(config.username.clone(), config.password.clone());
 

@@ -1,6 +1,6 @@
 ## Refused
 
-notices-refused-title = PRX-SD 拦截了一个程序
+notices-refused-title = Sylvode SD 拦截了一个程序
 notices-refused-secrets = { $program } 试图读取您的密码、密钥或其他机密信息。
 notices-refused-backups = { $program } 试图更改您的备份或磁盘。
 notices-refused-startup = { $program } 试图让自己开机自动运行。
@@ -22,7 +22,7 @@ notices-allow-failed = 未允许 { $program }。
 
 ## Stopped
 
-notices-stopped-title = PRX-SD 停止了一个程序
+notices-stopped-title = Sylvode SD 停止了一个程序
 notices-stopped-destroying = { $program } 已被停止：它正在破坏文件。
 notices-stopped-persistence = { $program } 已被停止：它试图把自己设为开机自动运行。
 notices-stopped-takeover = { $program } 已被停止：它试图控制另一个程序。
@@ -31,18 +31,18 @@ notices-stopped-undo = 正在自动恢复它所做的更改。如果仍有缺失
 
 ## Reverted and restored
 
-notices-reverted-title = PRX-SD 撤销了一项更改
+notices-reverted-title = Sylvode SD 撤销了一项更改
 notices-reverted-body = { $program } 更改了 { $path }；之前的版本已恢复。
-notices-restored-title = PRX-SD 恢复了您的文件
+notices-restored-title = Sylvode SD 恢复了您的文件
 notices-restored-body = { $program } 更改的 { $count } 个文件已恢复。
 
 ## Protection on
 
-notices-active-title = PRX-SD 正在保护这台电脑
+notices-active-title = Sylvode SD 正在保护这台电脑
 notices-active-body = 默认防护已开启：您下载的程序在受限状态下运行，不能读取您的密码，也不能让自己开机自动运行；它们对您文件的更改可以撤销。
 
 ## Other
 
-notices-more-title = PRX-SD
+notices-more-title = Sylvode SD
 notices-more-body = 另有 { $count } 条保护通知：sd agent --list
 notices-unknown-program = 某个程序

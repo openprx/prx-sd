@@ -37,13 +37,12 @@ use crate::settings::validate_url_field;
 /// GitHub API endpoint for the latest commit on `main` of the public
 /// signature repository.
 #[cfg(unix)]
-const GITHUB_COMMITS_API_URL: &str =
-    "https://api.github.com/repos/openprx/prx-sd-signatures/commits?per_page=1&sha=main";
+const GITHUB_COMMITS_API_URL: &str = "https://api.github.com/repos/sylvode/sd-signatures/commits?per_page=1&sha=main";
 
 /// Start of the tarball URL of one commit of the public signature
 /// repository (`<prefix><commit>.tar.gz`).
 #[cfg(unix)]
-const GITHUB_TARBALL_URL_PREFIX: &str = "https://github.com/openprx/prx-sd-signatures/archive/";
+const GITHUB_TARBALL_URL_PREFIX: &str = "https://github.com/sylvode/sd-signatures/archive/";
 
 const MIB: u64 = 1024 * 1024;
 
@@ -125,7 +124,7 @@ pub enum UpdateOutcome {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SignatureSource {
-    /// The public `openprx/prx-sd-signatures` repository on GitHub.
+    /// The public `sylvode/sd-signatures` repository on GitHub.
     #[default]
     #[serde(rename = "github_default")]
     GitHubDefault,
@@ -714,7 +713,7 @@ mod tests {
         let commit = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(
             endpoints.tarball_of(commit),
-            format!("https://github.com/openprx/prx-sd-signatures/archive/{commit}.tar.gz")
+            format!("https://github.com/sylvode/sd-signatures/archive/{commit}.tar.gz")
         );
         let custom = Endpoints::of(&SignatureSource::Custom {
             commits_api_url: "http://127.0.0.1:9/c".to_string(),

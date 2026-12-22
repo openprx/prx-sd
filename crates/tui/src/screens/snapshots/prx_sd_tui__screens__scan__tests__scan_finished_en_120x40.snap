@@ -2,7 +2,7 @@
 source: crates/tui/src/screens/scan.rs
 expression: "render_text(&finished_app(locale, false), w, h)"
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
+ Sylvode SD 9.9.9  /home/user/.prx-sd                                                       USER   Service: not running 
                ┌ Scan ─────────────────────────────────────────────────────────────────────────────────────────────────┐
  1 Status      │                                                                                                       │
 ▶2 Scan        │ Target: /srv/data                                                                                     │

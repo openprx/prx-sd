@@ -2,7 +2,7 @@
 source: crates/tui/src/screens/settings.rs
 expression: "render_text(&save, 60, 16)"
 ---
- PRX-SD 9.9.9  /home/u…/.prx-sd  USER   Service: not running
+ Sylvode SD 9.9.9  /ho…/.prx-sd  USER   Service: not running
   1 Status  2…  3…  4…  5 Sigs.  6 Net. ▶7 Config  8 Logs   
 ┌ Settings ────────────────────────────────────────────────┐
 │  ┌ Save these changes? ───────────────────────────────┐  │

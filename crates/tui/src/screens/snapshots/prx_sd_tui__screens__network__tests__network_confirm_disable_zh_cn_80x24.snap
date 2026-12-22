@@ -1,9 +1,8 @@
 ---
 source: crates/tui/src/screens/network.rs
-assertion_line: 2468
 expression: "render_text(&app, 80, 24)"
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd                       普通用户   服务：未运行 
+ Sylvode SD 9.9.9  /home/user/.prx-sd                   普通用户   服务：未运行 
   1 状态  2 扫描  3 隔离区  4 防护  5 特征库 ▶6 网络  7 设置  8 日志            
 ┌ 网络 ────────────────────────────────────────────────────────────────────────┐
 │                                                                              │
@@ -15,7 +14,7 @@ expression: "render_text(&app, 80, 24)"
 │       │                                                              │       │
 │ 域名检│ hosts 文件：/etc/hosts                                       │       │
 │   域名│                                                              │       │
-│       │ PRX-SD 写入 hosts 文件的行会被移除，其他行保持不变。         │       │
+│       │ Sylvode SD 写入 hosts 文件的行会被移除，其他行保持不变。     │       │
 │ 过滤列│                                                              │       │
 │   Easy│                     ▶[ 取消 ]   [ 关闭 ]                     │已下载 │
 │   Trac│                                                              │已下载 │

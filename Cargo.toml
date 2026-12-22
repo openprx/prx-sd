@@ -36,7 +36,7 @@ version = "0.2.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Open-source antivirus engine with hash, YARA, and heuristic detection"
-repository = "https://github.com/openprx/prx-sd"
+repository = "https://github.com/sylvode/sd"
 rust-version = "1.98"
 
 [workspace.dependencies]

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# PRX-SD Installer
-# Usage: curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | sudo bash
+# Sylvode SD Installer
+# Usage: curl -fsSL https://raw.githubusercontent.com/sylvode/sd/main/install.sh | sudo bash
 #        or: ./install.sh [--prefix /usr/local] [--no-protection] [--uninstall]
 #
 # A system install (as root, or with sudo) on Linux turns default protection
@@ -67,7 +67,7 @@ while [ $# -gt 0 ]; do
             UNINSTALL=1; shift ;;
         -h|--help)
             cat <<'USAGE'
-PRX-SD Installer
+Sylvode SD Installer
 
 Usage:
   install.sh [OPTIONS]
@@ -77,7 +77,7 @@ Options:
   --data-dir DIR     Your own data directory for sd (default: ~/.prx-sd)
   --version VER      Version to install (default: latest)
   --no-protection    Install the protection service but do not turn it on
-  --uninstall        Remove PRX-SD and all associated files
+  --uninstall        Remove Sylvode SD and all associated files
   -h, --help         Show this help
 USAGE
             exit 0 ;;
@@ -94,13 +94,13 @@ detect_platform() {
     case "$(uname -s)" in
         Linux*)  os="linux" ;;
         Darwin*) os="macos" ;;
-        *)       die "Unsupported OS: $(uname -s). PRX-SD supports Linux and macOS." ;;
+        *)       die "Unsupported OS: $(uname -s). Sylvode SD supports Linux and macOS." ;;
     esac
 
     case "$(uname -m)" in
         x86_64|amd64)    arch="x86_64" ;;
         aarch64|arm64)   arch="aarch64" ;;
-        *)               die "Unsupported architecture: $(uname -m). PRX-SD supports x86_64 and aarch64." ;;
+        *)               die "Unsupported architecture: $(uname -m). Sylvode SD supports x86_64 and aarch64." ;;
     esac
 
     echo "${os}" "${arch}"
@@ -151,7 +151,7 @@ fi
 # --- Uninstall ---------------------------------------------------------------
 
 do_uninstall() {
-    info "Uninstalling PRX-SD..."
+    info "Uninstalling Sylvode SD..."
 
     # Remove binary
     if [ -f "${BIN_DIR}/sd" ]; then
@@ -237,7 +237,7 @@ do_uninstall() {
         fi
     fi
 
-    success "PRX-SD has been uninstalled."
+    success "Sylvode SD has been uninstalled."
     exit 0
 }
 
@@ -247,7 +247,7 @@ fi
 
 # --- Download / locate binary ------------------------------------------------
 
-GITHUB_REPO="openprx/prx-sd"
+GITHUB_REPO="sylvode/sd"
 DOWNLOAD_BASE="https://github.com/${GITHUB_REPO}/releases"
 
 resolve_artifact_name() {
@@ -304,7 +304,7 @@ download_binary() {
         url="${DOWNLOAD_BASE}/download/${VERSION}/${ARTIFACT_NAME}"
     fi
 
-    info "Downloading PRX-SD (${VERSION}) for ${OS}/${ARCH}..."
+    info "Downloading Sylvode SD (${VERSION}) for ${OS}/${ARCH}..."
     info "  URL: ${url}"
     fetch "$url" "$BINARY_PATH" progress \
         || die "Download failed. Check that the version and platform are correct."
@@ -378,7 +378,7 @@ install_systemd_service() {
     if [ "$(id -u)" != "0" ] && [ "$MAYBE_SUDO" != "sudo" ]; then
         warn "Default protection needs a system install (root). Installed the scanner only."
         echo "  To turn protection on, re-run as root:"
-        echo "    curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | sudo bash"
+        echo "    curl -fsSL https://raw.githubusercontent.com/sylvode/sd/main/install.sh | sudo bash"
         PROTECTION_STATE="not installed (user install)"
         return
     fi
@@ -401,8 +401,8 @@ install_systemd_service() {
 
     $MAYBE_SUDO tee "$service_file" > /dev/null <<EOF
 [Unit]
-Description=PRX-SD real-time and default protection
-Documentation=https://github.com/openprx/prx-sd
+Description=Sylvode SD real-time and default protection
+Documentation=https://github.com/sylvode/sd
 After=local-fs.target
 # Restart on any exit without a start limit: a failed monitoring source must
 # not leave the host unprotected.
@@ -459,7 +459,7 @@ EOF
     # The DNS proxy socket of default protection (B0 design 4.4).
     $MAYBE_SUDO tee /etc/systemd/system/prx-sd-dns.socket > /dev/null <<'EOF'
 [Unit]
-Description=PRX-SD DNS proxy socket for governed programs
+Description=Sylvode SD DNS proxy socket for governed programs
 Documentation=https://github.com/prx-sd/prx-sd
 # B0 design 4.4 and 4.5: the kernel rewrites the DNS traffic of governed
 # (untrusted) programs to this address, which is distinct from the
@@ -488,12 +488,12 @@ EOF
 <!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
-  <vendor>PRX-SD</vendor>
+  <vendor>Sylvode SD</vendor>
   <vendor_url>https://sylvode.org</vendor_url>
   <icon_name>security-high</icon_name>
   <action id="org.sylvode.prx-sd.trust">
-    <description>Change what PRX-SD default protection allows</description>
-    <message>An administrator's password is required to let a program past PRX-SD default protection.</message>
+    <description>Change what Sylvode SD default protection allows</description>
+    <message>An administrator's password is required to let a program past Sylvode SD default protection.</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
@@ -514,7 +514,7 @@ EOF
         $MAYBE_SUDO tee /etc/xdg/autostart/prx-sd-agent.desktop >/dev/null <<EOF
 [Desktop Entry]
 Type=Application
-Name=PRX-SD protection notices
+Name=Sylvode SD protection notices
 Comment=Tells you what default protection blocked, stopped or put back
 Exec=${BIN_DIR}/sd agent
 Icon=security-high
@@ -530,7 +530,7 @@ EOF
             if [ -d "$lo/share/registry" ]; then
                 $MAYBE_SUDO tee "$lo/share/registry/prx-sd.xcd" >/dev/null <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- PRX-SD default protection: LibreOffice macro security (very high, no trusted locations, finalized). -->
+<!-- Sylvode SD default protection: LibreOffice macro security (very high, no trusted locations, finalized). -->
 <oor:data xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:oor="http://openoffice.org/2001/registry">
   <dependency file="main"/>
   <oor:component-data oor:name="Common" oor:package="org.openoffice.Office">
@@ -708,7 +708,7 @@ install_completions
 # --- Summary -----------------------------------------------------------------
 
 echo ""
-printf "${GREEN}${BOLD}PRX-SD installed successfully!${RESET}\n"
+printf "${GREEN}${BOLD}Sylvode SD installed successfully!${RESET}\n"
 echo ""
 echo "  Binary:    ${BIN_DIR}/sd"
 echo "  Data dir:  ${DATA_DIR}"

@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Default community API server URL.
-const DEFAULT_COMMUNITY_URL: &str = "https://community.openprx.dev";
+const DEFAULT_COMMUNITY_URL: &str = "https://community.sylvode.org";
 
 /// Configuration for community threat intelligence sharing.
 #[derive(Debug, Clone, Serialize, Deserialize)]

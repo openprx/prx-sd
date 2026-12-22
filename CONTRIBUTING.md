@@ -1,6 +1,6 @@
-# Contributing to PRX-SD
+# Contributing to Sylvode SD
 
-Thank you for your interest in contributing to PRX-SD! This document provides guidelines for contributing to the project.
+Thank you for your interest in contributing to Sylvode SD! This document provides guidelines for contributing to the project.
 
 ## Getting Started
 
@@ -14,7 +14,7 @@ See [Building](docs/BUILDING.md) for development environment setup.
 
 ## Code Standards
 
-PRX-SD follows strict Rust coding standards:
+Sylvode SD follows strict Rust coding standards:
 
 ### Zero Tolerance Rules
 
@@ -48,7 +48,7 @@ cargo test
 
 ### Test environment
 
-Most tests create data directories in the temporary directory (`TMPDIR`, else `/tmp`), and PRX-SD trusts a data directory only when another user cannot change it: not on a `nosuid`, FUSE or ownership-ignoring mount, and no directory above it writable by others unless it is sticky (`/tmp` is fine). On a host whose temporary directory fails that rule, hundreds of tests fail with `DataDirUntrusted`. Check first:
+Most tests create data directories in the temporary directory (`TMPDIR`, else `/tmp`), and Sylvode SD trusts a data directory only when another user cannot change it: not on a `nosuid`, FUSE or ownership-ignoring mount, and no directory above it writable by others unless it is sticky (`/tmp` is fine). On a host whose temporary directory fails that rule, hundreds of tests fail with `DataDirUntrusted`. Check first:
 
 ```bash
 cargo test -p prx-sd-core --lib test_environment_temporary_directory_is_trusted
@@ -72,14 +72,14 @@ For larger features, please open an issue first to discuss the approach. This he
 
 ### Signature Contributions
 
-To contribute detection signatures, submit them to the [prx-sd-signatures](https://github.com/openprx/prx-sd-signatures) repository:
+To contribute detection signatures, submit them to the [sd-signatures](https://github.com/sylvode/sd-signatures) repository:
 - YARA rules go in `yara/builtin/`
 - Hash blocklists go in `hashes/sha256/`
 
 ### Bug Reports
 
 When filing a bug report, include:
-- PRX-SD version (`sd info`)
+- Sylvode SD version (`sd info`)
 - Operating system and version
 - Steps to reproduce
 - Expected vs actual behavior

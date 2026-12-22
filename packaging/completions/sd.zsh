@@ -1,6 +1,6 @@
 #compdef sd
 
-# Zsh completion for PRX-SD (sd)
+# Zsh completion for Sylvode SD (sd)
 # Place in /usr/local/share/zsh/site-functions/_sd or ~/.zsh/completions/_sd
 
 _sd() {

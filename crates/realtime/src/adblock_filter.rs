@@ -590,7 +590,7 @@ fn download_list(url: &str) -> Result<String> {
 
     let resp = client
         .get(parsed)
-        .header("User-Agent", "PRX-SD/0.1 adblock-sync")
+        .header("User-Agent", "Sylvode-SD/0.2 adblock-sync")
         .send()
         .with_context(|| format!("failed to download {url}"))?;
 

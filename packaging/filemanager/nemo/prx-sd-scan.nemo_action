@@ -1,5 +1,5 @@
 [Nemo Action]
-Name=Scan with PRX-SD
+Name=Scan with Sylvode SD
 Comment=Scan selected files for malware
 Exec=sd scan %F
 Icon-Name=security-high

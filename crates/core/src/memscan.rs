@@ -72,7 +72,7 @@ pub struct MemScanResult {
 
 /// The detail of a process that runs the scanner's own executable (P008
 /// batch 2 design 4.8); its severity is not changed.
-pub const SAME_EXECUTABLE_DETAIL: &str = "process runs the PRX-SD executable; loaded rule text in memory can match";
+pub const SAME_EXECUTABLE_DETAIL: &str = "process runs the Sylvode SD executable; loaded rule text in memory can match";
 
 /// The scan of every process ([`scan_all_processes`]).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

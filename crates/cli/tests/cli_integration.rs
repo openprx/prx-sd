@@ -503,7 +503,7 @@ fn scan_with_report_generates_html() {
     assert!(report_path.exists(), "HTML report file must exist");
     let html = fs::read_to_string(&report_path).unwrap();
     assert!(html.contains("<!DOCTYPE html>"), "report must be HTML");
-    assert!(html.contains("PRX-SD Scan Report"), "report must have title");
+    assert!(html.contains("Sylvode SD Scan Report"), "report must have title");
     assert!(html.contains("Total Files"), "report must show summary stats");
 }
 

@@ -2,7 +2,7 @@
 
 # Arquitectura
 
-PRX-SD esta estructurado como un workspace de Cargo con crates modulares, cada uno responsable de un dominio especifico.
+Sylvode SD esta estructurado como un workspace de Cargo con crates modulares, cada uno responsable de un dominio especifico.
 
 ## Estructura del Workspace
 
@@ -179,7 +179,7 @@ Conjunto minimo de firmas compilado en el binario `sd` mediante `include_str!`:
 - Reglas YARA principales (ransomware, trojan, backdoor, etc.)
 - Hashes de malware conocido (WannaCry, Emotet, NotPetya)
 
-### Firmas Externas ([prx-sd-signatures](https://github.com/openprx/prx-sd-signatures))
+### Firmas Externas ([sd-signatures](https://github.com/sylvode/sd-signatures))
 
 Inteligencia de amenazas completa y actualizada frecuentemente:
 - Mas de 38,800 reglas YARA de 9 fuentes
@@ -194,7 +194,7 @@ Inteligencia de amenazas completa y actualizada frecuentemente:
 
 ## Sistema de Plugins
 
-PRX-SD soporta plugins WebAssembly mediante Wasmtime:
+Sylvode SD soporta plugins WebAssembly mediante Wasmtime:
 
 - Los plugins son archivos `.wasm` con un manifiesto (`plugin.json`)
 - Soporte WASI para acceso al sistema de archivos y al entorno

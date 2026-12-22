@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  PRX-SD default protection (B0-L6, design 3.9): LibreOffice macro security.
+  Sylvode SD default protection (B0-L6, design 3.9): LibreOffice macro security.
 
   A share-layer configuration file, installed into
   <libreoffice>/share/registry/ (Debian: /usr/lib/libreoffice, Fedora and

@@ -19,7 +19,7 @@ use crate::grammar::{Semver, is_tag};
 use crate::{SetKind, UpdateError};
 
 /// The default source.
-pub const GITHUB_BASE: &str = "https://github.com/openprx/prx-sd-signatures";
+pub const GITHUB_BASE: &str = "https://github.com/sylvode/sd-signatures";
 
 const MAX_REDIRECTS: usize = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -31,7 +31,7 @@ const MIN_RATE: u64 = 64 * 1024;
 /// Where sets come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateSource {
-    /// GitHub Releases of `openprx/prx-sd-signatures` (4.1).
+    /// GitHub Releases of `sylvode/sd-signatures` (4.1).
     GitHub,
     /// A mirror base URL (4.2). `https`, or `http` when the host is a
     /// loopback address or `allow_plain_http` is set by the operator.
@@ -539,7 +539,7 @@ mod tests {
     fn github_tag_is_taken_only_from_the_exact_tagged_url() {
         let l = Layout::new(&UpdateSource::GitHub).unwrap();
         let ok = Url::parse(
-            "https://github.com/openprx/prx-sd-signatures/releases/download/r20261208120312/signatures.manifest.json",
+            "https://github.com/sylvode/sd-signatures/releases/download/r20261208120312/signatures.manifest.json",
         )
         .unwrap();
         assert_eq!(
@@ -548,9 +548,9 @@ mod tests {
         );
         for bad in [
             "https://github.com/other/repo/releases/download/r20261208120312/signatures.manifest.json",
-            "https://github.com/openprx/prx-sd-signatures/releases/download/v1/signatures.manifest.json",
-            "https://github.com/openprx/prx-sd-signatures/releases/download/r20261208120312/models.manifest.json",
-            "https://github.com/openprx/prx-sd-signatures/releases/download/r20261208120312/signatures.manifest.json?x=1",
+            "https://github.com/sylvode/sd-signatures/releases/download/v1/signatures.manifest.json",
+            "https://github.com/sylvode/sd-signatures/releases/download/r20261208120312/models.manifest.json",
+            "https://github.com/sylvode/sd-signatures/releases/download/r20261208120312/signatures.manifest.json?x=1",
         ] {
             assert_eq!(
                 l.tag_of_redirect(SetKind::Signatures, &Url::parse(bad).unwrap()),

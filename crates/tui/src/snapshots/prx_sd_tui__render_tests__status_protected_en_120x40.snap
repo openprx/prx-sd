@@ -2,7 +2,7 @@
 source: crates/tui/src/render_tests.rs
 expression: "text(&draw(app, *w, *h))"
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd                                                   USER   Service: blocking (PID 4242) 
+ Sylvode SD 9.9.9  /home/user/.prx-sd                                               USER   Service: blocking (PID 4242) 
                ┌ Status ───────────────────────────────────────────────────────────────────────────────────────────────┐
 ▶1 Status      │                                                                                                       │
  2 Scan        │ PROTECTED                                                                                             │

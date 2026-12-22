@@ -486,7 +486,7 @@ impl Run<'_> {
         let Some(ty) = self.types.get(t.ggml_type) else {
             if ex.unknown_type.is_none() {
                 ex.unknown_type = Some(t.ggml_type);
-                let detail = format!("ggml type {}; update PRX-SD signatures", t.ggml_type);
+                let detail = format!("ggml type {}; update Sylvode SD signatures", t.ggml_type);
                 if self.incomplete.is_none() {
                     self.incomplete = Some(Limit::unsupported(&detail));
                 }

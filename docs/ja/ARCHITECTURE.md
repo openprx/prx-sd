@@ -2,7 +2,7 @@
 
 # アーキテクチャ
 
-PRX-SD はモジュール式のクレートで構成された Cargo ワークスペースであり、各クレートが特定のドメインを担当します。
+Sylvode SD はモジュール式のクレートで構成された Cargo ワークスペースであり、各クレートが特定のドメインを担当します。
 
 ## ワークスペースレイアウト
 
@@ -179,7 +179,7 @@ cli
 - コア YARA ルール（ランサムウェア、トロイの木馬、バックドアなど）
 - 既知のマルウェアハッシュ（WannaCry, Emotet, NotPetya）
 
-### 外部シグネチャ ([prx-sd-signatures](https://github.com/openprx/prx-sd-signatures))
+### 外部シグネチャ ([sd-signatures](https://github.com/sylvode/sd-signatures))
 
 包括的かつ頻繁に更新される脅威インテリジェンス:
 - 9 つのソースから収集した 38,800 以上の YARA ルール
@@ -194,7 +194,7 @@ cli
 
 ## プラグインシステム
 
-PRX-SD は Wasmtime を通じて WebAssembly プラグインをサポートします:
+Sylvode SD は Wasmtime を通じて WebAssembly プラグインをサポートします:
 
 - プラグインはマニフェスト（`plugin.json`）付きの `.wasm` ファイル
 - ファイルシステムおよび環境アクセスのための WASI サポート

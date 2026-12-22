@@ -111,4 +111,4 @@ disallowed-types = [
     { path = "crossterm::terminal::SetTitle", reason = "an untrusted title would reach the terminal inside an OSC sequence" },
 ]
 
-doc-valid-idents = ["LLM", "AI", "API", "PRX", "OpenPRX", "SDK", "UUID", "URL", "WASM", "MCP", "WAF", "YARA", "LMDB", "PE", "ELF", "MachO", "EICAR", ".."]
+doc-valid-idents = ["LLM", "AI", "API", "PRX", "Sylvode", "SDK", "UUID", "URL", "WASM", "MCP", "WAF", "YARA", "LMDB", "PE", "ELF", "MachO", "EICAR", ".."]

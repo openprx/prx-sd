@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# PRX-SD 全面交叉测试套件
+# Sylvode SD 全面交叉测试套件
 # 覆盖: 多发行版 / 真实样本 / 大规模误报 / 并发压力 / 实时监控 / CVD导入 / 签名更新
 #
 set -euo pipefail
@@ -31,7 +31,7 @@ check() {
 
 echo ""
 echo "╔══════════════════════════════════════════════════════════════╗"
-echo "║           PRX-SD 全面交叉测试套件                           ║"
+echo "║           Sylvode SD 全面交叉测试套件                           ║"
 echo "║           $(date '+%Y-%m-%d %H:%M:%S')                               ║"
 echo "╚══════════════════════════════════════════════════════════════╝"
 echo ""
@@ -201,7 +201,7 @@ PRX_RESULT=$("$SD" --data-dir "$DATA" --log-level error scan "$SAMPLES" --recurs
 PRX_MAL=$(echo "$PRX_RESULT" | python3 -c "import json,sys; print(sum(1 for r in json.load(sys.stdin) if r['threat_level']=='Malicious'))" 2>/dev/null || echo 0)
 PRX_SUS=$(echo "$PRX_RESULT" | python3 -c "import json,sys; print(sum(1 for r in json.load(sys.stdin) if r['threat_level']=='Suspicious'))" 2>/dev/null || echo 0)
 
-check 0 "PRX-SD: ${PRX_MAL} malicious + ${PRX_SUS} suspicious | ClamAV: ${CLAM_FOUND} found"
+check 0 "Sylvode SD: ${PRX_MAL} malicious + ${PRX_SUS} suspicious | ClamAV: ${CLAM_FOUND} found"
 
 # ═══════════════════════════════════════════════════════════════
 # TEST 8: CLI 命令全覆盖

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# PRX-SD Cross-Platform & Cross-Architecture Test Suite
+# Sylvode SD Cross-Platform & Cross-Architecture Test Suite
 #
 # Creates podman containers for:
 # 1. Debian x86_64 (native)
@@ -104,12 +104,12 @@ TOTAL_SAMPLES=$(ls -1 "$SAMPLES_DIR" | wc -l)
 ok "Prepared $TOTAL_SAMPLES test samples"
 
 # ═══════════════════════════════════════════════════════════════
-# 2. 本机 PRX-SD 测试
+# 2. 本机 Sylvode SD 测试
 # ═══════════════════════════════════════════════════════════════
 
-log "Running PRX-SD native scan..."
+log "Running Sylvode SD native scan..."
 "$SD_BIN" --data-dir "$TEST_DIR/sd-data" --log-level error scan "$SAMPLES_DIR" --recursive --json > "$RESULTS_DIR/prx-sd-native.json" 2>/dev/null || true
-ok "PRX-SD native scan complete"
+ok "Sylvode SD native scan complete"
 
 # Parse results
 python3 << 'PYEOF'
@@ -201,10 +201,10 @@ ok "Container scan complete"
 
 echo ""
 echo "╔══════════════════════════════════════════════════════════╗"
-echo "║           PRX-SD Cross-Test Results Summary              ║"
+echo "║           Sylvode SD Cross-Test Results Summary              ║"
 echo "╠══════════════════════════════════════════════════════════╣"
 
-# Parse PRX-SD results
+# Parse Sylvode SD results
 PRX_MALICIOUS=$(python3 -c "
 import json
 with open('$RESULTS_DIR/prx-sd-native.json') as f:
@@ -219,7 +219,7 @@ with open('$RESULTS_DIR/prx-sd-native.json') as f:
 print(sum(1 for r in data if r.get('threat_level') == 'Suspicious'))
 " 2>/dev/null || echo "?")
 
-echo "║ PRX-SD Native:  Malicious=$PRX_MALICIOUS Suspicious=$PRX_SUSPICIOUS     ║"
+echo "║ Sylvode SD Native:  Malicious=$PRX_MALICIOUS Suspicious=$PRX_SUSPICIOUS     ║"
 echo "║ ClamAV Baseline: Detections=$CLAMAV_DETECTIONS                      ║"
 echo "╚══════════════════════════════════════════════════════════╝"
 

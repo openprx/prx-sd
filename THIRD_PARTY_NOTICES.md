@@ -1,13 +1,13 @@
 # Third-party notices
 
 This file records every third-party project whose code, lists, behaviour or
-ideas PRX-SD uses in its AI model file engine (`crates/models`). Each section
+ideas Sylvode SD uses in its AI model file engine (`crates/models`). Each section
 names the upstream, the commit it was taken from, its licence and copyright
 line, what was taken, and the files in this repository that carry it.
 
 Kinds of use:
 
-- **code ported**: source translated or adapted into PRX-SD. Every such file
+- **code ported**: source translated or adapted into Sylvode SD. Every such file
   starts with a header of the form
   `// Adapted from <upstream> <path> at <commit> (<licence>). See THIRD_PARTY_NOTICES.md.`
   and is listed under "Files" below; the licence text is reproduced here.
@@ -77,7 +77,7 @@ SOFTWARE.
 - Licence: MIT
 - Copyright: Copyright (c) 2022 Matthieu Maitre
 - Taken: list (names of dangerous globals). No code. picklescan's own
-  `NOTICE.txt` concerns CPython code it bundles; PRX-SD takes none of it.
+  `NOTICE.txt` concerns CPython code it bundles; Sylvode SD takes none of it.
 - Files: `crates/models/catalogue/pickle-deny.toml` (names of dangerous
   globals, merged with the ModelAudit lists).
 
@@ -149,7 +149,7 @@ SOFTWARE.
 ## Credits without code
 
 These projects informed the design. Nothing of their code or lists is copied
-into PRX-SD, so no file carries their licence.
+into Sylvode SD, so no file carries their licence.
 
 - **safetensors** (<https://github.com/huggingface/safetensors>, Apache-2.0):
   behaviour of the reference reader, matched

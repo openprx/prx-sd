@@ -2,13 +2,13 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in PRX-SD, please report it responsibly.
+If you discover a security vulnerability in Sylvode SD, please report it responsibly.
 
 **Do NOT open a public GitHub issue for security vulnerabilities.**
 
 Instead, please email: **soc@sylvode.org**
 
-You may also use GitHub private vulnerability reporting: open the repository's Security tab and choose "Report a vulnerability", or go to <https://github.com/openprx/prx-sd/security/advisories/new>.
+You may also use GitHub private vulnerability reporting: open the repository's Security tab and choose "Report a vulnerability", or go to <https://github.com/sylvode/sd/security/advisories/new>.
 
 Include:
 - Description of the vulnerability
@@ -42,7 +42,7 @@ The following are in scope for security reports:
 
 ## Security Design
 
-PRX-SD is designed with security in mind:
+Sylvode SD is designed with security in mind:
 
 - **Quarantine:** AES-256-GCM authenticated encryption
 - **Updates:** Ed25519 signature verification applies only to the self-hosted update-server path (`update_server_url`). The default `sd update` path downloads the signatures repository tarball over TLS without a signature check; signed packages are planned.

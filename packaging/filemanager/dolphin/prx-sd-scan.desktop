@@ -5,6 +5,6 @@ MimeType=all/allfiles;inode/directory;
 Actions=scan;
 
 [Desktop Action scan]
-Name=Scan with PRX-SD
+Name=Scan with Sylvode SD
 Icon=security-high
 Exec=sd scan %F

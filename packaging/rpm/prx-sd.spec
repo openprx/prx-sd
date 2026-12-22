@@ -5,15 +5,15 @@ Version:        %{version_tag}
 Release:        1%{?dist}
 Summary:        Open-source Rust antivirus engine with YARA-X and real-time protection
 License:        MIT OR Apache-2.0
-URL:            https://github.com/openprx/prx-sd
+URL:            https://github.com/sylvode/sd
 Vendor:         Sylvode LLC
 Packager:       Sylvode LLC <info@sylvode.org>
-Source0:        https://github.com/openprx/prx-sd/releases/download/v%{version}/sd-linux-%{_target_cpu}
-Source1:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/libreoffice/prx-sd.xcd
-Source2:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/desktop/prx-sd-agent.desktop
-Source3:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/systemd/prx-sd.service
-Source4:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/systemd/prx-sd-dns.socket
-Source5:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/polkit/org.sylvode.prx-sd.policy
+Source0:        https://github.com/sylvode/sd/releases/download/v%{version}/sd-linux-%{_target_cpu}
+Source1:        https://raw.githubusercontent.com/sylvode/sd/v%{version}/packaging/libreoffice/prx-sd.xcd
+Source2:        https://raw.githubusercontent.com/sylvode/sd/v%{version}/packaging/desktop/prx-sd-agent.desktop
+Source3:        https://raw.githubusercontent.com/sylvode/sd/v%{version}/packaging/systemd/prx-sd.service
+Source4:        https://raw.githubusercontent.com/sylvode/sd/v%{version}/packaging/systemd/prx-sd-dns.socket
+Source5:        https://raw.githubusercontent.com/sylvode/sd/v%{version}/packaging/polkit/org.sylvode.prx-sd.policy
 
 # Pre-built binary — no build requirements
 AutoReqProv:    no
@@ -23,7 +23,7 @@ Requires:       elfutils-libelf, zlib
 Recommends:     libnotify, polkit
 
 %description
-PRX-SD is a fast, modular antivirus engine written in Rust. Features include
+Sylvode SD is a fast, modular antivirus engine written in Rust. Features include
 hash-based signature matching (LMDB), YARA-X rule scanning, heuristic analysis
 for PE/ELF/MachO binaries, real-time file system monitoring, AES-256-GCM
 encrypted quarantine, and automatic threat remediation.
@@ -54,12 +54,12 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     if [ ! -e /etc/prx-sd/.default-protection-enabled ] && systemctl enable prx-sd-dns.socket prx-sd.service >/dev/null 2>&1; then
         : > /etc/prx-sd/.default-protection-enabled
         systemctl --no-block restart prx-sd.service || true
-        echo "PRX-SD protection is on. Turn it off with: sudo systemctl disable --now prx-sd"
+        echo "Sylvode SD protection is on. Turn it off with: sudo systemctl disable --now prx-sd"
     elif [ "$1" -ge 2 ]; then
         systemctl --no-block try-restart prx-sd.service || true
     fi
 fi
-echo "PRX-SD installed. Run: sd scan /path/to/check"
+echo "Sylvode SD installed. Run: sd scan /path/to/check"
 
 %preun
 # Only on removal: an upgrade leaves the service running.

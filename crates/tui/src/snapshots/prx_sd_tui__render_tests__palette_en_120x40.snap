@@ -1,9 +1,8 @@
 ---
 source: crates/tui/src/render_tests.rs
-assertion_line: 1095
 expression: "text(&draw(app, *w, *h))"
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
+ Sylvode SD 9.9.9  /home/user/.prx-sd                                                       USER   Service: not running 
                ┌ Status ───────────────────────────────────────────────────────────────────────────────────────────────┐
 ▶1 Status      │             ┌ Commands ────────────────────────────────────────────────────────────────┐              │
  2 Scan        │ NOT CHECKED │ : Type to filter                                                   59/59 │              │

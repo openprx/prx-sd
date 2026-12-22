@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Split QA matrix runner for PRX-SD (Q1).
+# Split QA matrix runner for Sylvode SD (Q1).
 #
 # Usage:
 #   bash tools/qa/matrix.sh <lane>

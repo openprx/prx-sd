@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build a .deb package for PRX-SD antivirus engine.
+# Build a .deb package for Sylvode SD antivirus engine.
 #
 # Usage:
 #   ./tools/build-deb.sh [--release]
@@ -22,7 +22,7 @@ ok()   { echo -e "\033[1;32m[ OK ]\033[0m $*"; }
 err()  { echo -e "\033[1;31m[ERR ]\033[0m $*"; exit 1; }
 
 # ─── 1. Build release binary ────────────────────────────────────────────────
-log "Building PRX-SD v${VERSION} (release)..."
+log "Building Sylvode SD v${VERSION} (release)..."
 cd "$PROJECT_DIR"
 cargo build --release --bin sd --features ebpf 2>&1 | tail -3
 
@@ -93,9 +93,9 @@ Installed-Size: ${INSTALLED_SIZE}
 Maintainer: Sylvode LLC <info@sylvode.org>
 Depends: libelf1t64 | libelf1, zlib1g
 Recommends: libnotify-bin, pkexec | policykit-1
-Homepage: https://github.com/openprx/prx-sd
+Homepage: https://github.com/sylvode/sd
 Description: Open-source Rust antivirus engine
- PRX-SD is a fast, modular antivirus engine written in Rust. Features:
+ Sylvode SD is a fast, modular antivirus engine written in Rust. Features:
  hash-based signature matching (LMDB), YARA-X rule scanning, heuristic
  analysis, real-time file monitoring (fanotify), AES-256-GCM quarantine,
  and automatic threat remediation.

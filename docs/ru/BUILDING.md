@@ -35,8 +35,8 @@ brew install pkg-config openssl
 ## Сборка CLI
 
 ```bash
-git clone https://github.com/openprx/prx-sd.git
-cd prx-sd
+git clone https://github.com/sylvode/sd.git
+cd sd
 
 # Отладочная сборка
 cargo build

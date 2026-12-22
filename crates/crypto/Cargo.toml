@@ -1,6 +1,6 @@
 [package]
 name = "prx-sd-crypto"
-description = "PRX-SD cryptography on the OpenMLS provider traits: suite 0x0001, labelled signatures and hashes, content tree"
+description = "Sylvode SD cryptography on the OpenMLS provider traits: suite 0x0001, labelled signatures and hashes, content tree"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

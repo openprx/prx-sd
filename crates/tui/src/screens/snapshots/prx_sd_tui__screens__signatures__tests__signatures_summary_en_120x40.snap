@@ -2,7 +2,7 @@
 source: crates/tui/src/screens/signatures.rs
 expression: "render_text(&signatures_app(locale), w, h)"
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
+ Sylvode SD 9.9.9  /home/user/.prx-sd                                                       USER   Service: not running 
                ┌ Signatures ───────────────────────────────────────────────────────────────────────────────────────────┐
  1 Status      │                                                                                                       │
  2 Scan        │ Engine:             0.2.3                                                                             │

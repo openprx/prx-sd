@@ -132,7 +132,7 @@ fn enable_in(work: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether `sd adblock disable` only removes PRX-SD's own marked lines from
+/// Whether `sd adblock disable` only removes Sylvode SD's own marked lines from
 /// the hosts file: as root (`euid` 0) on a data directory that is not
 /// trusted (P008 batch 2b-F2, audit F-5; contract A32). That removal uses
 /// nothing from the data directory, so root can always undo blocking that
@@ -145,7 +145,7 @@ const fn disables_hosts_only(trusted: bool, euid: u32) -> bool {
 /// it is.
 fn hosts_only_note(trust: &DataDirTrust) -> String {
     format!(
-        "Data directory {} is not trusted for this user ({}); sd adblock disable removed only PRX-SD's lines from \
+        "Data directory {} is not trusted for this user ({}); sd adblock disable removed only Sylvode SD's lines from \
          the hosts file and read and changed nothing in the data directory",
         super::shown_data_dir(trust),
         super::untrusted_reason(trust)
@@ -392,7 +392,7 @@ mod tests {
         let note = hosts_only_note(&missing);
         assert!(
             note.ends_with(
-                "is not trusted for this user (it cannot be opened); sd adblock disable removed only PRX-SD's lines \
+                "is not trusted for this user (it cannot be opened); sd adblock disable removed only Sylvode SD's lines \
                  from the hosts file and read and changed nothing in the data directory"
             ),
             "{note}"

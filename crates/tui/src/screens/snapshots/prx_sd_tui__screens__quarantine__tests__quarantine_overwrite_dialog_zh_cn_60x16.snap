@@ -2,7 +2,7 @@
 source: crates/tui/src/screens/quarantine.rs
 expression: "render_text(&app, 60, 16)"
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd   普通用户   服务：未运行 
+ Sylvode SD 9.9.9  /home/u…/.prx-sd  普通用户   服务：未运行
   1 状态  2 扫描 ▶3 隔离区  4 防护  5 特征库  6…  7…  8 日志
 ┌ 隔离区 ──────────────────────────────────────────────────┐
 │  ┌ 替换已有文件？ ────────────────────────────────────┐  │

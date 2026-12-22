@@ -1,12 +1,12 @@
-# Thunar: PRX-SD Right-Click Scan Integration
+# Thunar: Sylvode SD Right-Click Scan Integration
 
-Thunar uses a GUI-based custom action system. To add "Scan with PRX-SD":
+Thunar uses a GUI-based custom action system. To add "Scan with Sylvode SD":
 
 1. Open Thunar
 2. Go to **Edit > Configure custom actions...**
 3. Click the **+** button to add a new action
 4. Fill in the fields:
-   - **Name:** Scan with PRX-SD
+   - **Name:** Scan with Sylvode SD
    - **Description:** Scan selected files for malware
    - **Command:** `sd scan %F`
    - **Icon:** security-high

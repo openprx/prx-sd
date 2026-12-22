@@ -70,7 +70,7 @@ fn setup(dir: &imp::Ready, shown: &Path) -> Result<()> {
         return Ok(());
     }
 
-    eprintln!("Welcome to PRX-SD! Setting up for first use...");
+    eprintln!("Welcome to Sylvode SD! Setting up for first use...");
 
     // 1. Create the directory structure.
     for name in SUBDIRS {

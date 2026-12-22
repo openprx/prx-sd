@@ -1,8 +1,8 @@
-# PRX-SD
+# Sylvode SD
 
 **Open-source antivirus engine for Linux, macOS, and Windows.**
 
-PRX-SD provides multi-layered threat detection combining hash signatures, YARA rules and heuristic analysis — with real-time file system protection, a command-line interface and a terminal user interface (`sd tui`).
+Sylvode SD provides multi-layered threat detection combining hash signatures, YARA rules and heuristic analysis — with real-time file system protection, a command-line interface and a terminal user interface (`sd tui`).
 
 ## Features
 
@@ -25,7 +25,7 @@ PRX-SD provides multi-layered threat detection combining hash signatures, YARA r
 ### Install Script (Linux / macOS)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/sylvode/sd/main/install.sh | sudo bash
 ```
 
 On Linux this turns default protection on (`sd status` shows it); `--no-protection` (`... | sudo bash -s -- --no-protection`) installs it off. Without `sudo`, only the scanner is installed, to `~/.local/bin`.
@@ -33,13 +33,13 @@ On Linux this turns default protection on (`sd status` shows it); `--no-protecti
 ### Homebrew (macOS / Linux)
 
 ```bash
-brew install openprx/tap/sd
+brew install sylvode/tap/sd
 ```
 
 ### Scoop (Windows)
 
 ```powershell
-scoop bucket add openprx https://github.com/openprx/scoop-bucket
+scoop bucket add sylvode https://github.com/sylvode/scoop-bucket
 scoop install sd
 ```
 
@@ -47,8 +47,8 @@ scoop install sd
 
 ```bash
 # Prerequisites: Rust 1.98+ (edition 2024), pkg-config, openssl-dev
-git clone https://github.com/openprx/prx-sd.git
-cd prx-sd
+git clone https://github.com/sylvode/sd.git
+cd sd
 cargo build --release
 # Binary: target/release/sd
 ```
@@ -111,7 +111,7 @@ File Input -> Magic Number Detection (PE/ELF/MachO/PDF/ZIP/Office)
 
 ## Architecture
 
-PRX-SD is a Cargo workspace with modular crates:
+Sylvode SD is a Cargo workspace with modular crates:
 
 | Crate | Purpose |
 |-------|---------|
@@ -133,7 +133,7 @@ See [Architecture](docs/ARCHITECTURE.md) for details.
 
 ## CLI Reference
 
-PRX-SD provides 20+ commands. Here are the most common ones:
+Sylvode SD provides 20+ commands. Here are the most common ones:
 
 | Command | Description |
 |---------|-------------|
@@ -165,7 +165,7 @@ See [CLI Reference](docs/CLI.md) for the full command documentation.
 
 ## Signature Database
 
-PRX-SD ships with a minimal embedded signature set for basic detection out of the box. For comprehensive protection, use the [prx-sd-signatures](https://github.com/openprx/prx-sd-signatures) repository which aggregates about 40,000 YARA rules and threat intelligence from multiple sources:
+Sylvode SD ships with a minimal embedded signature set for basic detection out of the box. For comprehensive protection, use the [sd-signatures](https://github.com/sylvode/sd-signatures) repository which aggregates about 40,000 YARA rules and threat intelligence from multiple sources:
 
 - **abuse.ch** — MalwareBazaar, URLhaus, ThreatFox
 - **Neo23x0/signature-base** — APT and crime detection rules
@@ -177,9 +177,9 @@ PRX-SD ships with a minimal embedded signature set for basic detection out of th
 
 Update signatures:
 
-`sd update` downloads the newest commit of [openprx/prx-sd-signatures](https://github.com/openprx/prx-sd-signatures) from GitHub — no configuration needed. The download is the archive of exactly the commit it checked, over TLS; the archive itself is not signed yet. The new `yara/` and `ioc/` trees replace the old ones, so rules withdrawn upstream are removed, and the commit is recorded only when every step succeeded. `sd daemon` runs the same update every `--update-hours` hours.
+`sd update` downloads the newest commit of [sylvode/sd-signatures](https://github.com/sylvode/sd-signatures) from GitHub — no configuration needed. The download is the archive of exactly the commit it checked, over TLS; the archive itself is not signed yet. The new `yara/` and `ioc/` trees replace the old ones, so rules withdrawn upstream are removed, and the commit is recorded only when every step succeeded. `sd daemon` runs the same update every `--update-hours` hours.
 
-The upstream rule sets keep their own licences (among them GPL-2.0, Elastic License 2.0 and the Detection Rule License 1.1; see that repository); PRX-SD's MIT/Apache-2.0 licence does not cover them. Check them before you redistribute the rules or use them commercially.
+The upstream rule sets keep their own licences (among them GPL-2.0, Elastic License 2.0 and the Detection Rule License 1.1; see that repository); Sylvode SD's MIT/Apache-2.0 licence does not cover them. Check them before you redistribute the rules or use them commercially.
 
 ```bash
 # Default: downloads from GitHub (no config needed)
@@ -208,7 +208,7 @@ Self-hosted update servers (`--server-url`, `update_server_url`) are not support
 
 ```bash
 # Via install script
-curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/sylvode/sd/main/install.sh | bash -s -- --uninstall
 
 # Via Homebrew
 brew uninstall sd
@@ -227,7 +227,7 @@ To report a security vulnerability, please see [SECURITY.md](SECURITY.md).
 
 ## License
 
-PRX-SD is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Sylvode SD is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
 ## Documentation
 
@@ -240,10 +240,10 @@ Documentation is available in 10 languages: [docs/README.md](docs/README.md)
 
 ## Links
 
-- [Documentation](https://docs.openprx.dev/en/prx-sd/) — Full PRX-SD documentation (10 languages)
-- [Community](https://community.openprx.dev) — OpenPRX community forum
+- [Documentation](https://docs.sylvode.org/sd/) — Full Sylvode SD documentation (10 languages)
+- [Community](https://community.sylvode.org) — Sylvode community forum
 - [CLI Reference](docs/CLI.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Building](docs/BUILDING.md)
-- [Signatures Repository](https://github.com/openprx/prx-sd-signatures)
+- [Signatures Repository](https://github.com/sylvode/sd-signatures)
 - [Sylvode](https://sylvode.org)

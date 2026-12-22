@@ -1,4 +1,4 @@
-# PRX-SD MD5 Hash Blocklist
+# Sylvode SD MD5 Hash Blocklist
 # Format: md5_hash malware_name
 # Lines starting with # are comments
 # NOTE: MD5 is weak for collision resistance; SHA-256 preferred. Kept for ClamAV compatibility.

@@ -7,14 +7,14 @@
      path of sd, which pkexec matches. An administrator's password is asked
      each time; it is never kept. -->
 <policyconfig>
-  <vendor>PRX-SD</vendor>
+  <vendor>Sylvode SD</vendor>
   <vendor_url>https://sylvode.org</vendor_url>
   <icon_name>security-high</icon_name>
   <action id="org.sylvode.prx-sd.trust">
-    <description>Change what PRX-SD default protection allows</description>
-    <description xml:lang="zh_CN">更改 PRX-SD 默认防护允许的内容</description>
-    <message>An administrator's password is required to let a program past PRX-SD default protection.</message>
-    <message xml:lang="zh_CN">需要管理员密码才能让一个程序通过 PRX-SD 默认防护。</message>
+    <description>Change what Sylvode SD default protection allows</description>
+    <description xml:lang="zh_CN">更改 Sylvode SD 默认防护允许的内容</description>
+    <message>An administrator's password is required to let a program past Sylvode SD default protection.</message>
+    <message xml:lang="zh_CN">需要管理员密码才能让一个程序通过 Sylvode SD 默认防护。</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>

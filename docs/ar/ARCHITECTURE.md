@@ -2,7 +2,7 @@
 
 # البنية المعمارية
 
-PRX-SD منظم كمساحة عمل Cargo تتضمن وحدات (crates) مستقلة، كل منها مسؤولة عن مجال محدد.
+Sylvode SD منظم كمساحة عمل Cargo تتضمن وحدات (crates) مستقلة، كل منها مسؤولة عن مجال محدد.
 
 ## تخطيط مساحة العمل
 
@@ -181,7 +181,7 @@ cli
 - قواعد YARA أساسية (فدية، حصان طروادة، باب خلفي، إلخ.)
 - هاشات برمجيات خبيثة معروفة (WannaCry، Emotet، NotPetya)
 
-### التوقيعات الخارجية ([prx-sd-signatures](https://github.com/openprx/prx-sd-signatures))
+### التوقيعات الخارجية ([sd-signatures](https://github.com/sylvode/sd-signatures))
 
 معلومات تهديدات شاملة ومحدّثة باستمرار:
 - أكثر من 38,800 قاعدة YARA من 9 مصادر
@@ -196,7 +196,7 @@ cli
 
 ## نظام الإضافات
 
-يدعم PRX-SD إضافات WebAssembly عبر Wasmtime:
+يدعم Sylvode SD إضافات WebAssembly عبر Wasmtime:
 
 - الإضافات هي ملفات `.wasm` مع ملف وصف (`plugin.json`)
 - دعم WASI للوصول إلى نظام الملفات والبيئة

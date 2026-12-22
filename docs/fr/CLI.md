@@ -2,7 +2,7 @@
 
 # Reference CLI
 
-PRX-SD fournit l'outil en ligne de commande `sd` pour la detection des menaces et la protection du systeme.
+Sylvode SD fournit l'outil en ligne de commande `sd` pour la detection des menaces et la protection du systeme.
 
 ## Options globales
 
@@ -419,7 +419,7 @@ sd self-update --check-only
 
 ```bash
 # Install
-curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sylvode/sd/main/install.sh | bash
 
 # Import additional signatures
 sd import my-custom-hashes.txt

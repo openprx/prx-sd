@@ -359,9 +359,9 @@ mod tests {
         assert!(!is_tag("r2026120812031"));
         assert!(is_commit(&"a".repeat(40)));
         assert!(!is_commit(&"A".repeat(40)));
-        assert!(is_repository("openprx/prx-sd-signatures"));
+        assert!(is_repository("sylvode/sd-signatures"));
         assert!(is_repository("local/prx-sd-trust-data"));
-        assert!(!is_repository("openprx/prx sd"));
+        assert!(!is_repository("sylvode/sd sig"));
         assert!(!is_repository("a/b/c"));
         assert!(is_count_key("yara_rules"));
         assert!(!is_count_key("Yara"));

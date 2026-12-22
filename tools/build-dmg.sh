@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build a .dmg installer for PRX-SD on macOS.
+# Build a .dmg installer for Sylvode SD on macOS.
 #
 # Usage:
 #   ./tools/build-dmg.sh
@@ -9,7 +9,7 @@
 #   - macOS (uses hdiutil, which is macOS-only)
 #   - Rust toolchain
 #
-# Output: target/macos/PRX-SD-<version>.dmg
+# Output: target/macos/Sylvode-SD-<version>.dmg
 #
 
 set -euo pipefail
@@ -18,7 +18,7 @@ PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION=$(grep '^version' "$PROJECT_DIR/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' | tr -d '[:space:]')
 
 STAGING_DIR="$PROJECT_DIR/target/macos-staging"
-APP_BUNDLE="$STAGING_DIR/PRX-SD.app"
+APP_BUNDLE="$STAGING_DIR/Sylvode-SD.app"
 OUTPUT_DIR="$PROJECT_DIR/target/macos"
 
 log()  { echo -e "\033[1;34m[INFO]\033[0m $*"; }
@@ -31,7 +31,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 # ─── 1. Build release binary ────────────────────────────────────────────────
-log "Building PRX-SD v${VERSION} (release)..."
+log "Building Sylvode SD v${VERSION} (release)..."
 cd "$PROJECT_DIR"
 cargo build --release --bin sd 2>&1 | tail -3
 
@@ -69,10 +69,10 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST_EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>PRX-SD</string>
+    <string>Sylvode SD</string>
 
     <key>CFBundleDisplayName</key>
-    <string>PRX-SD Antivirus</string>
+    <string>Sylvode SD Antivirus</string>
 
     <key>CFBundleIdentifier</key>
     <string>dev.prx-sd.antivirus</string>
@@ -115,13 +115,13 @@ ln -s /Applications "$STAGING_DIR/Applications"
 # ─── 5. Build .dmg ──────────────────────────────────────────────────────────
 log "Building .dmg..."
 mkdir -p "$OUTPUT_DIR"
-DMG_PATH="$OUTPUT_DIR/PRX-SD-${VERSION}.dmg"
+DMG_PATH="$OUTPUT_DIR/Sylvode-SD-${VERSION}.dmg"
 
 # Remove old DMG if present (hdiutil -ov handles this, but be explicit).
 rm -f "$DMG_PATH"
 
 hdiutil create \
-    -volname "PRX-SD ${VERSION}" \
+    -volname "Sylvode SD ${VERSION}" \
     -srcfolder "$STAGING_DIR" \
     -ov \
     -format UDZO \
@@ -130,8 +130,8 @@ hdiutil create \
 if [[ -f "$DMG_PATH" ]]; then
     ok "DMG built: $DMG_PATH"
     echo ""
-    echo "  Install: Open the .dmg and drag PRX-SD.app to Applications."
-    echo "  CLI:     /Applications/PRX-SD.app/Contents/MacOS/sd scan /path"
+    echo "  Install: Open the .dmg and drag Sylvode-SD.app to Applications."
+    echo "  CLI:     /Applications/Sylvode-SD.app/Contents/MacOS/sd scan /path"
     echo "  Size:    $(ls -lh "$DMG_PATH" | awk '{print $5}')"
 else
     err "DMG build failed"

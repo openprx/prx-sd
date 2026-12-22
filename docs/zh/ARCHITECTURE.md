@@ -2,7 +2,7 @@
 
 # 架构
 
-PRX-SD 采用 Cargo 工作区结构，由多个模块化 crate 组成，每个 crate 负责一个特定的功能领域。
+Sylvode SD 采用 Cargo 工作区结构，由多个模块化 crate 组成，每个 crate 负责一个特定的功能领域。
 
 ## 工作区布局
 
@@ -178,7 +178,7 @@ cli
 - 核心 YARA 规则（勒索软件、木马、后门等）
 - 已知恶意软件哈希（WannaCry、Emotet、NotPetya）
 
-### 外部签名（[prx-sd-signatures](https://github.com/openprx/prx-sd-signatures)）
+### 外部签名（[sd-signatures](https://github.com/sylvode/sd-signatures)）
 
 全面且频繁更新的威胁情报：
 - 来自 9 个来源的 38,800+ 条 YARA 规则
@@ -193,7 +193,7 @@ cli
 
 ## 插件系统
 
-PRX-SD 通过 Wasmtime 支持 WebAssembly 插件：
+Sylvode SD 通过 Wasmtime 支持 WebAssembly 插件：
 
 - 插件为 `.wasm` 文件，附带清单文件（`plugin.json`）
 - 支持 WASI，可访问文件系统和环境变量

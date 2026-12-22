@@ -35,8 +35,8 @@ brew install pkg-config openssl
 ## CLI 빌드
 
 ```bash
-git clone https://github.com/openprx/prx-sd.git
-cd prx-sd
+git clone https://github.com/sylvode/sd.git
+cd sd
 
 # 디버그 빌드
 cargo build

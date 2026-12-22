@@ -447,7 +447,7 @@ pub const fn limit_incomplete_name(limit: &Limit) -> &'static str {
 /// The detail of a result whose YARA verdict the self-match cap lowered
 /// (design 4.7).
 pub const SELF_MATCH_DETAIL: &str =
-    "self-match: file contains PRX-SD's own rule text; YARA verdict capped at Suspicious";
+    "self-match: file contains Sylvode SD's own rule text; YARA verdict capped at Suspicious";
 
 /// The outcome of scanning a single file (or byte buffer).
 #[derive(Debug, Clone, Serialize, Deserialize)]

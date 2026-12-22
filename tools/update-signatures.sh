@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# PRX-SD Signature Database Updater
+# Sylvode SD Signature Database Updater
 #
 # 从多个开源威胁情报源下载并导入病毒签名到本地数据库。
 #
@@ -302,7 +302,7 @@ update_yara() {
 
 echo ""
 echo "╔══════════════════════════════════════════════════╗"
-echo "║       PRX-SD Signature Database Updater          ║"
+echo "║       Sylvode SD Signature Database Updater          ║"
 echo "╠══════════════════════════════════════════════════╣"
 echo "║  Data dir:  $(printf '%-37s' "$DATA_DIR")║"
 echo "║  Source:    $(printf '%-37s' "$SOURCE")║"

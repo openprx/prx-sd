@@ -23,7 +23,7 @@ pub const MIN_HEIGHT: u16 = 16;
 pub const WIDE: u16 = 100;
 
 /// The product name; never translated.
-const PRODUCT: &str = "PRX-SD";
+const PRODUCT: &str = "Sylvode SD";
 
 /// Borders in ASCII mode.
 const ASCII_BORDER: border::Set<'static> = border::Set {

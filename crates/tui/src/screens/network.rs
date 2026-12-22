@@ -595,7 +595,7 @@ fn state_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
         out.extend(message_lines(p, &m, Token::Progress, 0, w));
     }
     // One note at most: what an untrusted directory leaves (root may still
-    // remove PRX-SD's hosts lines, contract A32), why root cannot turn on
+    // remove Sylvode SD's hosts lines, contract A32), why root cannot turn on
     // or sync here, or what a normal user can run instead.
     let note = if untrusted(app) {
         Some(if view.hosts_cleared {

@@ -327,7 +327,7 @@ fn run_data_dir(data_dir: &Path) {
     }
     let data_dir = trust.work_dir().unwrap_or_else(|| trust.given());
 
-    println!("{}", "PRX-SD Daemon Status".cyan().bold());
+    println!("{}", "Sylvode SD Daemon Status".cyan().bold());
     println!();
 
     // Check PID file and process status.

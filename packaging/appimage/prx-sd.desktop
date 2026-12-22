@@ -1,7 +1,7 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=PRX-SD Antivirus
+Name=Sylvode SD Antivirus
 GenericName=Antivirus Scanner
 Comment=Open-source antivirus engine with real-time protection
 Exec=sd scan %F

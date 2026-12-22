@@ -1,4 +1,4 @@
-# PRX-SD model rule catalogue (prx-model-rules/1), design P011 MF0 5.1.
+# Sylvode SD model rule catalogue (prx-model-rules/1), design P011 MF0 5.1.
 #
 # One entry per rule id. Ids are stable once shipped. Severity is data: the
 # adapter takes it from here (calibrated if set, else initial), so findings in

@@ -1,6 +1,6 @@
 [Unit]
-Description=PRX-SD signed signature update (single host writer)
-Documentation=https://github.com/openprx/prx-sd
+Description=Sylvode SD signed signature update (single host writer)
+Documentation=https://github.com/sylvode/sd
 After=network-online.target
 Wants=network-online.target
 

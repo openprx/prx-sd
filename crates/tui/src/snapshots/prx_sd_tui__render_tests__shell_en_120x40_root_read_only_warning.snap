@@ -2,7 +2,7 @@
 source: crates/tui/src/render_tests.rs
 expression: "text(&draw(&busy, 120, 40))"
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd                                               ROOT   READ-ONLY   Service: not running 
+ Sylvode SD 9.9.9  /home/user/.prx-sd                                           ROOT   READ-ONLY   Service: not running 
                ┌ Quarantine ───────────────────────────────────────────────────────────────────────────────────────────┐
  1 Status      │                                                                                                       │
  2 Scan        │ Reading the quarantine…                                                                               │

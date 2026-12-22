@@ -5,7 +5,7 @@
 ## Refused
 
 # Title: default protection refused something a program tried to do.
-notices-refused-title = PRX-SD blocked a program
+notices-refused-title = Sylvode SD blocked a program
 
 # Body, first line: the program tried to read credential stores (SSH keys,
 # browser passwords, keyrings).
@@ -92,7 +92,7 @@ notices-allow-failed = { $program } was not allowed.
 ## Stopped
 
 # Title: default protection stopped a program.
-notices-stopped-title = PRX-SD stopped a program
+notices-stopped-title = Sylvode SD stopped a program
 
 # Body, first line: stopped because it was destroying many files.
 # $program (Text) the program's path, or the text of notices-unknown-program
@@ -119,7 +119,7 @@ notices-stopped-undo = Its changes are being put back. If anything is still miss
 ## Reverted and restored
 
 # Title: default protection undid a change a program made.
-notices-reverted-title = PRX-SD undid a change
+notices-reverted-title = Sylvode SD undid a change
 
 # Body: which program changed which file; the earlier version is back.
 # $program (Text) the program's path, or the text of notices-unknown-program
@@ -127,7 +127,7 @@ notices-reverted-title = PRX-SD undid a change
 notices-reverted-body = { $program } changed { $path }; the earlier version is back.
 
 # Title: files a stopped program changed were put back.
-notices-restored-title = PRX-SD restored your files
+notices-restored-title = Sylvode SD restored your files
 
 # Body: how many files were put back.
 # $count (Number) the number of files
@@ -141,7 +141,7 @@ notices-restored-body = { $count ->
 
 # Title, once, when default protection starts protecting after its first
 # start (it learned the installed programs).
-notices-active-title = PRX-SD protects this computer
+notices-active-title = Sylvode SD protects this computer
 
 # Body of the notification above.
 notices-active-body = Default protection is on: programs you download run with limits, cannot read your passwords or make themselves start with the computer, and changes they make to your files can be undone.
@@ -149,7 +149,7 @@ notices-active-body = Default protection is on: programs you download run with l
 ## Other
 
 # Title of the notification that sums up a burst.
-notices-more-title = PRX-SD
+notices-more-title = Sylvode SD
 
 # Body: more notices arrived at once than are shown; where to read them.
 # $count (Number) the number of notices not shown
