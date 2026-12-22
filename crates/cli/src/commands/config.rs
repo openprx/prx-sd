@@ -116,14 +116,31 @@ pub fn run(action: ConfigAction, data_dir: &Path) -> Result<()> {
                 .unwrap_or_else(|| default_config().as_object().cloned().unwrap_or_default());
             let path = config_path(work);
             let redacted = config_file::redact_config_for_display(&Value::Object(config.clone()));
-            let effective = config_file::effective_report(&config);
+            let is_trusted = trust.trusted_dir().is_some();
+            // When the data directory is untrusted, the scan engine ignores
+            // `config.json` and runs with built-in defaults (R2-04). Never
+            // report stored disk values as "Effective" when not adopted.
+            let effective = if is_trusted {
+                config_file::effective_report(&config)
+            } else {
+                config_file::effective_report(&serde_json::Map::new())
+            };
 
             println!("{}", "Current Configuration".cyan().bold());
             println!("  File: {}", path.display());
             println!();
             println!("{}", serde_json::to_string_pretty(&redacted)?);
             println!();
-            println!("{}", "Effective Scan Settings".cyan().bold());
+            if is_trusted {
+                println!("{}", "Effective Scan Settings".cyan().bold());
+            } else {
+                println!(
+                    "{}",
+                    "Effective Scan Settings (data directory not trusted; config.json not adopted — built-in defaults active)"
+                        .yellow()
+                        .bold()
+                );
+            }
             for field in &effective {
                 println!(
                     "  {:<22} = {} (source: {:?}, scope: {:?}{})",

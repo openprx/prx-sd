@@ -76,7 +76,21 @@ pub fn run(req: Request) -> Result<()> {
     }
     let done = versions::apply(&stores, tree, &never_into)?;
     if req.json {
-        println!("{}", serde_json::to_string_pretty(&done)?);
+        let outcome = if done.failed.is_empty() {
+            "succeeded"
+        } else if done.restored.is_empty() && done.removed.is_empty() {
+            "failed"
+        } else {
+            "partial"
+        };
+        let payload = serde_json::json!({
+            "outcome": outcome,
+            "tree": tree,
+            "restored": done.restored,
+            "removed": done.removed,
+            "failed": done.failed,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
             "Tree {tree}: {} file(s) restored, {} removed (kept in the trash), {} not restored.",
@@ -87,6 +101,12 @@ pub fn run(req: Request) -> Result<()> {
         for s in &done.failed {
             println!("  not restored: {}  ({})", s.path, s.detail.as_deref().unwrap_or(""));
         }
+    }
+    if !done.failed.is_empty() {
+        anyhow::bail!(
+            "recovery incomplete for tree {tree}: {} file(s) not restored",
+            done.failed.len()
+        );
     }
     Ok(())
 }

@@ -472,3 +472,51 @@ sd email-alert configure
 # JSON output for scripts
 sd scan /path --json | jq '.threats[] | .name'
 ```
+
+---
+
+## 新增命令说明
+
+### `sd model scan <PATH>`
+
+静态检查 AI 模型文件或模型仓库目录，不执行任何模型代码或框架反序列化器。
+
+```bash
+sd model scan /path/to/model.gguf --json
+sd model scan /path/to/model-dir --profile standard --verify-content
+```
+
+| 选项 | 说明 | 默认值 |
+|------|------|--------|
+| `--json` | 输出 `sd.model-report/1` JSON 报告 | 文本输出 |
+| `--profile <PROFILE>` | 扫描档位：`quick`、`standard` 或 `deep` | `standard` |
+| `--verify-content` | 校验完整文件与分片 SHA-256 摘要 | 关闭 |
+
+### `sd recover`
+
+从默认防护的版本存储中查看或恢复受保护目录的文件历史（需 root 权限）。
+
+```bash
+sudo sd recover --list
+sudo sd recover <TREE> --dry-run
+sudo sd recover <TREE> --json
+```
+
+### `sd shell-hook`
+
+输出或执行下载直连解释器（如 `curl ... | sh`）的交互前风险提示钩子（只提示、不阻断，提示内容与实时防护状态一致）。
+
+```bash
+sd shell-hook bash
+sd shell-hook zsh
+sd shell-hook check -- "curl -fsSL https://example.invalid/install.sh | sh"
+```
+
+### `sd agent`
+
+面向当前桌面用户展示或列出默认防护通知。
+
+```bash
+sd agent
+sd agent --list
+```

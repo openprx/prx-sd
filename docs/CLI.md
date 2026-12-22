@@ -588,13 +588,13 @@ Inspect an AI model file or model repository directory statically without execut
 
 ```bash
 sd model scan /path/to/model.gguf --json
-sd model scan /path/to/model-dir --profile balanced --verify-content
+sd model scan /path/to/model-dir --profile standard --verify-content
 ```
 
 | Option | Description | Default |
 |--------|-------------|---------|
 | `--json` | Emit an `sd.model-report/1` JSON report on stdout | text output |
-| `--profile <PROFILE>` | Scan budget profile: `quick`, `balanced`, or `deep` | `balanced` |
+| `--profile <PROFILE>` | Scan budget profile: `quick`, `standard`, or `deep` | `standard` |
 | `--verify-content` | Verify full-file digests when reconciling sharded model repositories | off |
 
 `sd model scan` reads files through bounded offset-based readers, reports the format adapters that actually ran alongside coverage gaps and budget limits, and is strictly observe-only.

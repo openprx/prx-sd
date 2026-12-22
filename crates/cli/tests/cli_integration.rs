@@ -3039,7 +3039,7 @@ fn config_set_size_limit_applies_to_scan() {
     let data = setup_data_dir();
     let targets = tempfile::tempdir().unwrap();
     fs::write(targets.path().join("small.txt"), "tiny").unwrap();
-    fs::write(targets.path().join("large.txt"), "x".repeat(100)).unwrap();
+    fs::write(targets.path().join("large.txt"), "x".repeat(2048)).unwrap();
     let target = targets.path().to_str().unwrap();
 
     let summary = |doc: &serde_json::Value| {
@@ -3055,10 +3055,18 @@ fn config_set_size_limit_applies_to_scan() {
         "{before:#}"
     );
 
+    // Threshold below canonical 1 KiB floor must be rejected just like SDK (R2-13).
     sd_cmd()
         .arg("--data-dir")
         .arg(data.path())
         .args(["config", "set", "scan.max_file_size", "16"])
+        .assert()
+        .failure();
+
+    sd_cmd()
+        .arg("--data-dir")
+        .arg(data.path())
+        .args(["config", "set", "scan.max_file_size", "1024"])
         .assert()
         .success();
     let after = sd_json(data.path(), &["scan", target, "--json-object"]);

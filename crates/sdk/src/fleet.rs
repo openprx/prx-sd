@@ -155,6 +155,8 @@ pub struct DeviceRecord {
     pub effective_policy_version: Option<u64>,
     pub target_policy_version: Option<u64>,
     #[serde(default)]
+    pub active_batch_id: Option<String>,
+    #[serde(default)]
     pub policy_epoch: u64,
 }
 
@@ -464,6 +466,7 @@ impl FleetRegistry {
             revocation_reason: None,
             effective_policy_version: None,
             target_policy_version: None,
+            active_batch_id: None,
             policy_epoch: 0,
         };
         self.devices
@@ -675,6 +678,7 @@ impl FleetRegistry {
         for dev_id in &canary_set {
             if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), dev_id.clone())) {
                 dev.target_policy_version = Some(policy_version);
+                dev.active_batch_id = Some(batch_id.to_string());
                 dev.policy_epoch = dev.policy_epoch.saturating_add(1);
             }
             self.acks.insert(
@@ -737,10 +741,23 @@ impl FleetRegistry {
             .get(&key)
             .cloned()
             .ok_or_else(|| FleetError::BatchNotFound(batch_id.to_string()))?;
-        if batch.stage == RolloutStage::PausedOnFailureThreshold {
-            return Err(FleetError::InvalidPolicy(
-                "cannot expand a rollout paused on failure threshold".to_string(),
-            ));
+        match batch.stage {
+            RolloutStage::PausedOnFailureThreshold => {
+                return Err(FleetError::InvalidPolicy(
+                    "cannot expand a rollout paused on failure threshold".to_string(),
+                ));
+            }
+            RolloutStage::RolledBack => {
+                return Err(FleetError::InvalidPolicy(
+                    "cannot expand a rolled-back rollout batch; create a new batch instead".to_string(),
+                ));
+            }
+            RolloutStage::Completed => {
+                return Err(FleetError::InvalidPolicy(
+                    "cannot expand an already completed rollout batch".to_string(),
+                ));
+            }
+            RolloutStage::Canary | RolloutStage::Expanded => {}
         }
         let target_group = batch.target_group.as_str();
         let group_devices: Vec<String> = self
@@ -755,6 +772,7 @@ impl FleetRegistry {
             if updated_batch.target_devices.insert(dev_id.clone()) {
                 if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), dev_id.clone())) {
                     dev.target_policy_version = Some(updated_batch.policy_version);
+                    dev.active_batch_id = Some(batch_id.to_string());
                     dev.policy_epoch = dev.policy_epoch.saturating_add(1);
                 }
                 self.acks.insert(
@@ -772,7 +790,20 @@ impl FleetRegistry {
                 );
             }
         }
-        updated_batch.stage = RolloutStage::Expanded;
+        // Recompute completion immediately on expand (R2-06): if every target
+        // device in the group already confirmed Applied for this batch, finish
+        // directly in Completed instead of stalling in Expanded.
+        let all_applied = !updated_batch.target_devices.is_empty()
+            && updated_batch.target_devices.iter().all(|dev_id| {
+                self.acks
+                    .get(&(tenant_id.to_string(), batch_id.to_string(), dev_id.clone()))
+                    .is_some_and(|a| a.state == AckState::Applied)
+            });
+        updated_batch.stage = if all_applied {
+            RolloutStage::Completed
+        } else {
+            RolloutStage::Expanded
+        };
         self.batches.insert(key, updated_batch.clone());
         self.record_audit(
             actor,
@@ -828,6 +859,13 @@ impl FleetRegistry {
         }
 
         if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), device_id.to_string())) {
+            // Receipts from an earlier superseded rollout batch (even for the
+            // same policy version) must not confirm a newer rollout batch
+            // assignment (R3-02).
+            if state != AckState::RolledBack && dev.active_batch_id.as_deref().is_some_and(|active| active != batch_id)
+            {
+                return Ok(false);
+            }
             // Stale receipts targeting a policy version that is no longer the
             // device's current assigned target never mutate effective policy.
             if let Some(target) = dev.target_policy_version
@@ -921,6 +959,7 @@ impl FleetRegistry {
             if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), dev_id.clone())) {
                 dev.target_policy_version = Some(rollback_ver);
                 dev.effective_policy_version = Some(rollback_ver);
+                dev.active_batch_id = None;
                 dev.policy_epoch = dev.policy_epoch.saturating_add(1);
             }
             let ack_key = (tenant_id.to_string(), batch_id.to_string(), dev_id.clone());
@@ -1600,6 +1639,98 @@ mod tests {
                 .expect("dev")
                 .effective_policy_version,
             Some(3)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn r3_01_r3_02_r2_06_terminal_rollback_same_version_batches_and_expand_completion() {
+        let mut reg = FleetRegistry::new();
+        let admin = FleetActor {
+            actor_id: "operator".to_string(),
+            tenant_id: "demo".to_string(),
+            role: FleetRole::TenantAdmin,
+        };
+        let policy = StructuredPolicy {
+            max_file_size_bytes: 1_048_576,
+            heuristic_threshold: 60,
+            observe_only: true,
+            allowed_actions: vec!["alert".to_string()],
+        };
+        let d1 = reg
+            .enroll_device(&admin, "demo", "pilot", "device-1", 1)
+            .expect("d1")
+            .device_id;
+        let d2 = reg
+            .enroll_device(&admin, "demo", "pilot", "device-2", 1)
+            .expect("d2")
+            .device_id;
+        reg.create_policy_revision(&admin, "demo", 1, "pilot", None, None, 1000, policy.clone(), 2)
+            .expect("v1");
+        reg.create_policy_revision(&admin, "demo", 2, "pilot", Some(1), Some(1), 1000, policy, 3)
+            .expect("v2");
+        reg.start_canary_rollout(&admin, "demo", "b1", 1, &[d1.clone(), d2.clone()], 1000, 4)
+            .expect("b1");
+        assert!(
+            reg.record_device_ack("demo", &d1, "b1", 1, 2, AckState::Applied, None, 5)
+                .expect("ack d1")
+        );
+        assert!(
+            reg.record_device_ack("demo", &d2, "b1", 1, 2, AckState::Applied, None, 5)
+                .expect("ack d2")
+        );
+
+        // R2-06: expanding a batch when every device in the group already confirmed Applied
+        // must transition immediately to Completed without stalling in Expanded.
+        let b1_expanded = reg.expand_rollout(&admin, "demo", "b1", 6).expect("expand b1");
+        assert_eq!(b1_expanded.stage, RolloutStage::Completed);
+        assert!(reg.expand_rollout(&admin, "demo", "b1", 7).is_err());
+
+        // R3-01: rolled-back batch MUST remain terminal and refuse expand_rollout,
+        // leaving untouched group devices on v1.
+        reg.start_canary_rollout(&admin, "demo", "b2", 2, std::slice::from_ref(&d1), 1000, 8)
+            .expect("b2");
+        assert!(
+            reg.record_device_ack("demo", &d1, "b2", 2, 2, AckState::Applied, None, 9)
+                .expect("ack d1 v2")
+        );
+        reg.rollback_batch(&admin, "demo", "b2", 10).expect("rb b2");
+        assert_eq!(reg.batch("demo", "b2").expect("b2").stage, RolloutStage::RolledBack);
+        assert_eq!(
+            reg.verify_reconnect("demo", &d2).expect("d2").target_policy_version,
+            Some(1)
+        );
+        assert!(reg.expand_rollout(&admin, "demo", "b2", 11).is_err());
+        assert_eq!(reg.batch("demo", "b2").expect("b2").stage, RolloutStage::RolledBack);
+        assert_eq!(
+            reg.verify_reconnect("demo", &d2).expect("d2").target_policy_version,
+            Some(1)
+        );
+
+        // R3-02: two consecutive rollouts of the SAME version (v2) to the same device
+        // bind confirmation strictly to the current active batch.
+        reg.start_canary_rollout(&admin, "demo", "b3", 2, std::slice::from_ref(&d1), 1000, 12)
+            .expect("b3");
+        let epoch_a = reg.verify_reconnect("demo", &d1).expect("d1").policy_epoch;
+        reg.start_canary_rollout(&admin, "demo", "b4", 2, std::slice::from_ref(&d1), 1000, 13)
+            .expect("b4");
+        let epoch_b = reg.verify_reconnect("demo", &d1).expect("d1").policy_epoch;
+        assert!(epoch_b > epoch_a);
+        assert!(
+            !reg.record_device_ack("demo", &d1, "b3", 2, 2, AckState::Applied, None, 14)
+                .expect("stale earlier same-version batch ack")
+        );
+        assert_eq!(
+            reg.verify_reconnect("demo", &d1).expect("d1").effective_policy_version,
+            Some(1)
+        );
+        assert!(
+            reg.record_device_ack("demo", &d1, "b4", 2, 2, AckState::Applied, None, 15)
+                .expect("current batch ack")
+        );
+        assert_eq!(
+            reg.verify_reconnect("demo", &d1).expect("d1").effective_policy_version,
+            Some(2)
         );
     }
 }

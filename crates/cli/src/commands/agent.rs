@@ -78,15 +78,25 @@ fn escape_markup(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn notify(title: &str, body: &str) {
-    let r = std::process::Command::new("notify-send")
+/// Deliver a desktop notification via `notify-send` and report whether the
+/// notification server actually accepted it (`status.success()`, R2-11).
+fn notify(title: &str, body: &str) -> bool {
+    match std::process::Command::new("notify-send")
         .args(["--app-name=PRX-SD", "--icon=security-high", title, &escape_markup(body)])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
-    if let Err(e) = r {
-        tracing::debug!("notify-send: {e}");
+        .status()
+    {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            tracing::debug!(code = ?status.code(), "notify-send exited non-zero");
+            false
+        }
+        Err(e) => {
+            tracing::debug!("notify-send: {e}");
+            false
+        }
     }
 }
 
@@ -128,7 +138,9 @@ fn offer(o: &Offer) {
                 notify(&o.title, if ok { &o.done } else { &o.failed });
             }
         }
-        _ => notify(&o.title, &o.body),
+        _ => {
+            let _ = notify(&o.title, &o.body);
+        }
     }
 }
 
@@ -270,12 +282,19 @@ enum Shown {
 }
 
 /// Shows the notices of one round ([`rounds`]); a button waits on its own
-/// thread.
-fn show(words: &NoticeText, shown: &[Notice], waiting: &Arc<AtomicUsize>) {
+/// thread. Returns `true` only when every synchronous notification was
+/// delivered (or no notices needed delivery), so callers do not advance the
+/// read cursor on desktop notification failures (R2-11).
+fn show(words: &NoticeText, shown: &[Notice], waiting: &Arc<AtomicUsize>) -> bool {
     let free = OFFERS_MAX.saturating_sub(waiting.load(Ordering::Acquire));
+    let mut all_delivered = true;
     for s in rounds(words, shown, free, &package_of) {
         match s {
-            Shown::Plain(title, body) => notify(&title, &body),
+            Shown::Plain(title, body) => {
+                if !notify(&title, &body) {
+                    all_delivered = false;
+                }
+            }
             Shown::Offer(o) => {
                 waiting.fetch_add(1, Ordering::AcqRel);
                 let w = Arc::clone(waiting);
@@ -288,11 +307,14 @@ fn show(words: &NoticeText, shown: &[Notice], waiting: &Arc<AtomicUsize>) {
                     });
                 if spawned.is_err() {
                     waiting.fetch_sub(1, Ordering::AcqRel);
-                    notify(&title, &body);
+                    if !notify(&title, &body) {
+                        all_delivered = false;
+                    }
                 }
             }
         }
     }
+    all_delivered
 }
 
 /// Reads what is new in `file` after `pos`; returns the notices and the
@@ -392,8 +414,8 @@ pub fn run() -> Result<()> {
                     let cut = chrono::Utc::now().timestamp_millis() - FIRST_START_WINDOW_MS;
                     let recent = first_start && pos == Position::default();
                     let shown: Vec<Notice> = new.into_iter().filter(|n| !recent || n.at_ms >= cut).collect();
-                    show(&words, &shown, &waiting);
-                    if next != pos {
+                    let delivered = show(&words, &shown, &waiting);
+                    if delivered && next != pos {
                         pos = next;
                         save(state.as_deref(), pos);
                     }

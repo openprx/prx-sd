@@ -84,15 +84,22 @@ impl Lines {
 }
 
 /// `--auto-quarantine`: quarantine the results that permit an automatic
-/// action ([`ScanResult::permits_automatic_action`]) and return the paths
-/// that were quarantined. `max_len` is the scan configuration's
-/// `max_file_size`.
-fn quarantine_permitted(results: &[ScanResult], data_dir: &Path, max_len: u64, lines: Lines) -> Vec<PathBuf> {
+/// action ([`ScanResult::permits_automatic_action`]) and return both the
+/// quarantined paths and structured remediation results carrying real vault
+/// UUIDs while persisting `QuarantineReceipt` rows (R3-06).
+fn quarantine_permitted_with_receipts(
+    results: &[ScanResult],
+    data_dir: &Path,
+    max_len: u64,
+    lines: Lines,
+) -> (Vec<PathBuf>, Vec<prx_sd_remediation::RemediationResult>) {
     let threats: Vec<&ScanResult> = results.iter().filter(|r| r.permits_automatic_action()).collect();
     let mut quarantined = Vec::new();
+    let mut action_receipts = Vec::new();
     if threats.is_empty() {
-        return quarantined;
+        return (quarantined, action_receipts);
     }
+    let receipt_path = data_dir.join("audit").join("quarantine_receipts.jsonl");
     lines.say(format_args!(
         "\n{} quarantining {} malicious file(s)...",
         ">>>".yellow().bold(),
@@ -102,20 +109,74 @@ fn quarantine_permitted(results: &[ScanResult], data_dir: &Path, max_len: u64, l
         let threat_name = r.threat_name.as_deref().unwrap_or("Unknown");
         match quarantine_file(r, threat_name, data_dir, max_len) {
             Ok(report) => {
+                let qid = report.id.to_string();
                 lines.say(format_args!("  {} {}", "Quarantined:".red().bold(), r.path.display()));
                 if let Some(note) = super::other_links_note(report.other_links) {
                     lines.say(format_args!("    {} {note}", "note:".yellow()));
                 }
+                let receipt = prx_sd_remediation::QuarantineReceipt::new(
+                    prx_sd_remediation::QuarantineOpKind::Quarantine,
+                    prx_sd_remediation::ActionState::Succeeded,
+                    Some(qid.clone()),
+                    Some(r.path.display().to_string()),
+                    "cli-auto-quarantine",
+                    true,
+                    None,
+                );
+                if let Err(err) = receipt.append_jsonl(&receipt_path) {
+                    tracing::warn!(error = %err, "failed to persist auto-quarantine receipt");
+                }
+                action_receipts.push(prx_sd_remediation::RemediationResult::success(
+                    prx_sd_remediation::RemediationAction::Quarantined { quarantine_id: qid },
+                ));
                 quarantined.push(r.path.clone());
             }
             Err(e) => {
                 let (text, refusal) = super::quarantine_failure(&e);
                 let label = if refusal.is_some() { "Refused:" } else { "Error:" };
                 eprintln!("  {} {}: {text}", label.red().bold(), r.path.display());
+                let state = if refusal.is_some() {
+                    prx_sd_remediation::ActionState::Refused
+                } else {
+                    prx_sd_remediation::ActionState::Failed
+                };
+                let receipt = prx_sd_remediation::QuarantineReceipt::new(
+                    prx_sd_remediation::QuarantineOpKind::Quarantine,
+                    state,
+                    None,
+                    Some(r.path.display().to_string()),
+                    "cli-auto-quarantine",
+                    false,
+                    Some(text.clone()),
+                );
+                if let Err(err) = receipt.append_jsonl(&receipt_path) {
+                    tracing::warn!(error = %err, "failed to persist auto-quarantine failure receipt");
+                }
+                let rem = if refusal.is_some() {
+                    prx_sd_remediation::RemediationResult::refused(
+                        prx_sd_remediation::RemediationAction::Quarantined {
+                            quarantine_id: String::new(),
+                        },
+                        text,
+                    )
+                } else {
+                    prx_sd_remediation::RemediationResult::failure(
+                        prx_sd_remediation::RemediationAction::Quarantined {
+                            quarantine_id: String::new(),
+                        },
+                        text,
+                    )
+                };
+                action_receipts.push(rem);
             }
         }
     }
-    quarantined
+    (quarantined, action_receipts)
+}
+
+#[cfg(test)]
+fn quarantine_permitted(results: &[ScanResult], data_dir: &Path, max_len: u64, lines: Lines) -> Vec<PathBuf> {
+    quarantine_permitted_with_receipts(results, data_dir, max_len, lines).0
 }
 
 /// Run remediation for detected threats. Each action is bound to the scanned
@@ -466,14 +527,8 @@ pub async fn run(
                 Err(e) => eprintln!("\n{} remediation error: {e:#}", "Error:".red().bold()),
             },
             Some(work) if auto_quarantine => {
-                let moved = quarantine_permitted(&scanned, work, max_len, lines);
-                for p in moved {
-                    action_receipts.push(prx_sd_remediation::RemediationResult::success(
-                        prx_sd_remediation::RemediationAction::Quarantined {
-                            quarantine_id: p.display().to_string(),
-                        },
-                    ));
-                }
+                let (_, receipts) = quarantine_permitted_with_receipts(&scanned, work, max_len, lines);
+                action_receipts = receipts;
             }
             _ => {}
         }
@@ -560,7 +615,7 @@ pub async fn run(
                 }
             }
             Some(work) if auto_quarantine => {
-                quarantine_permitted(&scanned, work, max_len, lines);
+                let _ = quarantine_permitted_with_receipts(&scanned, work, max_len, lines);
             }
             _ => {}
         }

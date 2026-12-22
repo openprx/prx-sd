@@ -8,11 +8,19 @@
 #   never RESOLVED.
 # - Reports MISSING-IN-NEW, NEW-ONLY, DUPLICATE-KEYS, PARSE-ERROR-NEW, and Wilson 95% CIs.
 # - Exits 1 on any regression or integrity error; 0 otherwise.
+# - Strict release-gate mode (default): zero matched pairs, missing rows, or unexplained
+#   extra rows fail closed (exit 1). Pass `--exploratory` for non-gating drift inspection.
 set -euo pipefail
 
-[ $# -eq 2 ] && [ -r "$1" ] && [ -r "$2" ] || { echo "usage: $0 <base.tsv> <new.tsv>" >&2; exit 2; }
+EXPLORATORY=0
+if [ "${1:-}" = "--exploratory" ]; then
+    EXPLORATORY=1
+    shift
+fi
 
-LC_ALL=C awk -F '\t' '
+[ $# -eq 2 ] && [ -r "$1" ] && [ -r "$2" ] || { echo "usage: $0 [--exploratory] <base.tsv> <new.tsv>" >&2; exit 2; }
+
+LC_ALL=C awk -F '\t' -v exploratory="$EXPLORATORY" '
 function is_valid_verdict(v) { return (v == "Clean" || v == "Suspicious" || v == "Malicious") }
 function rank(v) { return v == "Malicious" ? 2 : (v == "Suspicious" ? 1 : (v == "Clean" ? 0 : -1)) }
 function diff(a, b,   n, x, i, r) {
@@ -111,6 +119,7 @@ END {
     section("FINDING-CHANGED", fc, fcc)
 
     integrity_fail = (brows + 0 == 0 || nrows + 0 == 0 || dupc + 0 > 0 || pec + 0 > 0)
-    zero_valid_pairs = (matched_valid + 0 == 0 && addedc + 0 == 0)
-    exit (nsc + nmc > 0 || integrity_fail || zero_valid_pairs) ? 1 : 0
+    zero_valid_pairs = (matched_valid + 0 == 0)
+    set_mismatch = (exploratory == 0 && (missc + 0 > 0 || addedc + 0 > 0))
+    exit (nsc + nmc > 0 || integrity_fail || zero_valid_pairs || set_mismatch) ? 1 : 0
 }' "$1" "$2"

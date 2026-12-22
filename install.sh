@@ -368,7 +368,13 @@ install_systemd_service() {
         warn "systemctl not found; skipping systemd service installation."
         return
     fi
-    # The service runs as root: only a system install can set it up.
+    # The service runs as root: never write system units or host-wide policies
+    # during an explicit `--user` install even when invoked as root (R2-10).
+    if [ "$INSTALL_MODE" = "user" ]; then
+        info "User install selected (--user); skipping system service and host-wide policy writes."
+        PROTECTION_STATE="not installed (--user)"
+        return
+    fi
     if [ "$(id -u)" != "0" ] && [ "$MAYBE_SUDO" != "sudo" ]; then
         warn "Default protection needs a system install (root). Installed the scanner only."
         echo "  To turn protection on, re-run as root:"
@@ -499,10 +505,13 @@ EOF
 EOF
     fi
 
-    # The protection notices of each desktop session (sd agent): what was
-    # refused, stopped or put back, and the "Trust this program" button.
-    $MAYBE_SUDO install -d -m 0755 /etc/xdg/autostart
-    $MAYBE_SUDO tee /etc/xdg/autostart/prx-sd-agent.desktop >/dev/null <<EOF
+    # Desktop notice autostart and LibreOffice macro policy are only written
+    # when default protection is not disabled via `--no-protection` (R2-10).
+    if [ "$NO_PROTECTION" != "1" ]; then
+        # The protection notices of each desktop session (sd agent): what was
+        # refused, stopped or put back, and the "Trust this program" button.
+        $MAYBE_SUDO install -d -m 0755 /etc/xdg/autostart
+        $MAYBE_SUDO tee /etc/xdg/autostart/prx-sd-agent.desktop >/dev/null <<EOF
 [Desktop Entry]
 Type=Application
 Name=PRX-SD protection notices
@@ -514,12 +523,12 @@ NoDisplay=true
 X-GNOME-Autostart-enabled=true
 EOF
 
-    # LibreOffice macro security (as packaged): macros in a downloaded
-    # document never run, and no profile or program can lower that.
-    local lo
-    for lo in /usr/lib/libreoffice /usr/lib64/libreoffice; do
-        if [ -d "$lo/share/registry" ]; then
-            $MAYBE_SUDO tee "$lo/share/registry/prx-sd.xcd" >/dev/null <<'EOF'
+        # LibreOffice macro security (as packaged): macros in a downloaded
+        # document never run, and no profile or program can lower that.
+        local lo
+        for lo in /usr/lib/libreoffice /usr/lib64/libreoffice; do
+            if [ -d "$lo/share/registry" ]; then
+                $MAYBE_SUDO tee "$lo/share/registry/prx-sd.xcd" >/dev/null <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- PRX-SD default protection: LibreOffice macro security (very high, no trusted locations, finalized). -->
 <oor:data xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:oor="http://openoffice.org/2001/registry">
@@ -538,9 +547,12 @@ EOF
   </oor:component-data>
 </oor:data>
 EOF
-            $MAYBE_SUDO chmod 644 "$lo/share/registry/prx-sd.xcd"
-        fi
-    done
+                $MAYBE_SUDO chmod 644 "$lo/share/registry/prx-sd.xcd"
+            fi
+        done
+    else
+        info "Skipping desktop autostart and LibreOffice policy writes (--no-protection)."
+    fi
 
     $MAYBE_SUDO systemctl daemon-reload
     success "Systemd service installed at ${service_file}"

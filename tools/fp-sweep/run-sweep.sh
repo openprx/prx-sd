@@ -123,7 +123,11 @@ commit="$(git -C "$here" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 } >"$out"
 echo "wrote $out" >&2
 
-# 4. A broken sweep must never pass as "no new suspicious".
+# 4. A broken or empty sweep must never pass as "no new suspicious" (R2-09).
+if [ "${total:-0}" -eq 0 ]; then
+    echo "FAIL: selected 0 files from roots (${roots[*]}); empty corpus cannot pass" >&2
+    exit 1
+fi
 bad="$(awk -F '\t' '!/^#/ && $4 == "PARSE_ERROR" { n++ } END { print n + 0 }' "$out")"
 if [ $((bad * 100)) -gt $((total * 5)) ]; then
     echo "FAIL: $bad of $total selected files are PARSE_ERROR (more than 5%)" >&2

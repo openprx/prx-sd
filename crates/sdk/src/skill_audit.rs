@@ -295,6 +295,7 @@ pub fn verify_before_load(
 pub enum AgentArtifactKind {
     AgentConfig,
     SkillBundleFile,
+    Unclassified,
 }
 
 /// Minimal-metadata inventory record (AG01). Intentionally omits file contents
@@ -307,9 +308,64 @@ pub struct AgentInventoryItem {
     pub size_bytes: u64,
 }
 
+fn is_inside_skill_bundle(root: &Path, file_path: &Path, rel_norm: &str) -> bool {
+    let lower = rel_norm.to_ascii_lowercase();
+    if lower == "skill.md"
+        || lower.ends_with("/skill.md")
+        || lower.starts_with("skills/")
+        || lower.contains("/skills/")
+        || lower.starts_with(".skills/")
+        || lower.contains("/.skills/")
+    {
+        return true;
+    }
+    let mut cur = file_path.parent();
+    while let Some(dir) = cur {
+        if dir.join("SKILL.md").is_file() || dir.join("skill.md").is_file() {
+            return true;
+        }
+        if dir == root {
+            break;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+fn is_known_agent_config(rel_norm: &str) -> bool {
+    let lower = rel_norm.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or("");
+    if matches!(
+        file_name,
+        "agent.toml"
+            | "agent.json"
+            | "agent.yaml"
+            | "agent.yml"
+            | "agents.md"
+            | "claude.md"
+            | "gemini.md"
+            | "mcp.json"
+            | ".mcp.json"
+            | ".cursorrules"
+            | "copilot-instructions.md"
+    ) {
+        return true;
+    }
+    let components: Vec<&str> = lower.split('/').collect();
+    components
+        .iter()
+        .any(|c| matches!(*c, ".claude" | ".gemini" | ".codex" | ".cursor" | ".agents" | ".agent"))
+}
+
 /// Discover agent configuration and skill files under `root`, recording only
 /// minimal metadata (relative path, kind, SHA-256, byte length) and never
-/// exporting file contents or credentials (AG01).
+/// exporting file contents or credentials (AG01, R3-07).
+///
+/// Classification is invariant to whether `root` is a workspace directory or a
+/// nested skill bundle directory: files belonging to any directory containing
+/// `SKILL.md` (or under `skills/`) always classify as `SkillBundleFile`, known
+/// agent configuration files classify as `AgentConfig`, and ordinary unrelated
+/// files classify as `Unclassified`.
 pub fn discover_agent_inventory(root: &Path) -> Result<Vec<AgentInventoryItem>> {
     let mut items = Vec::new();
     for entry in WalkDir::new(root).follow_links(false) {
@@ -322,11 +378,12 @@ pub fn discover_agent_inventory(root: &Path) -> Result<Vec<AgentInventoryItem>> 
             .strip_prefix(root)
             .with_context(|| format!("failed to strip prefix from {}", path.display()))?;
         let rel_norm = normalize_relative_path(rel);
-        let lower = rel_norm.to_ascii_lowercase();
-        let kind = if lower.contains("skill") {
+        let kind = if is_inside_skill_bundle(root, path, &rel_norm) {
             AgentArtifactKind::SkillBundleFile
-        } else {
+        } else if is_known_agent_config(&rel_norm) {
             AgentArtifactKind::AgentConfig
+        } else {
+            AgentArtifactKind::Unclassified
         };
         let (sha256, size_bytes) = hash_file_sha256(path)?;
         items.push(AgentInventoryItem {
@@ -779,5 +836,47 @@ mod tests {
         let parsed: SkillApprovalAuditEntry =
             serde_json::from_str(std::fs::read_to_string(&audit_log).unwrap().trim()).unwrap();
         assert_eq!(parsed.action, ApprovalActionKind::Deny);
+    }
+
+    #[test]
+    fn r3_07_inventory_classification_is_root_invariant_and_excludes_ordinary_notes_from_agent_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let bundle = root.join("skills/paint");
+        std::fs::create_dir_all(bundle.join("scripts")).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/meeting.txt"), "Project meeting").unwrap();
+        std::fs::write(root.join("agent.toml"), "style='ordinary'").unwrap();
+        std::fs::write(bundle.join("SKILL.md"), "# Paint").unwrap();
+        std::fs::write(bundle.join("scripts/colour.txt"), "blue").unwrap();
+
+        let ws_items = discover_agent_inventory(root).unwrap();
+        let kind_of =
+            |items: &[AgentInventoryItem], path: &str| items.iter().find(|i| i.relative_path == path).map(|i| i.kind);
+        assert_eq!(kind_of(&ws_items, "agent.toml"), Some(AgentArtifactKind::AgentConfig));
+        assert_eq!(
+            kind_of(&ws_items, "notes/meeting.txt"),
+            Some(AgentArtifactKind::Unclassified)
+        );
+        assert_eq!(
+            kind_of(&ws_items, "skills/paint/SKILL.md"),
+            Some(AgentArtifactKind::SkillBundleFile)
+        );
+        assert_eq!(
+            kind_of(&ws_items, "skills/paint/scripts/colour.txt"),
+            Some(AgentArtifactKind::SkillBundleFile)
+        );
+
+        // Scanning the skill bundle directory directly MUST yield the exact same
+        // SkillBundleFile classification for scripts/colour.txt (root-invariant).
+        let bundle_items = discover_agent_inventory(&bundle).unwrap();
+        assert_eq!(
+            kind_of(&bundle_items, "SKILL.md"),
+            Some(AgentArtifactKind::SkillBundleFile)
+        );
+        assert_eq!(
+            kind_of(&bundle_items, "scripts/colour.txt"),
+            Some(AgentArtifactKind::SkillBundleFile)
+        );
     }
 }

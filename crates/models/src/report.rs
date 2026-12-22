@@ -548,9 +548,16 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
                 )
             };
 
+        let structure_valid = !matches!(
+            out.analysis.facts.coverage,
+            CoverageFacts::NotValidated {
+                reason: crate::facts::CoverageGap::StructureInvalid
+            }
+        );
         let content_verified = out.full_sha256.is_some()
             && out.unchanged_verified
             && is_verifiable_weight_format(out.format)
+            && structure_valid
             && coverage == "complete";
         let decision = if !findings.is_empty() || coverage != "complete" {
             "review".to_string()
@@ -609,11 +616,14 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
 
     // Directory / repository scan with shard reconciliation (M1 + M2).
     let mut dir_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut has_nested_subdirs = false;
     let rd = std::fs::read_dir(path).map_err(|e| format!("failed to read directory {}: {e}", path.display()))?;
     for entry in rd {
         let entry = entry.map_err(|e| format!("failed to read directory entry: {e}"))?;
         let p = entry.path();
-        if p.is_file()
+        if p.is_dir() {
+            has_nested_subdirs = true;
+        } else if p.is_file()
             && let Some(name) = p.file_name().and_then(|n| n.to_str())
         {
             dir_files.insert(name.to_string(), p);
@@ -677,6 +687,7 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
     }
 
     if let Some(shards) = &expected_shards {
+        let mut shard_tensors_list: Vec<crate::safetensors::ShardTensors> = Vec::new();
         for shard in shards {
             let Some(shard_path) = dir_files.get(shard) else {
                 missing.push(shard.clone());
@@ -691,6 +702,20 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
                     total_read = total_read.saturating_add(out.bytes_read);
                     peak_mem = peak_mem.max(out.peak_memory_bytes);
                     duplicate_tensors.extend(out.duplicate_tensors);
+                    if let FormatFacts::Safetensors(st) = &out.analysis.facts.detail {
+                        shard_tensors_list.push(crate::safetensors::ShardTensors {
+                            file: shard.clone(),
+                            tensors: st.tensors.iter().map(|t| t.name.clone()).collect(),
+                        });
+                    }
+                    if matches!(
+                        out.analysis.facts.coverage,
+                        CoverageFacts::NotValidated {
+                            reason: crate::facts::CoverageGap::StructureInvalid
+                        }
+                    ) {
+                        all_content_verified = false;
+                    }
                     findings.extend(project_findings(
                         &out.analysis.findings,
                         Some(shard),
@@ -725,6 +750,52 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
                 }
             }
         }
+        // Reconcile actual parsed shard headers against `weight_map` via
+        // `analyse_safetensors_index` so swapped tensors, missing shards, and
+        // cross-shard duplicate tensors preserve `PM-ST-010` findings (R2-02).
+        if let Some((idx_name, idx_path)) = &index_file
+            && let Ok(idx_file) = File::open(idx_path)
+        {
+            let idx_budget = make_budget(opts);
+            if let Ok(idx_src) = FdSource::new(idx_file, idx_name, Arc::clone(&idx_budget)) {
+                let ctx = ShardContext {
+                    entries: Some(dir_files.keys().cloned().collect()),
+                    shards: Some(shard_tensors_list.clone()),
+                };
+                match analyse_safetensors_index(&idx_src, &ctx, &idx_budget) {
+                    Ok(idx_analysis) => {
+                        total_read = total_read.saturating_add(idx_budget.bytes_read());
+                        peak_mem = peak_mem.max(idx_budget.memory_peak());
+                        findings.extend(project_findings(
+                            &idx_analysis.findings,
+                            Some(idx_name),
+                            catalogue.as_ref(),
+                        ));
+                        if let Some(limit) = idx_analysis.incomplete {
+                            incomplete.push(format!("{idx_name}:{limit}"));
+                        }
+                    }
+                    Err(e) => {
+                        all_content_verified = false;
+                        incomplete.push(format!("index_unread:{idx_name}:{e}"));
+                    }
+                }
+            }
+        }
+        // Record any tensor names physically held in more than one shard.
+        let mut cross_shard_owners: BTreeMap<&str, usize> = BTreeMap::new();
+        for st in &shard_tensors_list {
+            let unique_in_shard: BTreeSet<&str> = st.tensors.iter().map(String::as_str).collect();
+            for tensor in unique_in_shard {
+                let count = cross_shard_owners.entry(tensor).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+        }
+        for (tensor, count) in cross_shard_owners {
+            if count > 1 && !duplicate_tensors.iter().any(|d| d == tensor) {
+                duplicate_tensors.push(tensor.to_string());
+            }
+        }
         let idx_name = index_file.as_ref().map(|(n, _)| n.as_str());
         for name in dir_files.keys() {
             if !shards.contains(name) && Some(name.as_str()) != idx_name {
@@ -754,6 +825,16 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
                     total_read = total_read.saturating_add(out.bytes_read);
                     peak_mem = peak_mem.max(out.peak_memory_bytes);
                     duplicate_tensors.extend(out.duplicate_tensors);
+                    if is_verifiable_weight_format(out.format)
+                        && matches!(
+                            out.analysis.facts.coverage,
+                            CoverageFacts::NotValidated {
+                                reason: crate::facts::CoverageGap::StructureInvalid
+                            }
+                        )
+                    {
+                        all_content_verified = false;
+                    }
                     findings.extend(project_findings(&out.analysis.findings, Some(name), catalogue.as_ref()));
                     if let Some(ref digest) = out.full_sha256 {
                         shard_sha256.insert(name.clone(), digest.clone());
@@ -800,6 +881,9 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
         incomplete.push("no_verifiable_weights".to_string());
     } else if checked.is_empty() && findings.is_empty() && incomplete.is_empty() {
         incomplete.push("no_model_files_verified".to_string());
+    }
+    if has_nested_subdirs && (empty_directory || no_verifiable_weights) {
+        incomplete.push("nested_subdirectories_not_scanned".to_string());
     }
     let coverage = if expected.is_none()
         || no_files_verified
@@ -1123,5 +1207,111 @@ mod tests {
                 baseline_decision = Some(rep.decision);
             }
         }
+    }
+
+    #[test]
+    fn r2_02_safetensors_index_detects_swapped_and_duplicate_tensors_across_all_profiles() {
+        let index_json = r#"{"metadata":{"total_size":8},"weight_map":{"a":"s1.safetensors","b":"s2.safetensors"}}"#;
+
+        // 1. Valid indexed pair passes cleanly across Quick/Standard/Deep.
+        let valid_dir = tempfile::tempdir().unwrap();
+        std::fs::write(valid_dir.path().join("model.safetensors.index.json"), index_json).unwrap();
+        std::fs::write(valid_dir.path().join("s1.safetensors"), minimal_safetensors_bytes("a")).unwrap();
+        std::fs::write(valid_dir.path().join("s2.safetensors"), minimal_safetensors_bytes("b")).unwrap();
+        for profile in [Profile::Quick, Profile::Standard, Profile::Deep] {
+            let opts = ModelScanOptions {
+                profile,
+                compute_full_sha256: true,
+                ..ModelScanOptions::default()
+            };
+            let rep = scan_model_path(valid_dir.path(), &opts).unwrap();
+            assert_eq!(rep.coverage, "complete", "{profile:?}");
+            assert_eq!(rep.decision, "allow_observe", "{profile:?}");
+            assert!(rep.findings.is_empty(), "{profile:?}: {:?}", rep.findings);
+            assert!(rep.content_verified, "{profile:?}");
+        }
+
+        // 2. Swapped tensor ownership across shards MUST emit PM-ST-010 and decision=review.
+        let swapped_dir = tempfile::tempdir().unwrap();
+        std::fs::write(swapped_dir.path().join("model.safetensors.index.json"), index_json).unwrap();
+        std::fs::write(
+            swapped_dir.path().join("s1.safetensors"),
+            minimal_safetensors_bytes("b"),
+        )
+        .unwrap();
+        std::fs::write(
+            swapped_dir.path().join("s2.safetensors"),
+            minimal_safetensors_bytes("a"),
+        )
+        .unwrap();
+        for profile in [Profile::Quick, Profile::Standard, Profile::Deep] {
+            let opts = ModelScanOptions {
+                profile,
+                compute_full_sha256: true,
+                ..ModelScanOptions::default()
+            };
+            let rep = scan_model_path(swapped_dir.path(), &opts).unwrap();
+            assert_eq!(
+                rep.findings.iter().filter(|f| f.rule_id == "PM-ST-010").count(),
+                2,
+                "{profile:?}: {:?}",
+                rep.findings
+            );
+            assert_eq!(rep.decision, "review", "{profile:?}");
+            assert_eq!(rep.reason, "static_findings_observed", "{profile:?}");
+        }
+
+        // 3. Same tensor duplicated in both shards MUST emit PM-ST-010 + duplicate_tensors + review.
+        let dup_dir = tempfile::tempdir().unwrap();
+        std::fs::write(dup_dir.path().join("model.safetensors.index.json"), index_json).unwrap();
+        std::fs::write(dup_dir.path().join("s1.safetensors"), minimal_safetensors_bytes("a")).unwrap();
+        std::fs::write(dup_dir.path().join("s2.safetensors"), minimal_safetensors_bytes("a")).unwrap();
+        for profile in [Profile::Quick, Profile::Standard, Profile::Deep] {
+            let opts = ModelScanOptions {
+                profile,
+                compute_full_sha256: true,
+                ..ModelScanOptions::default()
+            };
+            let rep = scan_model_path(dup_dir.path(), &opts).unwrap();
+            assert_eq!(
+                rep.findings.iter().filter(|f| f.rule_id == "PM-ST-010").count(),
+                2,
+                "{profile:?}: {:?}",
+                rep.findings
+            );
+            assert!(rep.duplicate_tensors.iter().any(|t| t == "a"), "{profile:?}");
+            assert_eq!(rep.decision, "review", "{profile:?}");
+        }
+
+        // 4. Plain text masquerading as `.safetensors` MUST NOT claim content_verified=true.
+        let fake_dir = tempfile::tempdir().unwrap();
+        let fake_path = fake_dir.path().join("plain.safetensors");
+        std::fs::write(&fake_path, b"not a valid safetensors binary").unwrap();
+        let opts = ModelScanOptions {
+            compute_full_sha256: true,
+            ..ModelScanOptions::default()
+        };
+        let rep = scan_model_path(&fake_path, &opts).unwrap();
+        assert!(
+            !rep.content_verified,
+            "invalid structure must not claim content_verified"
+        );
+        assert_eq!(rep.decision, "review");
+
+        // 5. Nested weights inside subdirectory MUST explicitly report nested_subdirectories_not_scanned.
+        let nested_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(nested_dir.path().join("sub")).unwrap();
+        std::fs::write(
+            nested_dir.path().join("sub/weights.safetensors"),
+            minimal_safetensors_bytes("w"),
+        )
+        .unwrap();
+        let rep = scan_model_path(nested_dir.path(), &opts).unwrap();
+        assert!(!rep.content_verified);
+        assert!(
+            rep.incomplete.iter().any(|s| s == "nested_subdirectories_not_scanned"),
+            "{:?}",
+            rep.incomplete
+        );
     }
 }

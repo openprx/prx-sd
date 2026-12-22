@@ -43,6 +43,10 @@ pub struct Field {
     pub nested: Option<&'static str>,
 }
 
+/// Canonical validated byte range for `max_file_size` across Core, CLI, SDK,
+/// and TUI (`1 KiB..=4 GiB`, R2-13).
+pub const MAX_FILE_SIZE_RANGE: std::ops::RangeInclusive<u64> = 1024..=(4 * 1024 * 1024 * 1024);
+
 /// `max_file_size`: the largest file scanned, in bytes.
 pub const MAX_FILE_SIZE: Field = Field {
     flat: "max_file_size",
@@ -347,8 +351,14 @@ pub fn apply_validated_patch(
         "max_file_size" | "scan.max_file_size" => {
             let n = value
                 .as_u64()
-                .filter(|&n| n > 0)
-                .ok_or_else(|| "max_file_size must be a positive integer (bytes)".to_string())?;
+                .filter(|n| MAX_FILE_SIZE_RANGE.contains(n))
+                .ok_or_else(|| {
+                    format!(
+                        "max_file_size must be an integer between {} and {} (bytes)",
+                        MAX_FILE_SIZE_RANGE.start(),
+                        MAX_FILE_SIZE_RANGE.end()
+                    )
+                })?;
             doc.insert("max_file_size".to_string(), Value::from(n));
             remove_nested_scan_key(doc, "max_file_size");
             Ok(EffectiveFieldReport {

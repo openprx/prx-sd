@@ -155,6 +155,10 @@ PRX-SD provides 20+ commands. Here are the most common ones:
 | `sd dns-proxy` | Local DNS proxy with filtering |
 | `sd info` | Engine and database info |
 | `sd status` | Daemon status |
+| `sd model scan <PATH>` | Statically inspect AI model files and repositories (`quick`\|`standard`\|`deep`) |
+| `sd recover [--list\|--dry-run]` | Recover files from default protection version stores (root) |
+| `sd shell-hook bash\|zsh\|check` | Pre-execution warning hook for download-to-shell commands |
+| `sd agent [--list]` | Show or list desktop protection notices |
 | `sd self-update --check-only` | Check for a newer `sd` release (installing it is done with the install script or a package manager) |
 
 See [CLI Reference](docs/CLI.md) for the full command documentation.

@@ -757,12 +757,12 @@ async fn main() -> Result<()> {
         }
     }
 
-    // The shell hook runs before command lines: no data directory, no state.
+    // The shell hook runs before command lines: no data directory setup or writes.
     if let Commands::ShellHook { action } = &cli.command {
         match action {
             ShellHookAction::Bash => commands::shell_hook::run_snippet(commands::shell_hook::Shell::Bash),
             ShellHookAction::Zsh => commands::shell_hook::run_snippet(commands::shell_hook::Shell::Zsh),
-            ShellHookAction::Check { line } => commands::shell_hook::run_check(line),
+            ShellHookAction::Check { line } => commands::shell_hook::run_check(line, &cli.data_dir_path()).await,
         }
         return Ok(());
     }

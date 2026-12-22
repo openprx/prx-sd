@@ -5,7 +5,7 @@ _sd_completions() {
     local cur prev words cword
     _init_completion || return
 
-    local commands="scan monitor quarantine update config info import"
+    local commands="scan monitor quarantine update config info import model recover shell-hook agent"
     local quarantine_actions="list restore delete delete-all stats"
     local config_actions="show set reset"
     local global_opts="--log-level --data-dir --help --version"
@@ -140,6 +140,32 @@ _sd_completions() {
                 COMPREPLY=($(compgen -W "${global_opts}" -- "${cur}"))
             else
                 _filedir
+            fi
+            ;;
+        model)
+            if [ "${cword}" -eq 2 ]; then
+                COMPREPLY=($(compgen -W "scan" -- "${cur}"))
+            elif [[ "${prev}" == "--profile" ]]; then
+                COMPREPLY=($(compgen -W "quick standard deep" -- "${cur}"))
+            elif [[ "${cur}" == -* ]]; then
+                COMPREPLY=($(compgen -W "--json --profile --verify-content ${global_opts}" -- "${cur}"))
+            else
+                _filedir
+            fi
+            ;;
+        recover)
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=($(compgen -W "--list --dry-run --json ${global_opts}" -- "${cur}"))
+            fi
+            ;;
+        shell-hook)
+            if [ "${cword}" -eq 2 ]; then
+                COMPREPLY=($(compgen -W "bash zsh check" -- "${cur}"))
+            fi
+            ;;
+        agent)
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=($(compgen -W "--list ${global_opts}" -- "${cur}"))
             fi
             ;;
     esac

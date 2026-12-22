@@ -13,6 +13,10 @@ _sd() {
         'config:Manage engine configuration'
         'info:Display engine version and system info'
         'import:Import hash signatures from a blocklist file'
+        'model:Inspect AI model files and repositories statically'
+        'recover:Recover files from version stores'
+        'shell-hook:Emit or run download-to-shell warning hook'
+        'agent:Show protection notices for the current desktop user'
     )
 
     local -a global_opts
@@ -140,6 +144,32 @@ _sd() {
                 import)
                     _arguments \
                         '1:blocklist file:_files' \
+                        "${global_opts[@]}"
+                    ;;
+                model)
+                    _arguments \
+                        '1:action:(scan)' \
+                        '2:path:_files' \
+                        '--json[Output sd.model-report/1 JSON]' \
+                        '--profile[Scan budget profile]:profile:(quick standard deep)' \
+                        '--verify-content[Verify full-file digests]' \
+                        "${global_opts[@]}"
+                    ;;
+                recover)
+                    _arguments \
+                        '--list[List recoverable trees]' \
+                        '--dry-run[Show recovery plan without modifying files]' \
+                        '--json[Output JSON]' \
+                        "${global_opts[@]}"
+                    ;;
+                shell-hook)
+                    _arguments \
+                        '1:action:(bash zsh check)' \
+                        "${global_opts[@]}"
+                    ;;
+                agent)
+                    _arguments \
+                        '--list[List recent protection notices]' \
                         "${global_opts[@]}"
                     ;;
             esac

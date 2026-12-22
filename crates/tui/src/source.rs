@@ -114,7 +114,15 @@ impl Source for SdkSource {
             Call::QuarantineDeleteAll => Reply::QuarantineDeletedAll(self.sdk.quarantine_delete_all().await),
             Call::EngineInfo => Reply::EngineInfoLoaded(self.sdk.engine_info().await.map(Box::new)),
             Call::SettingsLoad => Reply::SettingsLoaded(self.sdk.settings().await.map(Box::new)),
-            Call::SaveSettings(patch) => Reply::SettingsSaved(self.sdk.save_settings(*patch).await.map(Box::new)),
+            Call::SaveSettings(patch) => {
+                let result = self
+                    .sdk
+                    .save_settings_with_receipt(*patch)
+                    .await
+                    .and_then(prx_sd_sdk::SettingsApplyReceipt::into_adopted_settings)
+                    .map(Box::new);
+                Reply::SettingsSaved(result)
+            }
             Call::AdblockLoad => Reply::AdblockLoaded {
                 status: self.sdk.adblock_status().await.map(Box::new),
                 log: self.sdk.adblock_log(crate::screens::network::LOG_LIMIT).await,

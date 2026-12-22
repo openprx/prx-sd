@@ -49,6 +49,13 @@ pub struct ConsumerAck {
     pub consecutive_failures: u32,
     pub next_retry_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    /// Last error recorded against a previous generation before a new
+    /// generation was installed (preserved for operator audit, R3-05).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_error: Option<String>,
+    /// Generation against which `consecutive_failures` applies (R3-05).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_generation: Option<String>,
 }
 
 impl ConsumerAck {
@@ -62,6 +69,8 @@ impl ConsumerAck {
             consecutive_failures: 0,
             next_retry_at: None,
             last_error: None,
+            prior_error: None,
+            failed_generation: None,
         }
     }
 }
@@ -83,14 +92,23 @@ impl ReloadLedger {
     /// Record a generation successfully committed to disk.
     pub fn record_installed(&mut self, generation: impl Into<String>) {
         let gen_id = generation.into();
+        let changed = self.installed_generation.as_deref() != Some(gen_id.as_str());
         if self.desired_generation.is_none() {
             self.desired_generation = Some(gen_id.clone());
         }
         self.installed_generation = Some(gen_id);
-        // Reset backoff timers when a newer generation arrives on disk so
-        // consumers attempt to load it immediately.
+        // Reset per-generation retry/failure state when a newer generation
+        // arrives on disk so consumers start in PendingReload before their
+        // first attempt while preserving prior errors for audit (R3-05).
         for ack in self.consumers.values_mut() {
             ack.next_retry_at = None;
+            if changed {
+                if let Some(prev_err) = ack.last_error.clone() {
+                    ack.prior_error = Some(prev_err);
+                }
+                ack.consecutive_failures = 0;
+                ack.failed_generation = None;
+            }
         }
     }
 
@@ -132,21 +150,40 @@ impl ReloadLedger {
     }
 
     /// Record that `consumer` successfully loaded `generation` at `now`.
+    ///
+    /// Stale out-of-order acknowledgements with an earlier timestamp or an
+    /// older generation after the installed generation was already confirmed
+    /// are ignored so delayed messages never regress convergence state (R3-04).
     pub fn ack_loaded(&mut self, consumer: ConsumerKind, generation: impl Into<String>, now: DateTime<Utc>) {
+        let gen_id = generation.into();
+        let installed = self.installed_generation.clone();
         let entry = self
             .consumers
             .entry(consumer)
             .or_insert_with(|| ConsumerAck::new(consumer));
-        entry.loaded_generation = Some(generation.into());
+        if let Some(prev_at) = entry.last_attempt_at
+            && now < prev_at
+        {
+            return;
+        }
+        if installed.is_some()
+            && entry.loaded_generation == installed
+            && entry.loaded_generation.as_deref() != Some(gen_id.as_str())
+        {
+            return;
+        }
+        entry.loaded_generation = Some(gen_id);
         entry.last_attempt_at = Some(now);
         entry.consecutive_failures = 0;
         entry.next_retry_at = None;
         entry.last_error = None;
+        entry.failed_generation = None;
     }
 
     /// Record a failed reload for `consumer` at `now`, keeping its previously
     /// loaded snapshot intact and scheduling an exponential backoff retry.
     pub fn ack_failed(&mut self, consumer: ConsumerKind, error: impl Into<String>, now: DateTime<Utc>) {
+        let installed = self.installed_generation.clone();
         let entry = self
             .consumers
             .entry(consumer)
@@ -157,6 +194,7 @@ impl ReloadLedger {
         let secs = BASE_BACKOFF_SECS.saturating_mul(1_i64 << shift).min(MAX_BACKOFF_SECS);
         entry.next_retry_at = Some(now + Duration::seconds(secs));
         entry.last_error = Some(error.into());
+        entry.failed_generation = installed;
     }
 
     /// Compute the aggregate convergence state across all registered consumers.
@@ -416,5 +454,61 @@ mod tests {
         // Retry succeeds -> Current.
         ledger.ack_loaded(ConsumerKind::Monitor, "gen-2", t0 + Duration::seconds(30));
         assert_eq!(ledger.overall_state(), ReloadState::Current);
+    }
+
+    #[test]
+    fn r3_04_and_r3_05_stale_ack_and_new_generation_pending_state() {
+        let t0 = Utc::now();
+        let t1 = t0 + Duration::seconds(5);
+        let mut ledger = ReloadLedger::default();
+        for kind in [
+            ConsumerKind::Daemon,
+            ConsumerKind::Monitor,
+            ConsumerKind::Sdk,
+            ConsumerKind::DnsProxy,
+        ] {
+            ledger.register_consumer(kind, Some("g1".into()));
+        }
+        ledger.record_desired("g2");
+        ledger.record_installed("g2");
+
+        // R3-05: g2 reload fails, then g3 is installed -> before g3 is attempted,
+        // overall state MUST be PendingReload (not inherited ReloadFailed),
+        // retry is due immediately, and historical error remains inspectable.
+        ledger.ack_failed(ConsumerKind::Monitor, "g2 read failed", t0);
+        assert_eq!(ledger.overall_state(), ReloadState::ReloadFailed);
+        ledger.record_desired("g3");
+        ledger.record_installed("g3");
+        assert_eq!(ledger.overall_state(), ReloadState::PendingReload);
+        assert!(ledger.needs_reload(ConsumerKind::Monitor, t0));
+        assert_eq!(
+            ledger
+                .consumers
+                .get(&ConsumerKind::Monitor)
+                .and_then(|c| c.prior_error.as_deref()),
+            Some("g2 read failed")
+        );
+
+        // R3-04: all four consumers confirm g3 at t1 -> Current.
+        // A delayed older g2 ack with earlier timestamp t0 MUST NOT regress to PartialApply.
+        for kind in [
+            ConsumerKind::Daemon,
+            ConsumerKind::Monitor,
+            ConsumerKind::Sdk,
+            ConsumerKind::DnsProxy,
+        ] {
+            ledger.ack_loaded(kind, "g3", t1);
+        }
+        assert_eq!(ledger.overall_state(), ReloadState::Current);
+        ledger.ack_loaded(ConsumerKind::Monitor, "g2", t0);
+        assert_eq!(ledger.overall_state(), ReloadState::Current);
+        assert_eq!(
+            ledger
+                .consumers
+                .get(&ConsumerKind::Monitor)
+                .and_then(|c| c.loaded_generation.as_deref()),
+            Some("g3")
+        );
+        assert!(UpdatePipelineReceipt::from_engine_loaded("g3", Some("g2".into()), &ledger, t1).is_some());
     }
 }

@@ -710,9 +710,34 @@ impl Sdk {
     /// and modification time are recorded with the entry.
     pub async fn quarantine_add(&self, path: &Path, threat_name: &str) -> Result<QuarantineId, SdkError> {
         let dir = self.quarantine_dir();
+        let audit_dir = self.inner.paths.audit.as_path().to_path_buf();
         let path = path.to_path_buf();
         let threat_name = threat_name.to_string();
-        blocking(move || add_blocking(&dir, &path, &threat_name, AddOptions::new())).await
+        blocking(move || {
+            let res = add_blocking(&dir, &path, &threat_name, AddOptions::new());
+            match &res {
+                Ok(id) => record_sdk_quarantine_receipt(
+                    &audit_dir,
+                    prx_sd_remediation::QuarantineOpKind::Quarantine,
+                    prx_sd_remediation::ActionState::Succeeded,
+                    Some(id.to_string()),
+                    Some(path.display().to_string()),
+                    true,
+                    None,
+                ),
+                Err(err) => record_sdk_quarantine_receipt(
+                    &audit_dir,
+                    prx_sd_remediation::QuarantineOpKind::Quarantine,
+                    sdk_error_action_state(err),
+                    None,
+                    Some(path.display().to_string()),
+                    false,
+                    Some(err.to_string()),
+                ),
+            }
+            res
+        })
+        .await
     }
 
     /// Quarantine the file of a scan finding (contract A15, A25).
@@ -742,7 +767,28 @@ impl Sdk {
         blocking(move || {
             let max_len = load_scan_config(&data_dir, &config_file)?.max_file_size;
             let options = AddOptions::new().expect_if(stamp).max_len(max_len);
-            add_audited(&dir, &audit_dir, &path, &threat_name, options, &threat)
+            let res = add_audited(&dir, &audit_dir, &path, &threat_name, options, &threat);
+            match &res {
+                Ok(id) => record_sdk_quarantine_receipt(
+                    &audit_dir,
+                    prx_sd_remediation::QuarantineOpKind::Quarantine,
+                    prx_sd_remediation::ActionState::Succeeded,
+                    Some(id.to_string()),
+                    Some(path.display().to_string()),
+                    true,
+                    None,
+                ),
+                Err(err) => record_sdk_quarantine_receipt(
+                    &audit_dir,
+                    prx_sd_remediation::QuarantineOpKind::Quarantine,
+                    sdk_error_action_state(err),
+                    None,
+                    Some(path.display().to_string()),
+                    false,
+                    Some(err.to_string()),
+                ),
+            }
+            res
         })
         .await
     }
@@ -777,17 +823,77 @@ impl Sdk {
         options: RestoreOptions,
     ) -> Result<RestoreReport, SdkError> {
         let dir = self.quarantine_dir();
-        blocking(move || restore_blocking(&dir, id, &target, options)).await
+        let audit_dir = self.inner.paths.audit.as_path().to_path_buf();
+        blocking(move || {
+            let target_label = match &target {
+                RestoreTarget::Original => None,
+                RestoreTarget::Path(p) => Some(p.display().to_string()),
+            };
+            let res = restore_blocking(&dir, id, &target, options);
+            match &res {
+                Ok(report) => record_sdk_quarantine_receipt(
+                    &audit_dir,
+                    prx_sd_remediation::QuarantineOpKind::Restore,
+                    prx_sd_remediation::ActionState::Succeeded,
+                    Some(id.to_string()),
+                    Some(report.path.as_path().display().to_string()),
+                    false,
+                    None,
+                ),
+                Err(err) => {
+                    // Check whether the entry is still preserved in the vault.
+                    let preserved = open_with_entry(&dir, id).is_ok();
+                    record_sdk_quarantine_receipt(
+                        &audit_dir,
+                        prx_sd_remediation::QuarantineOpKind::Restore,
+                        sdk_error_action_state(err),
+                        Some(id.to_string()),
+                        target_label,
+                        preserved,
+                        Some(err.to_string()),
+                    );
+                }
+            }
+            res
+        })
+        .await
     }
 
     /// Permanently delete one entry.
     pub async fn quarantine_delete(&self, id: QuarantineId) -> Result<(), SdkError> {
         let dir = self.quarantine_dir();
+        let audit_dir = self.inner.paths.audit.as_path().to_path_buf();
         blocking(move || {
-            let (vault, _) = open_with_entry(&dir, id)?;
-            vault
-                .delete(id.0)
-                .map_err(|e| SdkError::engine("failed to delete entry", &e, Operation::WriteQuarantine, Some(&dir)))
+            let res = (|| {
+                let (vault, _) = open_with_entry(&dir, id)?;
+                vault
+                    .delete(id.0)
+                    .map_err(|e| SdkError::engine("failed to delete entry", &e, Operation::WriteQuarantine, Some(&dir)))
+            })();
+            match &res {
+                Ok(()) => record_sdk_quarantine_receipt(
+                    &audit_dir,
+                    prx_sd_remediation::QuarantineOpKind::Delete,
+                    prx_sd_remediation::ActionState::Succeeded,
+                    Some(id.to_string()),
+                    None,
+                    false,
+                    None,
+                ),
+                Err(err) => {
+                    let preserved = open_with_entry(&dir, id).is_ok();
+                    record_sdk_quarantine_receipt(
+                        &audit_dir,
+                        prx_sd_remediation::QuarantineOpKind::Delete,
+                        sdk_error_action_state(err),
+                        Some(id.to_string()),
+                        None,
+                        preserved,
+                        Some(err.to_string()),
+                    );
+                }
+            }
+            res
         })
         .await
     }
@@ -797,6 +903,7 @@ impl Sdk {
     /// contract A26).
     pub async fn quarantine_delete_all(&self) -> Result<DeleteAllReport, SdkError> {
         let dir = self.quarantine_dir();
+        let audit_dir = self.inner.paths.audit.as_path().to_path_buf();
         blocking(move || {
             let mut report = DeleteAllReport::default();
             let Some(vault) = open_existing(&dir)? else {
@@ -807,10 +914,30 @@ impl Sdk {
             })?;
             for (id, _) in entries {
                 match vault.delete(id) {
-                    Ok(()) => report.deleted += 1,
+                    Ok(()) => {
+                        report.deleted += 1;
+                        record_sdk_quarantine_receipt(
+                            &audit_dir,
+                            prx_sd_remediation::QuarantineOpKind::DeleteAll,
+                            prx_sd_remediation::ActionState::Succeeded,
+                            Some(id.to_string()),
+                            None,
+                            false,
+                            None,
+                        );
+                    }
                     Err(e) => {
                         let err =
                             SdkError::engine("failed to delete entry", &e, Operation::WriteQuarantine, Some(&dir));
+                        record_sdk_quarantine_receipt(
+                            &audit_dir,
+                            prx_sd_remediation::QuarantineOpKind::DeleteAll,
+                            prx_sd_remediation::ActionState::Failed,
+                            Some(id.to_string()),
+                            None,
+                            true,
+                            Some(err.to_string()),
+                        );
                         report.failed.push((QuarantineId(id), err.to_dto()));
                     }
                 }
@@ -826,6 +953,41 @@ impl Sdk {
             Ok(report)
         })
         .await
+    }
+}
+
+const fn sdk_error_action_state(err: &SdkError) -> prx_sd_remediation::ActionState {
+    match err {
+        SdkError::AlreadyExists { .. }
+        | SdkError::Refused { .. }
+        | SdkError::NeedsConfirmation { .. }
+        | SdkError::InvalidInput { .. }
+        | SdkError::NotSupported { .. } => prx_sd_remediation::ActionState::Refused,
+        _ => prx_sd_remediation::ActionState::Failed,
+    }
+}
+
+fn record_sdk_quarantine_receipt(
+    audit_dir: &Path,
+    operation: prx_sd_remediation::QuarantineOpKind,
+    state: prx_sd_remediation::ActionState,
+    quarantine_id: Option<String>,
+    target_path: Option<String>,
+    vault_preserved: bool,
+    reason: Option<String>,
+) {
+    let receipt_path = audit_dir.join("quarantine_receipts.jsonl");
+    let receipt = prx_sd_remediation::QuarantineReceipt::new(
+        operation,
+        state,
+        quarantine_id,
+        target_path,
+        "sdk",
+        vault_preserved,
+        reason,
+    );
+    if let Err(e) = receipt.append_jsonl(&receipt_path) {
+        tracing::warn!(error = %e, path = %receipt_path.display(), "failed to persist SDK quarantine receipt");
     }
 }
 

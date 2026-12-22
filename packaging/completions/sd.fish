@@ -18,6 +18,10 @@ complete -c sd -n __fish_use_subcommand -a update -d 'Check for and apply signat
 complete -c sd -n __fish_use_subcommand -a config -d 'Manage engine configuration'
 complete -c sd -n __fish_use_subcommand -a info -d 'Display engine info'
 complete -c sd -n __fish_use_subcommand -a import -d 'Import hash signatures from blocklist'
+complete -c sd -n __fish_use_subcommand -a model -d 'Inspect AI model files and repositories statically'
+complete -c sd -n __fish_use_subcommand -a recover -d 'Recover files from version stores'
+complete -c sd -n __fish_use_subcommand -a shell-hook -d 'Emit or run download-to-shell warning hook'
+complete -c sd -n __fish_use_subcommand -a agent -d 'Show protection notices for the current user'
 
 # scan
 complete -c sd -n '__fish_seen_subcommand_from scan' -rF -d 'Path to scan'
@@ -54,3 +58,20 @@ complete -c sd -n '__fish_seen_subcommand_from config; and __fish_seen_subcomman
 
 # import
 complete -c sd -n '__fish_seen_subcommand_from import' -rF -d 'Blocklist file'
+
+# model
+complete -c sd -n '__fish_seen_subcommand_from model; and not __fish_seen_subcommand_from scan' -a scan -d 'Scan an AI model file or repository'
+complete -c sd -n '__fish_seen_subcommand_from model; and __fish_seen_subcommand_from scan' -l json -d 'Output sd.model-report/1 JSON'
+complete -c sd -n '__fish_seen_subcommand_from model; and __fish_seen_subcommand_from scan' -l profile -d 'Scan budget profile' -xa 'quick standard deep'
+complete -c sd -n '__fish_seen_subcommand_from model; and __fish_seen_subcommand_from scan' -l verify-content -d 'Verify full-file digests'
+
+# recover
+complete -c sd -n '__fish_seen_subcommand_from recover' -l list -d 'List recoverable trees'
+complete -c sd -n '__fish_seen_subcommand_from recover' -l dry-run -d 'Show recovery plan without changing files'
+complete -c sd -n '__fish_seen_subcommand_from recover' -l json -d 'Output JSON'
+
+# shell-hook
+complete -c sd -n '__fish_seen_subcommand_from shell-hook; and not __fish_seen_subcommand_from bash zsh check' -a 'bash zsh check' -d 'Shell hook action'
+
+# agent
+complete -c sd -n '__fish_seen_subcommand_from agent' -l list -d 'List recent protection notices'

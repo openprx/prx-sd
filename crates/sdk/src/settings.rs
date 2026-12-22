@@ -32,7 +32,6 @@ use crate::path::SdkPath;
 use crate::{Sdk, blocking};
 
 const KIB: u64 = 1024;
-const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_EXCLUDES: usize = 1_000;
 const MAX_EXCLUDE_LEN: usize = 4_096;
 const MAX_URL_LEN: usize = 2_048;
@@ -90,25 +89,51 @@ pub struct Settings {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SettingsApplyState {
-    /// Saved atomically to `config.json` and local SDK engine cache invalidated,
+    /// Saved atomically to `config.json`, but the scan engine did not adopt the
+    /// disk file (for example because the data directory is untrusted on a
+    /// `nosuid`/shared filesystem) and continues to use built-in defaults.
+    SavedNotAdoptedByEngine,
+    /// Saved atomically to `config.json` and adopted by the local SDK engine,
     /// while a background service has not yet confirmed live reload.
     SavedPendingLiveReload,
-    /// Saved atomically to `config.json` and local SDK engine cache invalidated
-    /// with no running background service requiring reload.
+    /// Saved atomically to `config.json` and verified adopted by the local SDK
+    /// engine with no running background service requiring reload.
     SavedAndAppliedToLocalEngine,
 }
 
-/// Structured receipt returned by [`Sdk::save_settings_with_receipt`], ensuring
-/// UI/CLI callers never conflate disk persistence with live service reload.
+/// Structured receipt returned by [`Sdk::save_settings_with_receipt`].
+///
+/// Ensures UI/CLI callers never conflate disk persistence or cache invalidation
+/// with verified local engine adoption or live service reload (R2-04).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SettingsApplyReceipt {
     pub saved_to_disk: bool,
     pub local_engine_invalidated: bool,
     pub live_service_confirmed: bool,
+    pub effective_max_file_size: u64,
     pub apply_state: SettingsApplyState,
     pub note: String,
     pub settings: Settings,
+}
+
+impl SettingsApplyReceipt {
+    /// Whether the local SDK scan engine actually adopted the saved config file
+    /// rather than ignoring it (e.g. on an untrusted data directory).
+    #[must_use]
+    pub const fn local_engine_adopted(&self) -> bool {
+        !matches!(self.apply_state, SettingsApplyState::SavedNotAdoptedByEngine)
+    }
+
+    /// Consume the receipt, returning [`Settings`] only when the local engine
+    /// actually adopted the saved config file (R2-04).
+    pub fn into_adopted_settings(self) -> Result<Settings, SdkError> {
+        if self.local_engine_adopted() {
+            Ok(self.settings)
+        } else {
+            Err(SdkError::invalid("data_dir", self.note))
+        }
+    }
 }
 
 /// Change to the `VirusTotal` API key.
@@ -356,7 +381,12 @@ fn validate(patch: &SettingsPatch) -> Result<(), SdkError> {
         check_range("max_archive_depth", v, 0, 16)?;
     }
     if let Some(v) = patch.max_file_size {
-        check_range("max_file_size", v, KIB, 4 * GIB)?;
+        check_range(
+            "max_file_size",
+            v,
+            *prx_sd_core::config_file::MAX_FILE_SIZE_RANGE.start(),
+            *prx_sd_core::config_file::MAX_FILE_SIZE_RANGE.end(),
+        )?;
     }
     if let Some(v) = patch.timeout_per_file_ms {
         check_range(
@@ -575,25 +605,43 @@ impl Sdk {
     }
 
     /// Save `patch` atomically and return an explicit [`SettingsApplyReceipt`]
-    /// separating disk save, local SDK cache invalidation, and live service
-    /// reload confirmation (R2-04 / S3).
+    /// separating disk save, cache invalidation, verified local engine adoption
+    /// (checking data-directory trust and actual loaded `ScanConfig`), and live
+    /// service reload confirmation (R2-04 / S3).
     pub async fn save_settings_with_receipt(&self, patch: SettingsPatch) -> Result<SettingsApplyReceipt, SdkError> {
         let settings = self.save_settings(patch).await?;
+        let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
+        let config_file = self.inner.paths.config_file.as_path().to_path_buf();
+        let (dir_trusted, loaded_cfg) = blocking(move || {
+            let trusted = DataDirTrust::assess(&data_dir).trusted_dir().is_some();
+            let cfg = load_scan_config(&data_dir, &config_file)?;
+            Ok((trusted, cfg))
+        })
+        .await?;
+        let local_engine_adopted = dir_trusted && loaded_cfg.max_file_size == settings.max_file_size;
         let svc = self.service_status().await.ok();
         let service_running = svc.as_ref().is_some_and(|st| {
             matches!(st.system_service, crate::SystemService::Verified(_))
                 || matches!(st.state, crate::ServiceState::Running { .. })
         });
-        let (apply_state, note) = if service_running {
+        let (apply_state, note) = if !local_engine_adopted {
+            (
+                SettingsApplyState::SavedNotAdoptedByEngine,
+                format!(
+                    "Saved to config.json, but the scan engine did not adopt it (data directory untrusted or config ignored); engine effective max_file_size remains {} bytes.",
+                    loaded_cfg.max_file_size
+                ),
+            )
+        } else if service_running {
             (
                 SettingsApplyState::SavedPendingLiveReload,
-                "Saved to config.json and invalidated local SDK engine; running background service has not confirmed reload yet."
+                "Saved to config.json and verified adopted by local SDK engine; running background service has not confirmed reload yet."
                     .to_string(),
             )
         } else {
             (
                 SettingsApplyState::SavedAndAppliedToLocalEngine,
-                "Saved to config.json and invalidated local SDK engine; next scan applies the new settings."
+                "Saved to config.json and verified adopted by local SDK engine; next scan applies the new settings."
                     .to_string(),
             )
         };
@@ -602,6 +650,7 @@ impl Sdk {
             local_engine_invalidated: true,
             // Disk write alone NEVER proves a separate daemon reloaded config.
             live_service_confirmed: false,
+            effective_max_file_size: loaded_cfg.max_file_size,
             apply_state,
             note,
             settings,

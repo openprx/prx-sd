@@ -53,7 +53,7 @@ impl ModelScanRequest {
 
 /// SDK-owned wrapper around the `sd.model-report/1` JSON payload, propagating
 /// manifest and shard reconciliation state directly from `prx-sd-models`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelScanReport {
     pub schema: String,
     pub mode: String,
@@ -87,6 +87,123 @@ pub struct ModelScanReport {
     pub incomplete: Vec<String>,
     /// Full `sd.model-report/1` JSON document.
     pub raw: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct ModelScanReportWire {
+    schema: String,
+    mode: String,
+    format: String,
+    #[serde(default)]
+    profile: Option<ModelScanProfile>,
+    coverage: String,
+    decision: String,
+    reason: String,
+    content_verified: bool,
+    source_verified: bool,
+    unchanged_verified: bool,
+    #[serde(default)]
+    expected: Option<usize>,
+    #[serde(default)]
+    checked: Option<Vec<String>>,
+    #[serde(default)]
+    missing: Option<Vec<String>>,
+    #[serde(default)]
+    unread: Option<Vec<String>>,
+    #[serde(default)]
+    partial: Option<Vec<String>>,
+    #[serde(default)]
+    changed: Option<Vec<String>>,
+    #[serde(default)]
+    extra_files: Option<Vec<String>>,
+    #[serde(default)]
+    shard_sha256: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    shard_bytes: Option<BTreeMap<String, u64>>,
+    #[serde(default)]
+    incomplete: Option<Vec<String>>,
+    raw: serde_json::Value,
+}
+
+fn project_from_raw<T: serde::de::DeserializeOwned>(raw: &serde_json::Value, key: &str) -> Option<T> {
+    raw.get(key).and_then(|v| serde_json::from_value::<T>(v.clone()).ok())
+}
+
+impl<'de> Deserialize<'de> for ModelScanReport {
+    /// Deserialise both current SDK payloads and legacy `d7172e5` wrapper
+    /// records (which omitted top-level `profile` and shard projections and
+    /// carried them inside `raw`), projecting every missing field from `raw`
+    /// so historical records round-trip without data loss (R3-03).
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ModelScanReportWire::deserialize(deserializer)?;
+        let profile = wire
+            .profile
+            .or_else(|| project_from_raw(&wire.raw, "profile"))
+            .unwrap_or_default();
+        let expected = wire.expected.or_else(|| project_from_raw(&wire.raw, "expected"));
+        let checked = wire
+            .checked
+            .or_else(|| project_from_raw(&wire.raw, "checked"))
+            .unwrap_or_default();
+        let missing = wire
+            .missing
+            .or_else(|| project_from_raw(&wire.raw, "missing"))
+            .unwrap_or_default();
+        let unread = wire
+            .unread
+            .or_else(|| project_from_raw(&wire.raw, "unread"))
+            .unwrap_or_default();
+        let partial = wire
+            .partial
+            .or_else(|| project_from_raw(&wire.raw, "partial"))
+            .unwrap_or_default();
+        let changed = wire
+            .changed
+            .or_else(|| project_from_raw(&wire.raw, "changed"))
+            .unwrap_or_default();
+        let extra_files = wire
+            .extra_files
+            .or_else(|| project_from_raw(&wire.raw, "extra_files"))
+            .unwrap_or_default();
+        let shard_sha256 = wire
+            .shard_sha256
+            .or_else(|| project_from_raw(&wire.raw, "shard_sha256"))
+            .unwrap_or_default();
+        let shard_bytes = wire
+            .shard_bytes
+            .or_else(|| project_from_raw(&wire.raw, "shard_bytes"))
+            .unwrap_or_default();
+        let incomplete = wire
+            .incomplete
+            .or_else(|| project_from_raw(&wire.raw, "incomplete"))
+            .unwrap_or_default();
+        Ok(Self {
+            schema: wire.schema,
+            mode: wire.mode,
+            format: wire.format,
+            profile,
+            coverage: wire.coverage,
+            decision: wire.decision,
+            reason: wire.reason,
+            content_verified: wire.content_verified,
+            source_verified: wire.source_verified,
+            unchanged_verified: wire.unchanged_verified,
+            expected,
+            checked,
+            missing,
+            unread,
+            partial,
+            changed,
+            extra_files,
+            shard_sha256,
+            shard_bytes,
+            incomplete,
+            raw: wire.raw,
+        })
+    }
 }
 
 impl Sdk {
@@ -203,6 +320,66 @@ mod tests {
             assert!(!rep.content_verified);
             assert_eq!(rep.decision, "review");
             assert_eq!(rep.reason, "missing_expected_shards");
+        }
+    }
+
+    fn strip_v2_projection_fields(legacy: &mut serde_json::Value) {
+        let Some(obj) = legacy.as_object_mut() else {
+            return;
+        };
+        for k in [
+            "profile",
+            "expected",
+            "checked",
+            "missing",
+            "unread",
+            "partial",
+            "changed",
+            "extra_files",
+            "shard_sha256",
+            "shard_bytes",
+            "incomplete",
+        ] {
+            obj.remove(k);
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_03_legacy_d7172e5_wrapper_deserializes_and_projects_all_fields_from_raw() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let sdk = Sdk::open(SdkOptions::new(data_dir.path())).unwrap();
+        let root = tempfile::tempdir().unwrap();
+
+        // Prepare 3 fixtures: complete 2-shard, missing-shard, metadata-only.
+        for case in ["complete", "missing", "metadata"] {
+            let dir = root.path().join(case);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("config.json"), r#"{"model_type":"example"}"#).unwrap();
+            if case != "metadata" {
+                std::fs::write(
+                    dir.join("model.safetensors.index.json"),
+                    r#"{"weight_map":{"a":"s1.safetensors","b":"s2.safetensors"}}"#,
+                )
+                .unwrap();
+                std::fs::write(dir.join("s1.safetensors"), minimal_safetensors("a")).unwrap();
+                if case == "complete" {
+                    std::fs::write(dir.join("s2.safetensors"), minimal_safetensors("b")).unwrap();
+                }
+            }
+            for profile in [
+                ModelScanProfile::Quick,
+                ModelScanProfile::Standard,
+                ModelScanProfile::Deep,
+            ] {
+                let mut req = ModelScanRequest::new(&dir);
+                req.profile = profile;
+                req.verify_content = true;
+                let now = sdk.scan_model(req).await.unwrap();
+                let mut legacy = serde_json::to_value(&now).unwrap();
+                strip_v2_projection_fields(&mut legacy);
+                let recovered: ModelScanReport = serde_json::from_value(legacy).unwrap();
+                assert_eq!(recovered, now, "legacy projection mismatch for {case}/{profile:?}");
+            }
         }
     }
 }
