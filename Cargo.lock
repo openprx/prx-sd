@@ -1532,11 +1532,11 @@ dependencies = [
 
 [[package]]
 name = "detection-bench-allowlist"
-version = "0.2.3"
+version = "0.3.0"
 
 [[package]]
 name = "detection-bench-fetch"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "clap",
  "detection-bench-frame",
@@ -1558,14 +1558,14 @@ dependencies = [
 
 [[package]]
 name = "detection-bench-frame"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "rustix 1.1.6",
 ]
 
 [[package]]
 name = "detection-bench-scan"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1588,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "detection-bench-schema"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1599,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "detection-bench-selfcheck"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "libc",
  "rustix 1.1.6",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "detection-bench-tool"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4815,7 +4815,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-core"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -4844,7 +4844,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-crypto"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "openmls_rust_crypto",
  "openmls_traits",
@@ -4862,7 +4862,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-engine"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "prx-sd-safefs",
@@ -4875,7 +4875,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-heuristic"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "prx-sd-parsers",
@@ -4887,7 +4887,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-models"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "minijinja",
@@ -4906,7 +4906,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-parsers"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -4921,7 +4921,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-plugins"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -4934,7 +4934,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-quarantine"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4952,7 +4952,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-realtime"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "adblock",
  "anyhow",
@@ -4982,7 +4982,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-remediation"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5001,7 +5001,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-safefs"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "rustix 1.1.6",
  "serde",
@@ -5011,7 +5011,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-sandbox"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5025,7 +5025,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-sdk"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5057,7 +5057,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-signatures"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5081,7 +5081,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-trust"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "goblin",
@@ -5103,7 +5103,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-tui"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "crossterm",
@@ -5132,7 +5132,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-update-server"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5151,7 +5151,7 @@ dependencies = [
 
 [[package]]
 name = "prx-sd-updater"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5878,7 +5878,7 @@ dependencies = [
 
 [[package]]
 name = "sd"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "assert_cmd",

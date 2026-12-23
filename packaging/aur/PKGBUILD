@@ -1,6 +1,6 @@
 # Maintainer: Sylvode LLC <info@sylvode.org>
 pkgname=prx-sd
-pkgver=0.1.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Open-source antivirus engine with YARA-X, hash matching, and real-time protection"
 arch=('x86_64')

@@ -1,5 +1,5 @@
 {
-    "version": "0.1.0",
+    "version": "0.3.0",
     "description": "Open-source antivirus engine (deprecated alias for sd)",
     "homepage": "https://github.com/sylvode/sd",
     "notes": [
@@ -10,7 +10,7 @@
         "identifier": "MIT|Apache-2.0",
         "url": "https://github.com/sylvode/sd/blob/main/LICENSE-MIT"
     },
-    "url": "https://github.com/sylvode/sd/releases/download/v0.1.0/sd-windows-x86_64.exe",
+    "url": "https://github.com/sylvode/sd/releases/download/v0.3.0/sd-windows-x86_64.exe",
     "hash": "PLACEHOLDER_SHA256",
     "bin": [["sd-windows-x86_64.exe", "sd"]],
     "checkver": {

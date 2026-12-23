@@ -6,7 +6,7 @@
 class PrxSd < Formula
   desc "Open-source Rust antivirus engine with YARA-X and real-time protection (renamed to sd)"
   homepage "https://github.com/sylvode/sd"
-  version "0.1.0"
+  version "0.3.0"
   license any_of: ["MIT", "Apache-2.0"]
 
   deprecate! date: "2026-12-22", because: "was renamed to sylvode/tap/sd"

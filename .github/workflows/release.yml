@@ -434,7 +434,7 @@ jobs:
               <key>CFBundleDisplayName</key>
               <string>Sylvode SD Antivirus</string>
               <key>CFBundleIdentifier</key>
-              <string>dev.prx-sd.antivirus</string>
+              <string>org.sylvode.sd</string>
               <key>CFBundleVersion</key>
               <string>${VERSION}</string>
               <key>CFBundleShortVersionString</key>
