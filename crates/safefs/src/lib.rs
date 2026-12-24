@@ -37,3 +37,33 @@ pub mod ops;
 pub mod stamp;
 
 pub use stamp::FileStamp;
+
+#[cfg(all(test, unix))]
+pub(crate) mod test_sync {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Serializes child-process spawns (`fork` + `exec`) against `flock` release
+    /// tests so a freshly forked child cannot briefly hold an inherited
+    /// `O_CLOEXEC` lock descriptor between `fork` and `exec`.
+    static FORK_FLOCK_LOCK: AtomicBool = AtomicBool::new(false);
+
+    pub struct ForkFlockGuard;
+
+    impl ForkFlockGuard {
+        pub fn lock() -> Self {
+            while FORK_FLOCK_LOCK
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                std::thread::yield_now();
+            }
+            Self
+        }
+    }
+
+    impl Drop for ForkFlockGuard {
+        fn drop(&mut self) {
+            FORK_FLOCK_LOCK.store(false, Ordering::Release);
+        }
+    }
+}

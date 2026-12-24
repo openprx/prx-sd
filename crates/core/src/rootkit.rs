@@ -421,29 +421,33 @@ mod tests {
 
     #[test]
     fn test_ld_preload_detection_env_var() {
-        // Save and restore LD_PRELOAD.
-        let original = std::env::var("LD_PRELOAD").ok();
+        struct RestoreLdPreload(Option<String>);
+        impl Drop for RestoreLdPreload {
+            fn drop(&mut self) {
+                // SAFETY: test-only RAII restore; matches the `set_var` below.
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("LD_PRELOAD", v),
+                        None => std::env::remove_var("LD_PRELOAD"),
+                    }
+                }
+            }
+        }
+
+        // Save and always restore LD_PRELOAD even if an assertion panics.
+        let _restore = RestoreLdPreload(std::env::var("LD_PRELOAD").ok());
 
         // SAFETY: test-only, and not fully guaranteed. `set_var` is unsound while
         // any other thread reads or writes the process environment (`std::env::var`,
         // or `getenv` inside a C dependency), and the test harness runs this crate's
         // tests on parallel threads. The risk is accepted: this is the only test in
         // the crate that changes the environment, the window spans a few statements,
-        // and the original value is restored below. `--test-threads=1` removes it.
+        // and the original value is restored on drop. `--test-threads=1` removes it.
         unsafe { std::env::set_var("LD_PRELOAD", "/tmp/evil.so") };
         let result = check_ld_preload();
         assert!(result.is_some());
         let msg = result.expect("expected Some");
         assert!(msg.contains("/tmp/evil.so"));
-
-        // Restore.
-        // SAFETY: test-only; same caveat as the `set_var` above.
-        unsafe {
-            match original {
-                Some(v) => std::env::set_var("LD_PRELOAD", v),
-                None => std::env::remove_var("LD_PRELOAD"),
-            }
-        }
     }
 
     #[test]

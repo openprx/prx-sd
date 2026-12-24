@@ -56,13 +56,16 @@ fn remove_regular_file_refuses_directory_and_symlink() {
     );
     assert!(dir.is_dir());
     let fifo = base.join("fifo");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
+    {
+        let _guard = crate::test_sync::ForkFlockGuard::lock();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     assert_eq!(
         denied(remove_regular_file(&fifo, ANY)),
         Denied::NotARegularFile { path: fifo.clone() }
@@ -391,6 +394,7 @@ const FIXED_0600: WriteAttrs = WriteAttrs {
 };
 
 fn mkfifo(path: &Path) {
+    let _guard = crate::test_sync::ForkFlockGuard::lock();
     assert!(
         std::process::Command::new("mkfifo")
             .arg(path)

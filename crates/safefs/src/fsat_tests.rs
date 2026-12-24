@@ -628,6 +628,7 @@ const DEPTH: usize = 300;
 
 #[test]
 fn walk_descriptor_count_independent_of_depth() {
+    let _guard = crate::test_sync::ForkFlockGuard::lock();
     run_child("child_walk_deep_tree_under_low_fd_limit");
 }
 
@@ -968,10 +969,13 @@ fn open_file_nofollow_refuses_link_and_opens_fifo_without_blocking() {
     let (_tmp, base) = base();
     fs::write(base.join("f"), b"content").unwrap();
     symlink(base.join("f"), base.join("l")).unwrap();
-    let status = std::process::Command::new("mkfifo")
-        .arg(base.join("fifo"))
-        .status()
-        .unwrap();
+    let status = {
+        let _guard = crate::test_sync::ForkFlockGuard::lock();
+        std::process::Command::new("mkfifo")
+            .arg(base.join("fifo"))
+            .status()
+            .unwrap()
+    };
     assert!(status.success());
     let (tx, rx) = std::sync::mpsc::channel();
     let dir_path = base;
@@ -1051,6 +1055,7 @@ fn sync_dir_durable_syncs_and_reports_an_injected_error() {
 
 #[test]
 fn lock_dir_exclusive_excludes_a_second_locker_until_dropped() {
+    let _guard = crate::test_sync::ForkFlockGuard::lock();
     let (_tmp, base) = base();
     let dir = walk(&base, euid()).unwrap().deepest;
     let held = lock_dir_exclusive(&dir).unwrap();
