@@ -176,4 +176,20 @@ fn shard_tensors(ctx: &ShardContext, weights: &BTreeMap<&str, BTreeSet<&str>>, s
             );
         }
     }
+    // Reverse check (M2 / R4-06 / M5-02): flag tensors physically present in a
+    // shard header that are not declared in weight_map so silent extra weights
+    // cannot slip past an index-based inspection.
+    for (shard, shard_tensors) in &held {
+        for tensor in shard_tensors {
+            if !weights.contains_key(tensor) {
+                sink.push(
+                    "PM-ST-010",
+                    evidence(
+                        &name_of(tensor),
+                        &format!("tensor present in shard {} is not listed in weight_map", name_of(shard)),
+                    ),
+                );
+            }
+        }
+    }
 }

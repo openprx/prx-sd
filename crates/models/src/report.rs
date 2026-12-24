@@ -131,6 +131,15 @@ pub struct ModelReport {
     pub extra_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub duplicate_tensors: Vec<String>,
+    /// Tensors physically present in inspected shards but omitted from `weight_map` (R4-06 / M5-02).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undeclared_tensors: Vec<String>,
+    /// Explicit discovery scope (`single_file`, `top_level_index_and_shards`, `top_level_directory`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_scope: Option<String>,
+    /// Child subdirectories present under the target root that were not traversed (R4-06 / M5-04).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unscanned_subdirs: Vec<String>,
     pub file_size: u64,
     pub bytes_read: u64,
     pub peak_memory_bytes: u64,
@@ -591,6 +600,9 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
             changed,
             extra_files: Vec::new(),
             duplicate_tensors: out.duplicate_tensors,
+            undeclared_tensors: Vec::new(),
+            discovery_scope: Some("single_file".to_string()),
+            unscanned_subdirs: Vec::new(),
             file_size: out.file_size,
             bytes_read: out.bytes_read,
             peak_memory_bytes: out.peak_memory_bytes,
@@ -616,19 +628,23 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
 
     // Directory / repository scan with shard reconciliation (M1 + M2).
     let mut dir_files: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut has_nested_subdirs = false;
+    let mut unscanned_subdirs: Vec<String> = Vec::new();
     let rd = std::fs::read_dir(path).map_err(|e| format!("failed to read directory {}: {e}", path.display()))?;
     for entry in rd {
         let entry = entry.map_err(|e| format!("failed to read directory entry: {e}"))?;
         let p = entry.path();
         if p.is_dir() {
-            has_nested_subdirs = true;
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                unscanned_subdirs.push(name.to_string());
+            }
         } else if p.is_file()
             && let Some(name) = p.file_name().and_then(|n| n.to_str())
         {
             dir_files.insert(name.to_string(), p);
         }
     }
+    unscanned_subdirs.sort();
+    let has_nested_subdirs = !unscanned_subdirs.is_empty();
 
     // Check for a safetensors shard index (`*.safetensors.index.json`).
     let index_file = dir_files
@@ -638,6 +654,7 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
 
     let mut expected_shards: Option<BTreeSet<String>> = None;
     let mut duplicate_tensors: Vec<String> = Vec::new();
+    let mut undeclared_tensors: Vec<String> = Vec::new();
     let mut tensor_owners: BTreeMap<String, String> = BTreeMap::new();
     let mut analyzers_set: BTreeSet<String> = BTreeSet::new();
     let mut checked = Vec::new();
@@ -796,6 +813,15 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
                 duplicate_tensors.push(tensor.to_string());
             }
         }
+        // Record tensors physically held by inspected shards that are absent from weight_map (R4-06 / M5-02).
+        for st in &shard_tensors_list {
+            for tensor in &st.tensors {
+                if !tensor_owners.contains_key(tensor) && !undeclared_tensors.iter().any(|u| u == tensor) {
+                    undeclared_tensors.push(tensor.clone());
+                }
+            }
+        }
+        undeclared_tensors.sort();
         let idx_name = index_file.as_ref().map(|(n, _)| n.as_str());
         for name in dir_files.keys() {
             if !shards.contains(name) && Some(name.as_str()) != idx_name {
@@ -882,11 +908,12 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
     } else if checked.is_empty() && findings.is_empty() && incomplete.is_empty() {
         incomplete.push("no_model_files_verified".to_string());
     }
-    if has_nested_subdirs && (empty_directory || no_verifiable_weights) {
+    if has_nested_subdirs {
         incomplete.push("nested_subdirectories_not_scanned".to_string());
     }
     let coverage = if expected.is_none()
         || no_files_verified
+        || has_nested_subdirs
         || !missing.is_empty()
         || !unread.is_empty()
         || !partial.is_empty()
@@ -908,6 +935,8 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
         "shard_changed_during_scan".to_string()
     } else if no_verifiable_weights {
         "no_verifiable_weights".to_string()
+    } else if has_nested_subdirs {
+        "nested_subdirectories_not_scanned".to_string()
     } else if !partial.is_empty() || expected.is_none() || no_files_verified {
         "analysis_incomplete".to_string()
     } else if !findings.is_empty() {
@@ -944,6 +973,13 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
         changed,
         extra_files,
         duplicate_tensors,
+        undeclared_tensors,
+        discovery_scope: Some(if index_file.is_some() {
+            "top_level_index_and_shards".to_string()
+        } else {
+            "top_level_directory".to_string()
+        }),
+        unscanned_subdirs,
         file_size: total_size,
         bytes_read: total_read,
         peak_memory_bytes: peak_mem,
@@ -961,6 +997,156 @@ pub fn scan_model_path(path: &Path, opts: &ModelScanOptions) -> Result<ModelRepo
         incomplete,
         transform_provenance: None,
     })
+}
+
+/// Schema identifier for a runtime model load plan (`UX03` / `M5-01`..`M5-05`).
+pub const MODEL_LOAD_PLAN_SCHEMA: &str = "sd.model-load-plan/1";
+/// Schema identifier for a static-report vs load-plan comparison receipt (`UX03`).
+pub const MODEL_LOAD_COMPARE_SCHEMA: &str = "sd.model-load-compare/1";
+
+/// One object selected by an inference runtime (e.g. TV) for actual loading (`UX03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadPlanEntry {
+    pub relative_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tensors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+/// Runtime model load plan emitted before import, cache hit, hot swap, or fallback (`UX03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelLoadPlan {
+    #[serde(default = "default_load_plan_schema")]
+    pub schema: String,
+    pub plan_id: String,
+    pub source: String,
+    #[serde(default = "default_digest_mode")]
+    pub digest_mode: String,
+    pub objects: Vec<LoadPlanEntry>,
+}
+
+fn default_load_plan_schema() -> String {
+    MODEL_LOAD_PLAN_SCHEMA.to_string()
+}
+
+fn default_digest_mode() -> String {
+    "sha256".to_string()
+}
+
+/// Deterministic comparison between an SD [`ModelReport`] and a runtime [`ModelLoadPlan`] (`UX03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadPlanComparison {
+    pub schema: String,
+    pub plan_id: String,
+    pub decision: String,
+    pub reason: String,
+    pub scanned_objects: Vec<String>,
+    pub planned_objects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_from_scan: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_from_plan: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub digest_mismatches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structure_warnings: Vec<String>,
+}
+
+fn normalize_plan_path(raw: &str) -> String {
+    raw.trim().replace('\\', "/").trim_start_matches("./").to_string()
+}
+
+/// Compare an SD static [`ModelReport`] against a runtime [`ModelLoadPlan`] (`UX03` / `M5-01`..`M5-05`).
+///
+/// Order-independent over object lists; rejects partial coverage, empty object
+/// sets, duplicate plan entries, unsupported digest modes, object-set mismatches,
+/// digest mismatches, and structural warnings (even when bytes match).
+#[must_use]
+pub fn compare_load_plan(report: &ModelReport, plan: &ModelLoadPlan) -> LoadPlanComparison {
+    let mut scanned_set: BTreeSet<String> = report.checked.iter().map(|p| normalize_plan_path(p)).collect();
+    if scanned_set.is_empty()
+        && report.discovery_scope.as_deref() == Some("single_file")
+        && let Some(name) = Path::new(&report.target).file_name().and_then(|n| n.to_str())
+    {
+        scanned_set.insert(normalize_plan_path(name));
+    }
+
+    let mut planned_set: BTreeSet<String> = BTreeSet::new();
+    let mut duplicate_plan_paths: Vec<String> = Vec::new();
+    let mut planned_digests: BTreeMap<String, String> = BTreeMap::new();
+    for obj in &plan.objects {
+        let norm = normalize_plan_path(&obj.relative_path);
+        if !planned_set.insert(norm.clone()) {
+            duplicate_plan_paths.push(norm.clone());
+        }
+        if let Some(ref d) = obj.sha256 {
+            planned_digests.insert(norm, d.to_ascii_lowercase());
+        }
+    }
+
+    let scanned_objects: Vec<String> = scanned_set.iter().cloned().collect();
+    let planned_objects: Vec<String> = planned_set.iter().cloned().collect();
+    let missing_from_scan: Vec<String> = planned_set.difference(&scanned_set).cloned().collect();
+    let missing_from_plan: Vec<String> = scanned_set.difference(&planned_set).cloned().collect();
+
+    let mut digest_mismatches = Vec::new();
+    for (path, plan_sha) in &planned_digests {
+        let scanned_sha = report
+            .shard_sha256
+            .get(path)
+            .or_else(|| report.full_sha256.as_ref().filter(|_| scanned_set.len() == 1));
+        if let Some(actual) = scanned_sha
+            && actual.to_ascii_lowercase() != *plan_sha
+        {
+            digest_mismatches.push(path.clone());
+        }
+    }
+
+    let mut structure_warnings: Vec<String> = report
+        .findings
+        .iter()
+        .map(|f| format!("{}: {}", f.rule_id, f.message))
+        .collect();
+    for t in &report.undeclared_tensors {
+        structure_warnings.push(format!("undeclared_tensor:{t}"));
+    }
+
+    let unsupported_digest = !matches!(plan.digest_mode.to_ascii_lowercase().as_str(), "sha256" | "");
+    let is_partial = report.coverage != "complete"
+        || !report.unscanned_subdirs.is_empty()
+        || scanned_objects.is_empty()
+        || planned_objects.is_empty()
+        || unsupported_digest;
+
+    let (decision, reason) = if is_partial {
+        ("review".to_string(), "partial".to_string())
+    } else if !duplicate_plan_paths.is_empty() || !missing_from_scan.is_empty() || !missing_from_plan.is_empty() {
+        ("review".to_string(), "object_set".to_string())
+    } else if !digest_mismatches.is_empty() {
+        ("review".to_string(), "digest_mismatch".to_string())
+    } else if !structure_warnings.is_empty() {
+        ("review".to_string(), "structure".to_string())
+    } else {
+        ("eligible".to_string(), "match".to_string())
+    };
+
+    LoadPlanComparison {
+        schema: MODEL_LOAD_COMPARE_SCHEMA.to_string(),
+        plan_id: plan.plan_id.clone(),
+        decision,
+        reason,
+        scanned_objects,
+        planned_objects,
+        missing_from_scan,
+        missing_from_plan,
+        digest_mismatches,
+        structure_warnings,
+    }
 }
 
 #[cfg(test)]
@@ -1313,5 +1499,130 @@ mod tests {
             "{:?}",
             rep.incomplete
         );
+    }
+
+    #[test]
+    fn r5_m5_01_to_05_load_plan_comparison_and_undeclared_tensors() {
+        // 1. M5-04: top-level weight + unscanned child directory MUST mark partial/review
+        //    and explicitly list `unscanned_subdirs`.
+        let mixed = tempfile::tempdir().unwrap();
+        std::fs::write(mixed.path().join("model.safetensors"), minimal_safetensors_bytes("w")).unwrap();
+        std::fs::create_dir(mixed.path().join("adapter_child")).unwrap();
+        std::fs::write(
+            mixed.path().join("adapter_child/extra.safetensors"),
+            minimal_safetensors_bytes("e"),
+        )
+        .unwrap();
+        let opts = ModelScanOptions {
+            compute_full_sha256: true,
+            ..ModelScanOptions::default()
+        };
+        let mixed_rep = scan_model_path(mixed.path(), &opts).unwrap();
+        assert_eq!(mixed_rep.coverage, "partial");
+        assert_eq!(mixed_rep.decision, "review");
+        assert_eq!(mixed_rep.unscanned_subdirs, vec!["adapter_child".to_string()]);
+
+        // 2. M5-02 / R4-06: tensor physically present in shard header but absent from weight_map
+        //    MUST be flagged in `undeclared_tensors` and `PM-ST-010`.
+        let extra_t_dir = tempfile::tempdir().unwrap();
+        let shard1 = extra_t_dir.path().join("s1.safetensors");
+        // Build a minimal safetensors file holding two tensors: "a" and "hidden_b".
+        let header = r#"{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"hidden_b":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        std::fs::write(&shard1, &bytes).unwrap();
+        std::fs::write(
+            extra_t_dir.path().join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"s1.safetensors"}}"#,
+        )
+        .unwrap();
+        let undecl_rep = scan_model_path(extra_t_dir.path(), &opts).unwrap();
+        assert!(undecl_rep.undeclared_tensors.iter().any(|t| t == "hidden_b"));
+        assert!(undecl_rep.findings.iter().any(|f| f.rule_id == "PM-ST-010"));
+        assert_eq!(undecl_rep.decision, "review");
+
+        // 3. Clean 2-shard repository for M5-01..M5-05 load-plan comparison.
+        let clean = tempfile::tempdir().unwrap();
+        let s1 = clean.path().join("part1.safetensors");
+        let s2 = clean.path().join("part2.safetensors");
+        std::fs::write(&s1, minimal_safetensors_bytes("a")).unwrap();
+        std::fs::write(&s2, minimal_safetensors_bytes("b")).unwrap();
+        std::fs::write(
+            clean.path().join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"part1.safetensors","b":"part2.safetensors"}}"#,
+        )
+        .unwrap();
+        let clean_rep = scan_model_path(clean.path(), &opts).unwrap();
+        assert_eq!(clean_rep.coverage, "complete");
+        assert_eq!(clean_rep.decision, "allow_observe");
+
+        let d1 = clean_rep.shard_sha256.get("part1.safetensors").cloned().unwrap();
+        let d2 = clean_rep.shard_sha256.get("part2.safetensors").cloned().unwrap();
+
+        // M5-05: order-independent exact match -> eligible / match.
+        let plan_ok = ModelLoadPlan {
+            schema: MODEL_LOAD_PLAN_SCHEMA.to_string(),
+            plan_id: "plan-ok".to_string(),
+            source: "tv".to_string(),
+            digest_mode: "sha256".to_string(),
+            objects: vec![
+                LoadPlanEntry {
+                    relative_path: "part2.safetensors".to_string(),
+                    size_bytes: Some(*clean_rep.shard_bytes.get("part2.safetensors").unwrap()),
+                    sha256: Some(d2),
+                    tensors: vec!["b".to_string()],
+                    role: Some("weights".to_string()),
+                },
+                LoadPlanEntry {
+                    relative_path: "part1.safetensors".to_string(),
+                    size_bytes: Some(*clean_rep.shard_bytes.get("part1.safetensors").unwrap()),
+                    sha256: Some(d1),
+                    tensors: vec!["a".to_string()],
+                    role: Some("weights".to_string()),
+                },
+            ],
+        };
+        let cmp_ok = compare_load_plan(&clean_rep, &plan_ok);
+        assert_eq!(cmp_ok.decision, "eligible");
+        assert_eq!(cmp_ok.reason, "match");
+
+        // M5-01 / M5-02: extra sibling config or 3rd shard in plan -> review / object_set.
+        let mut plan_extra = plan_ok.clone();
+        plan_extra.objects.push(LoadPlanEntry {
+            relative_path: "part3.safetensors".to_string(),
+            size_bytes: Some(76),
+            sha256: None,
+            tensors: vec![],
+            role: Some("weights".to_string()),
+        });
+        let cmp_extra = compare_load_plan(&clean_rep, &plan_extra);
+        assert_eq!(cmp_extra.decision, "review");
+        assert_eq!(cmp_extra.reason, "object_set");
+        assert_eq!(cmp_extra.missing_from_scan, vec!["part3.safetensors".to_string()]);
+
+        // M5-03: exact matching objects with structural warning -> review / structure.
+        let undecl_plan = ModelLoadPlan {
+            schema: MODEL_LOAD_PLAN_SCHEMA.to_string(),
+            plan_id: "plan-struct".to_string(),
+            source: "tv".to_string(),
+            digest_mode: "sha256".to_string(),
+            objects: vec![LoadPlanEntry {
+                relative_path: "s1.safetensors".to_string(),
+                size_bytes: undecl_rep.shard_bytes.get("s1.safetensors").copied(),
+                sha256: undecl_rep.shard_sha256.get("s1.safetensors").cloned(),
+                tensors: vec!["a".to_string()],
+                role: Some("weights".to_string()),
+            }],
+        };
+        let cmp_struct = compare_load_plan(&undecl_rep, &undecl_plan);
+        assert_eq!(cmp_struct.decision, "review");
+        assert_eq!(cmp_struct.reason, "structure");
+
+        // M5-04: partial report with unscanned child dir -> review / partial.
+        let cmp_partial = compare_load_plan(&mixed_rep, &plan_ok);
+        assert_eq!(cmp_partial.decision, "review");
+        assert_eq!(cmp_partial.reason, "partial");
     }
 }
