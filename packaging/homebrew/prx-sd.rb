@@ -22,8 +22,13 @@ class PrxSd < Formula
   end
 
   on_linux do
-    url "https://github.com/sylvode/sd/releases/download/v#{version}/sd-linux-x86_64"
-    sha256 "PLACEHOLDER"
+    if Hardware::CPU.arm?
+      url "https://github.com/sylvode/sd/releases/download/v#{version}/sd-linux-aarch64"
+      sha256 "PLACEHOLDER"
+    else
+      url "https://github.com/sylvode/sd/releases/download/v#{version}/sd-linux-x86_64"
+      sha256 "PLACEHOLDER"
+    end
   end
 
   def install
@@ -32,20 +37,12 @@ class PrxSd < Formula
 
   def caveats
     <<~EOS
-      Sylvode SD installed. Quick start:
-
-        # Scan a file or directory
-        sd scan /path/to/check
-
-        # Update virus signatures
-        sd update
-
-        # Enable real-time monitoring
-        sd monitor /home /tmp
+      This formula has been renamed to `sylvode/tap/sd`.
+      Migrate with: brew uninstall prx-sd && brew install sylvode/tap/sd
     EOS
   end
 
   test do
-    assert_match "sd", shell_output("#{bin}/sd --version")
+    assert_match version.to_s, shell_output("#{bin}/sd --version")
   end
 end

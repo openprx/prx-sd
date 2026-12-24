@@ -106,17 +106,18 @@ jobs:
   build-linux-packages:
     name: Linux Packages — ${{ matrix.arch }}
     needs: build-binaries
-    runs-on: ubuntu-latest
-    continue-on-error: ${{ matrix.arch == 'arm64' }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
+            os: ubuntu-latest
             artifact: sd-linux-x86_64
             rpm_arch: x86_64
             appimage: true
           - arch: arm64
+            os: ubuntu-24.04-arm
             artifact: sd-linux-aarch64
             rpm_arch: aarch64
             appimage: false
@@ -297,19 +298,10 @@ jobs:
           %{_datadir}/polkit-1/actions/org.sylvode.prx-sd.policy
           SPEC_EOF
 
-          # For cross-arch (aarch64 on x86_64 runner), we need to define platform macros
-          if [ "${RPM_ARCH}" != "x86_64" ]; then
-            rpmbuild -bb ~/rpmbuild/SPECS/prx-sd.spec \
-              --define "_rpmdir $(pwd)/target/rpm" \
-              --define "_target_cpu ${RPM_ARCH}" \
-              --define "_target_os linux" \
-              --define "__os_install_post %{nil}" \
-              --target "${RPM_ARCH}"
-          else
-            rpmbuild -bb ~/rpmbuild/SPECS/prx-sd.spec \
-              --define "_rpmdir $(pwd)/target/rpm" \
-              --target "${RPM_ARCH}"
-          fi
+          rpmbuild --version
+          rpmbuild -bb ~/rpmbuild/SPECS/prx-sd.spec \
+            --define "_rpmdir $(pwd)/target/rpm" \
+            --target "${RPM_ARCH}"
 
       - name: Upload RPM
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -493,7 +485,10 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Install WiX Toolset
-        run: dotnet tool install --global wix
+        run: |
+          dotnet --version
+          dotnet tool install --global wix --version 5.0.2
+          wix --version
 
       - name: Prepare binary directory
         shell: bash
@@ -518,12 +513,64 @@ jobs:
           path: target/windows/Sylvode-SD-${{ steps.version.outputs.version }}.msi
 
   # ═══════════════════════════════════════════════════════════════════════════
-  # 5. Create GitHub Release with all artifacts
+  # 5. Collect diagnostics (runs even on upstream failure; never publishes)
+  # ═══════════════════════════════════════════════════════════════════════════
+  collect-release-diagnostics:
+    name: Collect Release Diagnostics
+    needs: [build-binaries, build-linux-packages, build-macos-dmg, build-windows-msi]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Record upstream outcomes and artifact inventory
+        env:
+          BINARIES_RESULT: ${{ needs.build-binaries.result }}
+          LINUX_RESULT: ${{ needs.build-linux-packages.result }}
+          MACOS_RESULT: ${{ needs.build-macos-dmg.result }}
+          WINDOWS_RESULT: ${{ needs.build-windows-msi.result }}
+        run: |
+          mkdir -p diagnostics
+          VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/' | tr -d '[:space:]')
+          cat > diagnostics/summary.json << EOF
+          {
+            "version": "${VERSION}",
+            "commit": "${GITHUB_SHA}",
+            "needs": {
+              "build-binaries": "${BINARIES_RESULT}",
+              "build-linux-packages": "${LINUX_RESULT}",
+              "build-macos-dmg": "${MACOS_RESULT}",
+              "build-windows-msi": "${WINDOWS_RESULT}"
+            }
+          }
+          EOF
+          find artifacts/ -type f 2>/dev/null | sort > diagnostics/artifacts-found.txt || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-diagnostics
+          path: diagnostics/
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 6. Create GitHub Release (fail-closed: all 9 build jobs & 18 assets required)
   # ═══════════════════════════════════════════════════════════════════════════
   create-release:
     name: Create Release
     needs: [build-binaries, build-linux-packages, build-macos-dmg, build-windows-msi]
-    if: always() && !cancelled()
+    if: >-
+      needs.build-binaries.result == 'success' &&
+      needs.build-linux-packages.result == 'success' &&
+      needs.build-macos-dmg.result == 'success' &&
+      needs.build-windows-msi.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -538,13 +585,29 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Extract version
+        id: version
+        run: |
+          VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/' | tr -d '[:space:]')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
       - name: List all artifacts
         run: find artifacts/ -type f | sort
 
-      - name: Generate consolidated checksums
+      - name: Generate consolidated checksums (fail-closed)
         run: |
           cd artifacts
-          sha256sum * > SHA256SUMS 2>/dev/null || true
+          rm -f SHA256SUMS
+          sha256sum $(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort) > SHA256SUMS
+
+      - name: Verify complete 9-job / 18-asset release matrix (R4-01)
+        run: |
+          python3 tools/release/release_manifest.py --self-test
+          python3 tools/release/release_manifest.py \
+            --version "${{ steps.version.outputs.version }}" \
+            --commit "${GITHUB_SHA}" \
+            --verify-dir artifacts \
+            --out-manifest release-manifest.json
 
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
@@ -568,7 +631,7 @@ jobs:
             artifacts/SHA256SUMS
 
   # ═══════════════════════════════════════════════════════════════════════════
-  # 6. Publish to package managers
+  # 7. Publish to package managers (strictly gated on verified release)
   # ═══════════════════════════════════════════════════════════════════════════
 
   # ── Homebrew Tap ───────────────────────────────────────────────────────────
@@ -576,7 +639,7 @@ jobs:
     name: Update Homebrew Tap
     needs: create-release
     runs-on: ubuntu-latest
-    if: always() && needs.create-release.result == 'success'
+    if: needs.create-release.result == 'success'
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -589,117 +652,35 @@ jobs:
           VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/' | tr -d '[:space:]')
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Download checksums
+      - name: Download and validate checksums
         env:
           REF_NAME: ${{ github.ref_name }}
         run: |
           TAG="$REF_NAME"
           BASE_URL="https://github.com/sylvode/sd/releases/download/${TAG}"
-          curl -sL "${BASE_URL}/sd-linux-x86_64.sha256" -o linux-x86_64.sha256
-          curl -sL "${BASE_URL}/sd-macos-x86_64.sha256" -o macos-x86_64.sha256
-          curl -sL "${BASE_URL}/sd-macos-aarch64.sha256" -o macos-aarch64.sha256
+          mkdir -p sidecars
+          for target in sd-linux-x86_64 sd-linux-aarch64 sd-macos-x86_64 sd-macos-aarch64; do
+            curl -fsSL "${BASE_URL}/${target}.sha256" -o "sidecars/${target}.sha256"
+          done
 
-      - name: Generate formula and push to tap
+      - name: Render, verify, and push formulas to tap
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           REF_NAME: ${{ github.ref_name }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          TAG="$REF_NAME"
-          BASE_URL="https://github.com/sylvode/sd/releases/download/${TAG}"
+          python3 tools/release/render_channels.py --self-test
+          python3 tools/release/render_channels.py \
+            --channel homebrew \
+            --version "${VERSION}" \
+            --tag "${REF_NAME}" \
+            --sidecars-dir sidecars \
+            --out-dir rendered-tap
 
-          LINUX_X86_SHA=$(awk '{print $1}' linux-x86_64.sha256)
-          MACOS_X86_SHA=$(awk '{print $1}' macos-x86_64.sha256)
-          MACOS_ARM_SHA=$(awk '{print $1}' macos-aarch64.sha256)
-
-          cat > sd.rb << FORMULA
-          class Sd < Formula
-            desc "Open-source Rust antivirus engine with YARA-X and real-time protection"
-            homepage "https://github.com/sylvode/sd"
-            version "${VERSION}"
-            license any_of: ["MIT", "Apache-2.0"]
-
-            on_macos do
-              if Hardware::CPU.intel?
-                url "${BASE_URL}/sd-macos-x86_64"
-                sha256 "${MACOS_X86_SHA}"
-              else
-                url "${BASE_URL}/sd-macos-aarch64"
-                sha256 "${MACOS_ARM_SHA}"
-              end
-            end
-
-            on_linux do
-              url "${BASE_URL}/sd-linux-x86_64"
-              sha256 "${LINUX_X86_SHA}"
-            end
-
-            def install
-              bin.install Dir["sd-*"].first => "sd"
-            end
-
-            def caveats
-              <<~EOS
-                Sylvode SD installed. Quick start:
-                  sd scan /path/to/check
-                  sd update
-                  sd monitor /home /tmp
-              EOS
-            end
-
-            test do
-              assert_match "sd", shell_output("\#{bin}/sd --version")
-            end
-          end
-          FORMULA
-
-          # Compatibility formula for existing `prx-sd` installations
-          cat > prx-sd.rb << FORMULA
-          class PrxSd < Formula
-            desc "Open-source Rust antivirus engine with YARA-X and real-time protection (renamed to sd)"
-            homepage "https://github.com/sylvode/sd"
-            version "${VERSION}"
-            license any_of: ["MIT", "Apache-2.0"]
-
-            deprecate! date: "2026-12-22", because: "was renamed to sylvode/tap/sd"
-
-            on_macos do
-              if Hardware::CPU.intel?
-                url "${BASE_URL}/sd-macos-x86_64"
-                sha256 "${MACOS_X86_SHA}"
-              else
-                url "${BASE_URL}/sd-macos-aarch64"
-                sha256 "${MACOS_ARM_SHA}"
-              end
-            end
-
-            on_linux do
-              url "${BASE_URL}/sd-linux-x86_64"
-              sha256 "${LINUX_X86_SHA}"
-            end
-
-            def install
-              bin.install Dir["sd-*"].first => "sd"
-            end
-
-            def caveats
-              <<~EOS
-                This formula has been renamed to `sylvode/tap/sd`.
-                Migrate with: brew uninstall prx-sd && brew install sylvode/tap/sd
-              EOS
-            end
-
-            test do
-              assert_match "sd", shell_output("\#{bin}/sd --version")
-            end
-          end
-          FORMULA
-
-          # Push to tap repo
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/sylvode/homebrew-tap.git" tap-repo
           mkdir -p tap-repo/Formula
-          cp sd.rb tap-repo/Formula/sd.rb
-          cp prx-sd.rb tap-repo/Formula/prx-sd.rb
+          cp rendered-tap/sd.rb tap-repo/Formula/sd.rb
+          cp rendered-tap/prx-sd.rb tap-repo/Formula/prx-sd.rb
           cd tap-repo
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -712,7 +693,7 @@ jobs:
     name: Update Scoop Bucket
     needs: create-release
     runs-on: ubuntu-latest
-    if: always() && needs.create-release.result == 'success'
+    if: needs.create-release.result == 'success'
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -725,84 +706,33 @@ jobs:
           VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/' | tr -d '[:space:]')
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Download Windows checksum
+      - name: Download and validate Windows checksum
         env:
           REF_NAME: ${{ github.ref_name }}
         run: |
           TAG="$REF_NAME"
-          curl -sL "https://github.com/sylvode/sd/releases/download/${TAG}/sd-windows-x86_64.exe.sha256" -o win.sha256
+          mkdir -p sidecars
+          curl -fsSL "https://github.com/sylvode/sd/releases/download/${TAG}/sd-windows-x86_64.exe.sha256" \
+            -o sidecars/sd-windows-x86_64.exe.sha256
 
-      - name: Generate manifest and push to bucket
+      - name: Render, verify, and push manifests to bucket
         env:
           SCOOP_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
           REF_NAME: ${{ github.ref_name }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          TAG="$REF_NAME"
-          WIN_SHA=$(awk '{print $1}' win.sha256)
-
-          cat > sd.json << MANIFEST
-          {
-              "version": "${VERSION}",
-              "description": "Open-source antivirus engine with YARA-X, hash matching, and real-time protection",
-              "homepage": "https://github.com/sylvode/sd",
-              "license": {
-                  "identifier": "MIT|Apache-2.0",
-                  "url": "https://github.com/sylvode/sd/blob/main/LICENSE-MIT"
-              },
-              "url": "https://github.com/sylvode/sd/releases/download/${TAG}/sd-windows-x86_64.exe",
-              "hash": "${WIN_SHA}",
-              "bin": [["sd-windows-x86_64.exe", "sd"]],
-              "checkver": {
-                  "url": "https://api.github.com/repos/sylvode/sd/releases/latest",
-                  "jsonpath": "$.tag_name",
-                  "regex": "v([\\\\d.]+)"
-              },
-              "autoupdate": {
-                  "url": "https://github.com/sylvode/sd/releases/download/v\$version/sd-windows-x86_64.exe",
-                  "hash": {
-                      "url": "\$baseurl/sd-windows-x86_64.exe.sha256",
-                      "regex": "^([a-f0-9]{64})"
-                  }
-              }
-          }
-          MANIFEST
-
-          cat > prx-sd.json << MANIFEST
-          {
-              "version": "${VERSION}",
-              "description": "Open-source antivirus engine (deprecated alias for sd)",
-              "homepage": "https://github.com/sylvode/sd",
-              "license": {
-                  "identifier": "MIT|Apache-2.0",
-                  "url": "https://github.com/sylvode/sd/blob/main/LICENSE-MIT"
-              },
-              "notes": [
-                  "The 'prx-sd' manifest has been renamed to 'sd'.",
-                  "Migrate with: scoop uninstall prx-sd && scoop install sylvode/sd"
-              ],
-              "url": "https://github.com/sylvode/sd/releases/download/${TAG}/sd-windows-x86_64.exe",
-              "hash": "${WIN_SHA}",
-              "bin": [["sd-windows-x86_64.exe", "sd"]],
-              "checkver": {
-                  "url": "https://api.github.com/repos/sylvode/sd/releases/latest",
-                  "jsonpath": "$.tag_name",
-                  "regex": "v([\\\\d.]+)"
-              },
-              "autoupdate": {
-                  "url": "https://github.com/sylvode/sd/releases/download/v\$version/sd-windows-x86_64.exe",
-                  "hash": {
-                      "url": "\$baseurl/sd-windows-x86_64.exe.sha256",
-                      "regex": "^([a-f0-9]{64})"
-                  }
-              }
-          }
-          MANIFEST
+          python3 tools/release/render_channels.py --self-test
+          python3 tools/release/render_channels.py \
+            --channel scoop \
+            --version "${VERSION}" \
+            --tag "${REF_NAME}" \
+            --sidecars-dir sidecars \
+            --out-dir rendered-scoop
 
           git clone "https://x-access-token:${SCOOP_TOKEN}@github.com/sylvode/scoop-bucket.git" scoop-repo
           mkdir -p scoop-repo/bucket
-          cp sd.json scoop-repo/bucket/sd.json
-          cp prx-sd.json scoop-repo/bucket/prx-sd.json
+          cp rendered-scoop/sd.json scoop-repo/bucket/sd.json
+          cp rendered-scoop/prx-sd.json scoop-repo/bucket/prx-sd.json
           cd scoop-repo
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

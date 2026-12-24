@@ -20,8 +20,13 @@ class Sd < Formula
   end
 
   on_linux do
-    url "https://github.com/sylvode/sd/releases/download/v#{version}/sd-linux-x86_64"
-    sha256 "PLACEHOLDER"
+    if Hardware::CPU.arm?
+      url "https://github.com/sylvode/sd/releases/download/v#{version}/sd-linux-aarch64"
+      sha256 "PLACEHOLDER"
+    else
+      url "https://github.com/sylvode/sd/releases/download/v#{version}/sd-linux-x86_64"
+      sha256 "PLACEHOLDER"
+    end
   end
 
   def install
@@ -44,6 +49,6 @@ class Sd < Formula
   end
 
   test do
-    assert_match "sd", shell_output("#{bin}/sd --version")
+    assert_match version.to_s, shell_output("#{bin}/sd --version")
   end
 end
