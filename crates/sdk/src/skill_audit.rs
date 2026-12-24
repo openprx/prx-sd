@@ -312,6 +312,8 @@ fn is_inside_skill_bundle(root: &Path, file_path: &Path, rel_norm: &str) -> bool
     let lower = rel_norm.to_ascii_lowercase();
     if lower == "skill.md"
         || lower.ends_with("/skill.md")
+        || lower == "skill.toml"
+        || lower.ends_with("/skill.toml")
         || lower.starts_with("skills/")
         || lower.contains("/skills/")
         || lower.starts_with(".skills/")
@@ -321,7 +323,11 @@ fn is_inside_skill_bundle(root: &Path, file_path: &Path, rel_norm: &str) -> bool
     }
     let mut cur = file_path.parent();
     while let Some(dir) = cur {
-        if dir.join("SKILL.md").is_file() || dir.join("skill.md").is_file() {
+        if dir.join("SKILL.md").is_file()
+            || dir.join("skill.md").is_file()
+            || dir.join("SKILL.toml").is_file()
+            || dir.join("skill.toml").is_file()
+        {
             return true;
         }
         if dir == root {
@@ -332,7 +338,14 @@ fn is_inside_skill_bundle(root: &Path, file_path: &Path, rel_norm: &str) -> bool
     false
 }
 
-fn is_known_agent_config(rel_norm: &str) -> bool {
+fn is_tool_config_dir_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".claude" | ".gemini" | ".codex" | ".cursor" | ".agents" | ".agent"
+    )
+}
+
+fn is_known_agent_config(root: &Path, file_path: &Path, rel_norm: &str) -> bool {
     let lower = rel_norm.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or("");
     if matches!(
@@ -342,7 +355,9 @@ fn is_known_agent_config(rel_norm: &str) -> bool {
             | "agent.yaml"
             | "agent.yml"
             | "agents.md"
+            | "agents.override.md"
             | "claude.md"
+            | ".claude.json"
             | "gemini.md"
             | "mcp.json"
             | ".mcp.json"
@@ -351,10 +366,27 @@ fn is_known_agent_config(rel_norm: &str) -> bool {
     ) {
         return true;
     }
-    let components: Vec<&str> = lower.split('/').collect();
-    components
-        .iter()
-        .any(|c| matches!(*c, ".claude" | ".gemini" | ".codex" | ".cursor" | ".agents" | ".agent"))
+    if lower.split('/').any(is_tool_config_dir_name) {
+        return true;
+    }
+    // Root-invariant tool config detection (R4-05): if caller passed a tool
+    // configuration directory itself (e.g. `.codex/`, `.claude/`, `.gemini/`)
+    // as `root`, files inside it remain `AgentConfig`.
+    let mut cur = file_path.parent();
+    while let Some(dir) = cur {
+        if dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_tool_config_dir_name)
+        {
+            return true;
+        }
+        if dir == root {
+            break;
+        }
+        cur = dir.parent();
+    }
+    false
 }
 
 /// Discover agent configuration and skill files under `root`, recording only
@@ -380,7 +412,7 @@ pub fn discover_agent_inventory(root: &Path) -> Result<Vec<AgentInventoryItem>> 
         let rel_norm = normalize_relative_path(rel);
         let kind = if is_inside_skill_bundle(root, path, &rel_norm) {
             AgentArtifactKind::SkillBundleFile
-        } else if is_known_agent_config(&rel_norm) {
+        } else if is_known_agent_config(root, path, &rel_norm) {
             AgentArtifactKind::AgentConfig
         } else {
             AgentArtifactKind::Unclassified
@@ -877,6 +909,72 @@ mod tests {
         assert_eq!(
             kind_of(&bundle_items, "scripts/colour.txt"),
             Some(AgentArtifactKind::SkillBundleFile)
+        );
+    }
+
+    #[test]
+    fn r4_05_root_invariant_toml_skill_and_tool_config_classification() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        std::fs::create_dir_all(root.join("skills/drawing")).unwrap();
+        std::fs::write(root.join("skills/drawing/SKILL.toml"), "name = \"drawing\"\n").unwrap();
+        std::fs::write(root.join("skills/drawing/reference.txt"), "ref").unwrap();
+        std::fs::create_dir_all(root.join(".codex")).unwrap();
+        std::fs::write(root.join(".codex/config.toml"), "model = \"x\"\n").unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(root.join(".claude/settings.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join(".gemini")).unwrap();
+        std::fs::write(root.join(".gemini/settings.json"), "{}").unwrap();
+        std::fs::write(root.join("AGENTS.override.md"), "override").unwrap();
+        std::fs::write(root.join(".claude.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/meeting.txt"), "plain notes").unwrap();
+
+        let from_ws = discover_agent_inventory(root).unwrap();
+        let ws_kind = |rel: &str| from_ws.iter().find(|i| i.relative_path == rel).map(|i| i.kind);
+        assert_eq!(
+            ws_kind("skills/drawing/SKILL.toml"),
+            Some(AgentArtifactKind::SkillBundleFile)
+        );
+        assert_eq!(
+            ws_kind("skills/drawing/reference.txt"),
+            Some(AgentArtifactKind::SkillBundleFile)
+        );
+        assert_eq!(ws_kind(".codex/config.toml"), Some(AgentArtifactKind::AgentConfig));
+        assert_eq!(ws_kind(".claude/settings.json"), Some(AgentArtifactKind::AgentConfig));
+        assert_eq!(ws_kind(".gemini/settings.json"), Some(AgentArtifactKind::AgentConfig));
+        assert_eq!(ws_kind("AGENTS.override.md"), Some(AgentArtifactKind::AgentConfig));
+        assert_eq!(ws_kind(".claude.json"), Some(AgentArtifactKind::AgentConfig));
+        assert_eq!(ws_kind("notes/meeting.txt"), Some(AgentArtifactKind::Unclassified));
+
+        // Scanning each tool/package directory directly as root MUST preserve exact classification.
+        let from_drawing = discover_agent_inventory(&root.join("skills/drawing")).unwrap();
+        for f in ["SKILL.toml", "reference.txt"] {
+            assert_eq!(
+                from_drawing.iter().find(|i| i.relative_path == f).map(|i| i.kind),
+                Some(AgentArtifactKind::SkillBundleFile),
+                "standalone drawing root: {f}"
+            );
+        }
+        for (dir, file) in [
+            (".codex", "config.toml"),
+            (".claude", "settings.json"),
+            (".gemini", "settings.json"),
+        ] {
+            let inv = discover_agent_inventory(&root.join(dir)).unwrap();
+            assert_eq!(
+                inv.iter().find(|i| i.relative_path == file).map(|i| i.kind),
+                Some(AgentArtifactKind::AgentConfig),
+                "standalone tool root {dir}/{file}"
+            );
+        }
+        let from_notes = discover_agent_inventory(&root.join("notes")).unwrap();
+        assert_eq!(
+            from_notes
+                .iter()
+                .find(|i| i.relative_path == "meeting.txt")
+                .map(|i| i.kind),
+            Some(AgentArtifactKind::Unclassified)
         );
     }
 }

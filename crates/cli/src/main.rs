@@ -274,6 +274,90 @@ pub enum ModelAction {
         #[arg(long)]
         verify_content: bool,
     },
+    /// Compare an SD static model report against a runtime load plan (UX03).
+    Compare {
+        /// Path to the `sd.model-report/1` JSON report.
+        report: PathBuf,
+        /// Path to the `sd.model-load-plan/1` JSON load plan.
+        plan: PathBuf,
+        /// Output comparison result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands for the Agent & Skill Change Center (`sd changes`, UX02).
+#[derive(Subcommand)]
+pub enum ChangesAction {
+    /// List observed agent/skill changes.
+    List {
+        /// Show only pending items awaiting review.
+        #[arg(long)]
+        pending: bool,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show detailed diff, attribution, and revision metadata for one change.
+    Show {
+        /// Immutable change ID.
+        change_id: String,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Conditionally approve an observed change matching the expected digest.
+    Approve {
+        /// Immutable change ID.
+        change_id: String,
+        /// Expected SHA-256 bundle digest seen during review.
+        #[arg(long)]
+        expected_digest: String,
+        /// Expected declared version seen during review.
+        #[arg(long)]
+        expected_version: Option<String>,
+        /// Optional idempotency request ID.
+        #[arg(long)]
+        request_id: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an existing approval by approval ID or change ID.
+    Revoke {
+        /// Approval ID or change ID to revoke.
+        id: String,
+        /// Optional revocation reason.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands for read-only operation history inspection and export (`sd history`, UX04).
+#[derive(Subcommand)]
+pub enum HistoryAction {
+    /// Show operation timeline for an operation, batch, change, or quarantine ID (or `all`).
+    Show {
+        /// Operation, batch, change, or quarantine ID (or `all`).
+        id: String,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export operation history timeline (supports strict path/token redaction).
+    Export {
+        /// Operation, batch, change, or quarantine ID (or `all`).
+        id: String,
+        /// Strip absolute user paths, tokens, and secrets before export.
+        #[arg(long)]
+        redacted: bool,
+        /// Optional output file path (prints JSON to stdout when omitted).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 /// Subcommands for eBPF runtime management.
@@ -618,6 +702,22 @@ enum Commands {
         #[arg(long)]
         log_path: Option<PathBuf>,
     },
+    /// Show read-only runtime health, per-field configuration adoption, and reload status.
+    Doctor {
+        /// Output diagnostics as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect, approve, or revoke Agent & Skill changes (Change Center, UX02).
+    Changes {
+        #[command(subcommand)]
+        action: ChangesAction,
+    },
+    /// Inspect or export read-only operation history timelines (UX04).
+    History {
+        #[command(subcommand)]
+        action: HistoryAction,
+    },
 }
 
 /// Value parser for `sd tui --screen`: the screen names, case-insensitive.
@@ -770,10 +870,19 @@ async fn main() -> Result<()> {
     let data_dir = cli.data_dir_path();
     let explicit_dir = cli.data_dir.is_some();
     let strict_scan = matches!(cli.command, Commands::Scan { strict_exit: true, .. });
-    // `sd tui` prepares the data directory itself, after its terminal checks
-    // and never with `--read-only`.
-    if !matches!(cli.command, Commands::Tui { .. })
-        && let Err(e) = prepare_data_dir(&data_dir)
+    // `sd tui` and read-only diagnostics/queries do not create data directories.
+    if !matches!(
+        cli.command,
+        Commands::Tui { .. }
+            | Commands::Doctor { .. }
+            | Commands::History { .. }
+            | Commands::Changes {
+                action: ChangesAction::List { .. } | ChangesAction::Show { .. }
+            }
+            | Commands::Model {
+                action: ModelAction::Compare { .. }
+            }
+    ) && let Err(e) = prepare_data_dir(&data_dir)
     {
         if strict_scan {
             eprintln!("Error: {e:#}");
@@ -997,6 +1106,7 @@ async fn main() -> Result<()> {
                 profile,
                 verify_content,
             } => commands::model::run_scan(&path, json, &profile, verify_content),
+            ModelAction::Compare { report, plan, json } => commands::model::run_compare(&report, &plan, json),
         },
         Commands::Runtime { action } => match action {
             RuntimeAction::Status => commands::runtime::run_status().await,
@@ -1006,6 +1116,34 @@ async fn main() -> Result<()> {
             upstream,
             log_path,
         } => commands::dns_proxy::run(&listen, &upstream, log_path.as_deref(), &data_dir).await,
+        Commands::Doctor { json } => commands::doctor::run(&data_dir, json).await,
+        Commands::Changes { action } => match action {
+            ChangesAction::List { pending, json } => commands::changes::run_list(&data_dir, pending, json),
+            ChangesAction::Show { change_id, json } => commands::changes::run_show(&data_dir, &change_id, json),
+            ChangesAction::Approve {
+                change_id,
+                expected_digest,
+                expected_version,
+                request_id,
+                json,
+            } => commands::changes::run_approve(
+                &data_dir,
+                &change_id,
+                &expected_digest,
+                expected_version.as_deref(),
+                request_id.as_deref(),
+                json,
+            ),
+            ChangesAction::Revoke { id, reason, json } => {
+                commands::changes::run_revoke(&data_dir, &id, reason.as_deref(), json)
+            }
+        },
+        Commands::History { action } => match action {
+            HistoryAction::Show { id, json } => commands::history::run_show(&data_dir, &id, json),
+            HistoryAction::Export { id, redacted, output } => {
+                commands::history::run_export(&data_dir, &id, redacted, output.as_deref())
+            }
+        },
         Commands::Tui {
             paths,
             screen,

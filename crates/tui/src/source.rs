@@ -115,12 +115,7 @@ impl Source for SdkSource {
             Call::EngineInfo => Reply::EngineInfoLoaded(self.sdk.engine_info().await.map(Box::new)),
             Call::SettingsLoad => Reply::SettingsLoaded(self.sdk.settings().await.map(Box::new)),
             Call::SaveSettings(patch) => {
-                let result = self
-                    .sdk
-                    .save_settings_with_receipt(*patch)
-                    .await
-                    .and_then(prx_sd_sdk::SettingsApplyReceipt::into_adopted_settings)
-                    .map(Box::new);
+                let result = self.sdk.save_settings_with_receipt(*patch).await.map(Box::new);
                 Reply::SettingsSaved(result)
             }
             Call::AdblockLoad => Reply::AdblockLoaded {

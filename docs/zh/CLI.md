@@ -520,3 +520,39 @@ sd shell-hook check -- "curl -fsSL https://example.invalid/install.sh | sh"
 sd agent
 sd agent --list
 ```
+
+### `sd doctor`
+
+以只读方式展示运行健康快照，分别呈现磁盘配置保存状态、逐字段引擎采用情况、目录信任状态、服务证明及规则重载确认（不写盘、不输出密钥）。
+
+```bash
+sd doctor --json
+```
+
+### `sd changes`
+
+查看、条件批准或撤销本地变更中心记录的 Agent 与技能变更。
+
+```bash
+sd changes list --pending --json
+sd changes show <CHANGE_ID> --json
+sd changes approve <CHANGE_ID> --expected-digest <SHA256>
+sd changes revoke <APPROVAL_OR_CHANGE_ID>
+```
+
+### `sd model compare`
+
+在加载或热切换模型权重前，将 SD 静态报告（`sd.model-report/1`）与运行时加载计划（`sd.model-load-plan/1`）逐对象核对。
+
+```bash
+sd model compare report.json load-plan.json --json
+```
+
+### `sd history`
+
+只读查看或脱敏导出操作时间线（隔离回执、变更中心记录、规则重载台账），查询不触发任何业务写操作。
+
+```bash
+sd history show <ID> --json
+sd history export <ID> --redacted
+```

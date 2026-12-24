@@ -119,10 +119,10 @@ struct Offer {
     failed: String,
 }
 
-/// Shows `offer` and, when its button is pressed, asks for the grant.
+/// Shows `offer` and confirms delivery through `tx` before waiting for button clicks (R2-11).
 /// Falls back to a plain notification where `notify-send` has no buttons.
-fn offer(o: &Offer) {
-    let out = std::process::Command::new("notify-send")
+fn offer_confirmed(o: &Offer, tx: &std::sync::mpsc::SyncSender<bool>) -> bool {
+    let spawned = std::process::Command::new("notify-send")
         .args([
             "--app-name=Sylvode SD",
             "--icon=security-high",
@@ -131,22 +131,32 @@ fn offer(o: &Offer) {
             &escape_markup(&o.body),
         ])
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output();
-    match out {
-        Ok(out) if out.status.success() => {
-            if String::from_utf8_lossy(&out.stdout).trim() == "allow" {
-                let ok = match &o.package {
-                    Some((name, version)) => grant_package(name, version),
-                    None => grant(&o.program, o.send),
-                };
-                notify(&o.title, if ok { &o.done } else { &o.failed });
+        .spawn();
+    spawned.map_or_else(
+        |_| {
+            let ok = notify(&o.title, &o.body);
+            let _ = tx.send(ok);
+            ok
+        },
+        |child| {
+            let _ = tx.send(true);
+            match child.wait_with_output() {
+                Ok(out) if out.status.success() => {
+                    if String::from_utf8_lossy(&out.stdout).trim() == "allow" {
+                        let ok = match &o.package {
+                            Some((name, version)) => grant_package(name, version),
+                            None => grant(&o.program, o.send),
+                        };
+                        let _ = notify(&o.title, if ok { &o.done } else { &o.failed });
+                    }
+                    true
+                }
+                _ => notify(&o.title, &o.body),
             }
-        }
-        _ => {
-            let _ = notify(&o.title, &o.body);
-        }
-    }
+        },
+    )
 }
 
 /// The first 16 hex characters of the program's SHA-256, as read now.
@@ -286,10 +296,9 @@ enum Shown {
     Offer(Box<Offer>),
 }
 
-/// Shows the notices of one round ([`rounds`]); a button waits on its own
-/// thread. Returns `true` only when every synchronous notification was
-/// delivered (or no notices needed delivery), so callers do not advance the
-/// read cursor on desktop notification failures (R2-11).
+/// Shows the notices of one round ([`rounds`]); both plain and interactive
+/// button notifications must confirm launch/delivery before the caller advances
+/// the read cursor (R2-11 / R5). Spawning a thread alone never counts as delivery.
 fn show(words: &NoticeText, shown: &[Notice], waiting: &Arc<AtomicUsize>) -> bool {
     let free = OFFERS_MAX.saturating_sub(waiting.load(Ordering::Acquire));
     let mut all_delivered = true;
@@ -304,13 +313,23 @@ fn show(words: &NoticeText, shown: &[Notice], waiting: &Arc<AtomicUsize>) -> boo
                 waiting.fetch_add(1, Ordering::AcqRel);
                 let w = Arc::clone(waiting);
                 let (title, body) = (o.title.clone(), o.body.clone());
+                let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
                 let spawned = std::thread::Builder::new()
                     .name("sd-agent-offer".into())
                     .spawn(move || {
-                        offer(&o);
+                        let delivered = offer_confirmed(&o, &tx);
+                        let _ = tx.send(delivered);
                         w.fetch_sub(1, Ordering::AcqRel);
                     });
-                if spawned.is_err() {
+                if spawned.is_ok() {
+                    // Wait boundedly for the notification command to actually
+                    // spawn/confirm delivery rather than assuming thread creation
+                    // succeeded (R2-11).
+                    let confirmed = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false);
+                    if !confirmed {
+                        all_delivered = false;
+                    }
+                } else {
                     waiting.fetch_sub(1, Ordering::AcqRel);
                     if !notify(&title, &body) {
                         all_delivered = false;

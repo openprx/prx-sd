@@ -111,13 +111,14 @@ pub fn generate_html_report(results: &[ScanResult], scan_path: &str, elapsed_ms:
     render_html_report(results, None, &[], &[], &[], scan_path, elapsed_ms)
 }
 
-/// Generate a self-contained HTML scan report from scan results and optional
-/// directory-level summary totals.
-pub fn generate_html_report_with_summary(
+/// Generate a self-contained HTML scan report including real remediation/quarantine
+/// action receipts so direct `sd scan --report` matches `sd report` conversion (R2-08).
+pub fn generate_html_report_with_summary_and_actions(
     results: &[ScanResult],
     summary: Option<&ScanTotals>,
     file_errors: &[FileScanError],
     walk_errors: &[WalkError],
+    actions: &[prx_sd_remediation::RemediationResult],
     scan_path: &str,
     elapsed_ms: u64,
 ) -> String {
@@ -127,7 +128,7 @@ pub fn generate_html_report_with_summary(
         projected.as_ref(),
         file_errors,
         walk_errors,
-        &[],
+        actions,
         scan_path,
         elapsed_ms,
     )

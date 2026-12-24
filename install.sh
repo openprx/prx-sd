@@ -73,11 +73,13 @@ Usage:
   install.sh [OPTIONS]
 
 Options:
+  --user             Install strictly for the current user (no system services or root writes)
+  --system           Install system-wide (default when running as root)
   --prefix DIR       Installation prefix (default: /usr/local or ~/.local)
   --data-dir DIR     Your own data directory for sd (default: ~/.prx-sd)
   --version VER      Version to install (default: latest)
   --no-protection    Install the protection service but do not turn it on
-  --uninstall        Remove Sylvode SD and all associated files
+  --uninstall        Remove Sylvode SD and associated files within the selected scope
   -h, --help         Show this help
 USAGE
             exit 0 ;;
@@ -159,8 +161,8 @@ do_uninstall() {
         success "Removed ${BIN_DIR}/sd"
     fi
 
-    # Remove systemd service (Linux)
-    if [ "$OS" = "linux" ]; then
+    # Remove systemd service (Linux, system scope only)
+    if [ "$OS" = "linux" ] && [ "$INSTALL_MODE" != "user" ]; then
         local service_file="/etc/systemd/system/prx-sd.service"
         if [ -f "$service_file" ]; then
             $MAYBE_SUDO systemctl stop prx-sd 2>/dev/null || true
@@ -194,35 +196,58 @@ do_uninstall() {
         fi
     fi
 
-    # Remove launchd plist (macOS)
+    # Remove launchd plist (macOS, respecting user vs system scope)
     if [ "$OS" = "macos" ]; then
-        local plist_file="/Library/LaunchDaemons/com.prxsd.daemon.plist"
-        if [ -f "$plist_file" ]; then
-            $MAYBE_SUDO launchctl bootout system "$plist_file" 2>/dev/null || true
-            $MAYBE_SUDO rm -f "$plist_file"
-            success "Removed launchd daemon"
+        if [ "$INSTALL_MODE" = "user" ]; then
+            local user_plist="${HOME}/Library/LaunchAgents/com.prxsd.daemon.plist"
+            if [ -f "$user_plist" ]; then
+                launchctl bootout "gui/$(id -u)" "$user_plist" 2>/dev/null || true
+                rm -f "$user_plist"
+                success "Removed user launchd agent"
+            fi
+        else
+            local plist_file="/Library/LaunchDaemons/com.prxsd.daemon.plist"
+            if [ -f "$plist_file" ]; then
+                $MAYBE_SUDO launchctl bootout system "$plist_file" 2>/dev/null || true
+                $MAYBE_SUDO rm -f "$plist_file"
+                success "Removed launchd daemon"
+            fi
         fi
     fi
 
-    # Remove shell completions
-    for f in \
-        "/etc/bash_completion.d/sd" \
-        "${HOME}/.local/share/bash-completion/completions/sd" \
-        "/usr/local/share/zsh/site-functions/_sd" \
-        "${HOME}/.zsh/completions/_sd" \
-        "/usr/share/fish/vendor_completions.d/sd.fish" \
-        "${HOME}/.config/fish/completions/sd.fish"; do
-        if [ -f "$f" ]; then
-            rm -f "$f" 2>/dev/null || $MAYBE_SUDO rm -f "$f" 2>/dev/null || true
-            success "Removed $f"
-        fi
-    done
+    # Remove shell completions within the selected scope
+    if [ "$INSTALL_MODE" = "user" ]; then
+        for f in \
+            "${HOME}/.local/share/bash-completion/completions/sd" \
+            "${HOME}/.zsh/completions/_sd" \
+            "${HOME}/.config/fish/completions/sd.fish"; do
+            if [ -f "$f" ]; then
+                rm -f "$f" 2>/dev/null || true
+                success "Removed $f"
+            fi
+        done
+    else
+        for f in \
+            "/etc/bash_completion.d/sd" \
+            "${HOME}/.local/share/bash-completion/completions/sd" \
+            "/usr/local/share/zsh/site-functions/_sd" \
+            "${HOME}/.zsh/completions/_sd" \
+            "/usr/share/fish/vendor_completions.d/sd.fish" \
+            "${HOME}/.config/fish/completions/sd.fish"; do
+            if [ -f "$f" ]; then
+                rm -f "$f" 2>/dev/null || $MAYBE_SUDO rm -f "$f" 2>/dev/null || true
+                success "Removed $f"
+            fi
+        done
+    fi
 
-    # Remove desktop entry
-    local desktop_file="/usr/share/applications/prx-sd.desktop"
-    if [ -f "$desktop_file" ]; then
-        $MAYBE_SUDO rm -f "$desktop_file"
-        success "Removed desktop entry"
+    # Remove desktop entry (system scope only)
+    if [ "$INSTALL_MODE" != "user" ]; then
+        local desktop_file="/usr/share/applications/prx-sd.desktop"
+        if [ -f "$desktop_file" ]; then
+            $MAYBE_SUDO rm -f "$desktop_file"
+            success "Removed desktop entry"
+        fi
     fi
 
     # Remove data directory
@@ -566,7 +591,11 @@ EOF
         warn "systemd is not running; protection is installed but not started."
         PROTECTION_STATE="installed, not started (no systemd)"
     elif [ "$NO_PROTECTION" = "1" ]; then
-        PROTECTION_STATE="installed, off (--no-protection)"
+        if systemctl is-active --quiet prx-sd.service 2>/dev/null; then
+            PROTECTION_STATE="installed, not requested to start (existing service still active)"
+        else
+            PROTECTION_STATE="installed, not requested to start (--no-protection)"
+        fi
         info "  Turn it on with: sudo systemctl enable --now prx-sd"
     elif [ ! -e "$marker" ]; then
         if $MAYBE_SUDO systemctl enable prx-sd-dns.socket prx-sd.service >/dev/null 2>&1; then
@@ -592,6 +621,42 @@ EOF
 # --- Install launchd plist (macOS) -------------------------------------------
 
 install_launchd_plist() {
+    if [ "$INSTALL_MODE" = "user" ]; then
+        if [ "$NO_PROTECTION" = "1" ]; then
+            PROTECTION_STATE="user install, background agent not requested (--no-protection)"
+            return 0
+        fi
+        local plist_dir="${HOME}/Library/LaunchAgents"
+        local plist_file="${plist_dir}/com.prxsd.daemon.plist"
+        mkdir -p "$plist_dir"
+        info "Installing user launchd agent at ${plist_file}..."
+        cat > "$plist_file" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.prxsd.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${BIN_DIR}/sd</string>
+        <string>monitor</string>
+        <string>${HOME}</string>
+        <string>--data-dir</string>
+        <string>${DATA_DIR}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <false/>
+</dict>
+</plist>
+EOF
+        chmod 644 "$plist_file"
+        PROTECTION_STATE="user launchd agent installed, not started"
+        success "User launchd plist installed at ${plist_file}"
+        info "  Load with: launchctl bootstrap gui/$(id -u) ${plist_file}"
+        return 0
+    fi
+
     local plist_file="/Library/LaunchDaemons/com.prxsd.daemon.plist"
     info "Installing launchd daemon..."
 
@@ -643,9 +708,9 @@ fi
 install_completions() {
     info "Installing shell completions..."
 
-    # Bash completions
+    # Bash completions (strictly scoped to user vs system)
     local bash_comp_dir=""
-    if [ -d "/etc/bash_completion.d" ]; then
+    if [ "$INSTALL_MODE" != "user" ] && [ -d "/etc/bash_completion.d" ]; then
         bash_comp_dir="/etc/bash_completion.d"
     else
         bash_comp_dir="${HOME}/.local/share/bash-completion/completions"
@@ -676,9 +741,10 @@ install_completions() {
     fi
 
     if [ -n "$zsh_src" ]; then
-        local zsh_comp_dir="/usr/local/share/zsh/site-functions"
-        if [ ! -d "$zsh_comp_dir" ] || [ ! -w "$zsh_comp_dir" ]; then
-            zsh_comp_dir="${HOME}/.zsh/completions"
+        local zsh_comp_dir="${HOME}/.zsh/completions"
+        if [ "$INSTALL_MODE" != "user" ] && [ -d "/usr/local/share/zsh/site-functions" ] && [ -w "/usr/local/share/zsh/site-functions" ]; then
+            zsh_comp_dir="/usr/local/share/zsh/site-functions"
+        else
             mkdir -p "$zsh_comp_dir"
         fi
         if [ "$zsh_comp_dir" = "/usr/local/share/zsh/site-functions" ]; then

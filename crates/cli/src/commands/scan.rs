@@ -516,11 +516,13 @@ pub async fn run(
     // skipped target is never shown as Clean (design 4.9).
     let scanned: Vec<ScanResult> = results.iter().filter(|r| r.skipped.is_none()).cloned().collect();
 
-    // Run automatic remediation / quarantine before emitting `--json-object`
-    // so structured machine output carries final action receipts in one shot.
+    // Run automatic remediation / quarantine ONCE before emitting structured
+    // JSON or direct HTML reports so `--json-object`, `--report`, and `sd report`
+    // all consume the exact same final action receipts (R2-08 / S2).
     let mut action_receipts: Vec<prx_sd_remediation::RemediationResult> = Vec::new();
     let max_len = engine.config().max_file_size;
-    if output_form == ScanOutput::JsonObject {
+    let run_actions_before_output = output_form == ScanOutput::JsonObject || report.is_some();
+    if run_actions_before_output {
         match trust.trusted_dir() {
             Some(work) if remediate => match remediate_threats(&scanned, work, max_len, lines).await {
                 Ok(receipts) => action_receipts = receipts,
@@ -592,13 +594,15 @@ pub async fn run(
     }
 
     // Generate HTML report if requested. Pass ALL results (including skipped
-    // targets) plus directory totals so skipped files are never shown as clean.
+    // targets), directory totals, and real action receipts so direct HTML matches
+    // `sd report` JSON-to-HTML conversion (R2-08).
     if let Some(report_path) = &report {
-        let html = super::report::generate_html_report_with_summary(
+        let html = super::report::generate_html_report_with_summary_and_actions(
             &results,
             Some(&totals),
             &file_errors,
             &walk_errors,
+            &action_receipts,
             &path.display().to_string(),
             elapsed_ms,
         );
@@ -606,8 +610,8 @@ pub async fn run(
         lines.say(format_args!("Report saved to {}", report_path.display()));
     }
 
-    // Remediation for text / bare `--json` modes (already run above for `--json-object`).
-    if output_form != ScanOutput::JsonObject {
+    // Remediation for text / bare `--json` modes without `--report` (already run above otherwise).
+    if !run_actions_before_output {
         match trust.trusted_dir() {
             Some(work) if remediate => {
                 if let Err(e) = remediate_threats(&scanned, work, max_len, lines).await {

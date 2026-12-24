@@ -12,8 +12,11 @@
 //! before display. Types that carry such text say so in their documentation.
 
 mod adblock;
+pub mod change_center;
 mod error;
 pub mod fleet;
+pub mod health;
+pub mod history;
 mod job;
 mod model_scan;
 mod monitor;
@@ -43,6 +46,7 @@ pub use error::{
     Confirmation, DataDirCause, DirConfirmation, ErrorCode, ErrorDto, Operation, OwnerChangeConfirmation,
     OwnerChangeReason, Refusal, RefusalDetail, SdkError, SignatureDbCause, SymlinkReason,
 };
+pub use health::{HEALTH_SNAPSHOT_SCHEMA, HealthSnapshot, OverallAdoptionStatus, ReloadStatusSnapshot};
 pub use job::{CancelToken, EVENT_CAPACITY, Job, JobId, JobKind};
 pub use model_scan::{ModelScanProfile, ModelScanReport, ModelScanRequest};
 pub use monitor::{MonitorEvent, MonitorJob, MonitorRequest, MonitorSummary};
@@ -52,6 +56,7 @@ pub use protection::{OriginView, TRUST_LIST_MAX, TrustClassView, TrustEntry, Tru
 /// Whether a scan used the signature database of the data directory
 /// (contract A33).
 pub use prx_sd_core::{HashDbOffReason, HashDbState};
+pub use prx_sd_models::report::{LoadPlanComparison, LoadPlanEntry, ModelLoadPlan, compare_load_plan};
 pub use quarantine::{
     DeleteAllReport, QuarantineEntry, QuarantineId, QuarantineStats, RestoreOptions, RestoreReport, RestoreTarget,
 };
@@ -60,7 +65,8 @@ pub use service_link::{
     B0Cell, BeaconBackend, BeaconInfo, EnforcementCell, Heartbeat, ServiceBeacon, ServiceLink, SourceLiveness,
 };
 pub use settings::{
-    ConfigLayout, SecretUpdate, Settings, SettingsApplyReceipt, SettingsApplyState, SettingsPatch, SettingsSource,
+    ConfigLayout, FieldAdoptionState, FieldAdoptionStatus, SecretUpdate, Settings, SettingsApplyReceipt,
+    SettingsApplyState, SettingsPatch, SettingsSource,
 };
 pub use status::{
     ActionTaken, AlertAction, AlertQuery, AlertRecord, B0Tier, Dashboard, DayCount, DegradedRow, DetectOnlyReason,

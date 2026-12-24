@@ -83,28 +83,62 @@ pub struct Settings {
     pub source: SettingsSource,
 }
 
+/// Per-field adoption status separating requested, persisted, and loaded engine values (R4-09 / H5-01..H5-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FieldAdoptionState {
+    Adopted,
+    SavedNotAdopted,
+    PendingLiveReload,
+    ConsumerUnsupported,
+    DisabledByDependency,
+    RedactedConfigured,
+    Unset,
+}
+
+/// Detailed per-field adoption breakdown inside [`SettingsApplyReceipt`] and health snapshots.
+///
+/// Secrets (such as `vt_api_key`) are never placed in `requested`, `saved`, or `loaded`;
+/// only presence (`"set"` / `"unset"`) and consumer usage are reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FieldAdoptionStatus {
+    pub field: String,
+    pub requested: Option<String>,
+    pub saved: Option<String>,
+    pub loaded: Option<String>,
+    pub source: String,
+    pub consumer: String,
+    pub instance_id: String,
+    pub generation: u64,
+    pub observed_at_unix: u64,
+    pub state: FieldAdoptionState,
+    pub reason: Option<String>,
+}
+
 /// Explicit distinction between saving `config.json` on disk and confirming
-/// live runtime application (R2-04 / S3).
+/// live runtime application (R2-04 / R4-09 / S3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SettingsApplyState {
-    /// Saved atomically to `config.json`, but the scan engine did not adopt the
-    /// disk file (for example because the data directory is untrusted on a
-    /// `nosuid`/shared filesystem) and continues to use built-in defaults.
+    /// Saved atomically to `config.json`, but the scan engine did not adopt one or
+    /// more fields (for example because the data directory is untrusted on a
+    /// `nosuid`/shared filesystem, or a field was clamped/ignored by the engine).
     SavedNotAdoptedByEngine,
     /// Saved atomically to `config.json` and adopted by the local SDK engine,
     /// while a background service has not yet confirmed live reload.
     SavedPendingLiveReload,
-    /// Saved atomically to `config.json` and verified adopted by the local SDK
-    /// engine with no running background service requiring reload.
+    /// Saved atomically to `config.json` and verified adopted across all applicable
+    /// scan fields by the local SDK engine with no running background service requiring reload.
     SavedAndAppliedToLocalEngine,
 }
 
 /// Structured receipt returned by [`Sdk::save_settings_with_receipt`].
 ///
 /// Ensures UI/CLI callers never conflate disk persistence or cache invalidation
-/// with verified local engine adoption or live service reload (R2-04).
+/// with verified local engine adoption or live service reload (R2-04 / R4-09).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SettingsApplyReceipt {
@@ -115,14 +149,35 @@ pub struct SettingsApplyReceipt {
     pub apply_state: SettingsApplyState,
     pub note: String,
     pub settings: Settings,
+    #[serde(default)]
+    pub per_field_adoption: Vec<FieldAdoptionStatus>,
+    #[serde(default)]
+    pub mismatched_fields: Vec<String>,
 }
 
 impl SettingsApplyReceipt {
     /// Whether the local SDK scan engine actually adopted the saved config file
-    /// rather than ignoring it (e.g. on an untrusted data directory).
+    /// across every applicable scan field rather than ignoring/clamping it.
     #[must_use]
     pub const fn local_engine_adopted(&self) -> bool {
         !matches!(self.apply_state, SettingsApplyState::SavedNotAdoptedByEngine)
+    }
+
+    /// Build a synthetic adopted receipt for unit tests that construct `Settings` directly.
+    #[must_use]
+    pub fn adopted_for_settings(settings: Settings) -> Self {
+        let effective_max_file_size = settings.max_file_size;
+        Self {
+            saved_to_disk: true,
+            local_engine_invalidated: true,
+            live_service_confirmed: false,
+            effective_max_file_size,
+            apply_state: SettingsApplyState::SavedAndAppliedToLocalEngine,
+            note: "Saved to config.json and adopted by local engine.".to_string(),
+            settings,
+            per_field_adoption: Vec::new(),
+            mismatched_fields: Vec::new(),
+        }
     }
 
     /// Consume the receipt, returning [`Settings`] only when the local engine
@@ -605,9 +660,9 @@ impl Sdk {
     }
 
     /// Save `patch` atomically and return an explicit [`SettingsApplyReceipt`]
-    /// separating disk save, cache invalidation, verified local engine adoption
-    /// (checking data-directory trust and actual loaded `ScanConfig`), and live
-    /// service reload confirmation (R2-04 / S3).
+    /// separating disk save, cache invalidation, per-field verified local engine
+    /// adoption across ALL scan settings (checking data-directory trust and actual
+    /// loaded `ScanConfig`), and live service reload confirmation (R2-04 / R4-09 / S3).
     pub async fn save_settings_with_receipt(&self, patch: SettingsPatch) -> Result<SettingsApplyReceipt, SdkError> {
         let settings = self.save_settings(patch).await?;
         let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
@@ -618,30 +673,38 @@ impl Sdk {
             Ok((trusted, cfg))
         })
         .await?;
-        let local_engine_adopted = dir_trusted && loaded_cfg.max_file_size == settings.max_file_size;
         let svc = self.service_status().await.ok();
         let service_running = svc.as_ref().is_some_and(|st| {
             matches!(st.system_service, crate::SystemService::Verified(_))
                 || matches!(st.state, crate::ServiceState::Running { .. })
         });
+        let (per_field_adoption, mismatched_fields) =
+            evaluate_per_field_adoption(&settings, &loaded_cfg, dir_trusted, service_running);
+        let local_engine_adopted = dir_trusted && mismatched_fields.is_empty();
         let (apply_state, note) = if !local_engine_adopted {
-            (
-                SettingsApplyState::SavedNotAdoptedByEngine,
+            let detail = if dir_trusted {
                 format!(
-                    "Saved to config.json, but the scan engine did not adopt it (data directory untrusted or config ignored); engine effective max_file_size remains {} bytes.",
+                    "Saved to config.json, but the local scan engine did not adopt field(s) [{}].",
+                    mismatched_fields.join(", ")
+                )
+            } else {
+                format!(
+                    "Saved to config.json, but the scan engine did not adopt it (data directory untrusted); mismatched fields: [{}], engine effective max_file_size remains {} bytes.",
+                    mismatched_fields.join(", "),
                     loaded_cfg.max_file_size
-                ),
-            )
+                )
+            };
+            (SettingsApplyState::SavedNotAdoptedByEngine, detail)
         } else if service_running {
             (
                 SettingsApplyState::SavedPendingLiveReload,
-                "Saved to config.json and verified adopted by local SDK engine; running background service has not confirmed reload yet."
+                "Saved to config.json and verified adopted across all scan fields by local SDK engine; running background service has not confirmed reload yet."
                     .to_string(),
             )
         } else {
             (
                 SettingsApplyState::SavedAndAppliedToLocalEngine,
-                "Saved to config.json and verified adopted by local SDK engine; next scan applies the new settings."
+                "Saved to config.json and verified adopted across all scan fields by local SDK engine; next scan applies the new settings."
                     .to_string(),
             )
         };
@@ -654,8 +717,201 @@ impl Sdk {
             apply_state,
             note,
             settings,
+            per_field_adoption,
+            mismatched_fields,
         })
     }
+}
+
+/// Evaluate per-field adoption across all 7 scan settings, `yara_levels`,
+/// `update_server_url`, and redacted `vt_api_key` presence (R4-09 / H5-01..H5-03).
+pub fn evaluate_per_field_adoption(
+    settings: &Settings,
+    loaded_cfg: &ScanConfig,
+    dir_trusted: bool,
+    service_running: bool,
+) -> (Vec<FieldAdoptionStatus>, Vec<String>) {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let instance_id = format!("sdk-pid-{}", std::process::id());
+    let source = if dir_trusted {
+        format!("config.json ({:?})", settings.source.layout)
+    } else {
+        "builtin_defaults (data_dir_untrusted)".to_string()
+    };
+
+    let mut fields = Vec::with_capacity(10);
+    let mut mismatched = Vec::new();
+
+    let mut push_scan = |name: &str, saved: String, loaded: String, matches_val: bool, disabled: bool| {
+        let (state, reason) = if disabled {
+            (
+                FieldAdoptionState::DisabledByDependency,
+                Some("scan_archives is disabled; max_archive_depth is preserved but inactive".to_string()),
+            )
+        } else if !dir_trusted {
+            mismatched.push(name.to_string());
+            (
+                FieldAdoptionState::SavedNotAdopted,
+                Some("data directory is untrusted; engine uses built-in defaults".to_string()),
+            )
+        } else if !matches_val {
+            mismatched.push(name.to_string());
+            (
+                FieldAdoptionState::SavedNotAdopted,
+                Some(format!("saved={saved} differs from engine loaded={loaded}")),
+            )
+        } else if service_running {
+            (
+                FieldAdoptionState::PendingLiveReload,
+                Some("adopted by next local SDK scan; running service has not confirmed reload".to_string()),
+            )
+        } else {
+            (FieldAdoptionState::Adopted, None)
+        };
+        fields.push(FieldAdoptionStatus {
+            field: name.to_string(),
+            requested: Some(saved.clone()),
+            saved: Some(saved),
+            loaded: Some(loaded),
+            source: source.clone(),
+            consumer: "sdk_scan_engine".to_string(),
+            instance_id: instance_id.clone(),
+            generation: 1,
+            observed_at_unix: now_unix,
+            state,
+            reason,
+        });
+    };
+
+    push_scan(
+        "max_file_size",
+        settings.max_file_size.to_string(),
+        loaded_cfg.max_file_size.to_string(),
+        loaded_cfg.max_file_size == settings.max_file_size,
+        false,
+    );
+    let loaded_threads = u32::try_from(loaded_cfg.scan_threads).unwrap_or(u32::MAX);
+    push_scan(
+        "scan_threads",
+        settings.scan_threads.to_string(),
+        loaded_threads.to_string(),
+        loaded_threads == settings.scan_threads,
+        false,
+    );
+    push_scan(
+        "timeout_per_file_ms",
+        settings.timeout_per_file_ms.to_string(),
+        loaded_cfg.timeout_per_file_ms.to_string(),
+        loaded_cfg.timeout_per_file_ms == settings.timeout_per_file_ms,
+        false,
+    );
+    push_scan(
+        "heuristic_threshold",
+        settings.heuristic_threshold.to_string(),
+        loaded_cfg.heuristic_threshold.to_string(),
+        loaded_cfg.heuristic_threshold == settings.heuristic_threshold,
+        false,
+    );
+    push_scan(
+        "scan_archives",
+        settings.scan_archives.to_string(),
+        loaded_cfg.scan_archives.to_string(),
+        loaded_cfg.scan_archives == settings.scan_archives,
+        false,
+    );
+    push_scan(
+        "max_archive_depth",
+        settings.max_archive_depth.to_string(),
+        loaded_cfg.max_archive_depth.to_string(),
+        loaded_cfg.max_archive_depth == settings.max_archive_depth,
+        !settings.scan_archives && !loaded_cfg.scan_archives,
+    );
+    // Count-only comparison for exclude_paths to avoid echoing full paths in health summaries.
+    let saved_ex = settings.exclude_paths.len();
+    let loaded_ex = loaded_cfg.exclude_paths.len();
+    let ex_match = settings
+        .exclude_paths
+        .iter()
+        .all(|p| loaded_cfg.exclude_paths.contains(p));
+    push_scan(
+        "exclude_paths",
+        format!("{saved_ex} configured"),
+        format!("{loaded_ex} effective"),
+        ex_match,
+        false,
+    );
+
+    // update_server_url: custom URLs are currently rejected by both SDK and CLI.
+    let (url_state, url_reason) = match settings.update_server_url.as_deref() {
+        Some(u) if !u.trim().is_empty() => (
+            FieldAdoptionState::ConsumerUnsupported,
+            Some("custom update_server_url is rejected by both SDK and CLI; clear it to use the signed default source or use --from-dir".to_string()),
+        ),
+        _ => (FieldAdoptionState::Unset, None),
+    };
+    fields.push(FieldAdoptionStatus {
+        field: "update_server_url".to_string(),
+        requested: settings.update_server_url.clone(),
+        saved: settings.update_server_url.clone(),
+        loaded: None,
+        source: source.clone(),
+        consumer: "updater".to_string(),
+        instance_id: instance_id.clone(),
+        generation: 1,
+        observed_at_unix: now_unix,
+        state: url_state,
+        reason: url_reason,
+    });
+
+    // vt_api_key: redacted presence only; SDK never forwards VT keys to the scan engine.
+    let vt_present = if settings.vt_api_key_set { "set" } else { "unset" };
+    fields.push(FieldAdoptionStatus {
+        field: "vt_api_key".to_string(),
+        requested: Some(vt_present.to_string()),
+        saved: Some(vt_present.to_string()),
+        loaded: Some("not_used_by_sdk_engine".to_string()),
+        source: source.clone(),
+        consumer: "cli_optional_cloud_lookup".to_string(),
+        instance_id: instance_id.clone(),
+        generation: 1,
+        observed_at_unix: now_unix,
+        state: if settings.vt_api_key_set {
+            FieldAdoptionState::RedactedConfigured
+        } else {
+            FieldAdoptionState::Unset
+        },
+        reason: Some("secret value is redacted; SDK scans do not transmit VirusTotal keys".to_string()),
+    });
+
+    // yara_levels: report override count from the loaded ScanConfig.
+    let yara_override_count = loaded_cfg.yara_levels.rules.len() + loaded_cfg.yara_levels.sources.len();
+    fields.push(FieldAdoptionStatus {
+        field: "yara_levels".to_string(),
+        requested: None,
+        saved: Some(format!("{yara_override_count} active overrides")),
+        loaded: Some(format!(
+            "{} rule overrides, {} source overrides",
+            loaded_cfg.yara_levels.rules.len(),
+            loaded_cfg.yara_levels.sources.len()
+        )),
+        source,
+        consumer: "sdk_scan_engine".to_string(),
+        instance_id,
+        generation: 1,
+        observed_at_unix: now_unix,
+        state: if !dir_trusted {
+            FieldAdoptionState::SavedNotAdopted
+        } else if yara_override_count > 0 {
+            FieldAdoptionState::Adopted
+        } else {
+            FieldAdoptionState::Unset
+        },
+        reason: (!dir_trusted).then(|| "data directory untrusted; built-in YARA levels active".to_string()),
+    });
+
+    (fields, mismatched)
 }
 
 #[cfg(test)]

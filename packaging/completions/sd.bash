@@ -5,7 +5,7 @@ _sd_completions() {
     local cur prev words cword
     _init_completion || return
 
-    local commands="scan monitor quarantine update config info import model recover shell-hook agent"
+    local commands="scan monitor quarantine update config info import model recover shell-hook agent doctor changes history"
     local quarantine_actions="list restore delete delete-all stats"
     local config_actions="show set reset"
     local global_opts="--log-level --data-dir --help --version"

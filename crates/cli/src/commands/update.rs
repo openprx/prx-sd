@@ -187,14 +187,45 @@ pub async fn run(
         anyhow::bail!("{}", self_hosted_refusal(&url));
     }
 
+    let prev_gen = std::fs::read_to_string(work.join("signatures").join("commit_sha"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let result = run_github_update(check_only, force, work, db.as_ref()).await;
     // And again after the install, also a partial one: the archive's modes
     // (GitHub's are 0664) must not reach the loader (audit MF-1).
     if !check_only {
         super::install_modes::repair(work);
     }
-    if result.is_ok() && !check_only {
-        refresh_yara_summary(work, &trust);
+    if !check_only {
+        let now = chrono::Utc::now();
+        let ledger_path = work.join("reload-ledger.json");
+        let receipt_path = work.join("update-receipt.json");
+        let after_gen = std::fs::read_to_string(work.join("signatures").join("commit_sha"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if result.is_ok() {
+            refresh_yara_summary(work, &trust);
+            if let Some(new_gen) = after_gen {
+                let mut ledger = prx_sd_updater::ReloadLedger::load(&ledger_path).unwrap_or_default();
+                let update_id = format!("cli-upd-{}", now.timestamp());
+                ledger.record_desired(&new_gen);
+                ledger.record_installed_with_id(&update_id, &new_gen);
+                let _ = ledger.save_atomic(&ledger_path);
+                let receipt = prx_sd_updater::UpdatePipelineReceipt::installed_atomically(&new_gen, prev_gen, now);
+                let _ = receipt.save_atomic(&receipt_path);
+            }
+        } else if let (Err(err), Some(prev)) = (&result, prev_gen) {
+            let receipt = prx_sd_updater::UpdatePipelineReceipt::rolled_back(
+                after_gen.unwrap_or_else(|| "candidate".to_string()),
+                prev,
+                vec![prx_sd_updater::ConsumerKind::Sdk],
+                err.to_string(),
+                now,
+            );
+            let _ = receipt.save_atomic(&receipt_path);
+        }
     }
     result
 }
@@ -220,6 +251,15 @@ async fn run_signed_offline_update(work: PathBuf, offline_root: PathBuf, check_o
             .map_err(|e| anyhow::anyhow!("offline signed update failed: {e}"))?;
         match report.outcome(prx_sd_updater::SetKind::Signatures) {
             Some(prx_sd_updater::KindResult::Updated { serial, .. }) => {
+                let now = chrono::Utc::now();
+                let gen_id = format!("signed-serial-{serial}");
+                let ledger_path = work.join("reload-ledger.json");
+                let mut ledger = prx_sd_updater::ReloadLedger::load(&ledger_path).unwrap_or_default();
+                ledger.record_desired(&gen_id);
+                ledger.record_installed_with_id(format!("offline-upd-{serial}"), &gen_id);
+                let _ = ledger.save_atomic(&ledger_path);
+                let receipt = prx_sd_updater::UpdatePipelineReceipt::installed_atomically(&gen_id, None, now);
+                let _ = receipt.save_atomic(&work.join("update-receipt.json"));
                 println!(
                     "{} Installed signed signatures generation {serial}.",
                     "OK".green().bold()

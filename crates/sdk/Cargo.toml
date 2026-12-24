@@ -24,6 +24,7 @@ prx-sd-remediation = { workspace = true }
 prx-sd-safefs = { workspace = true }
 prx-sd-trust = { workspace = true }
 prx-sd-models = { workspace = true }
+prx-sd-updater = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 flate2 = { workspace = true }

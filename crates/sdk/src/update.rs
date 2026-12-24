@@ -378,7 +378,8 @@ async fn run(
     {
         return Err(SdkError::NotSupported {
             what: "legacy update server",
-            hint: "run `sd update`".to_string(),
+            hint: "clear update_server_url in config.json to use the signed default source, or use `sd update --from-dir <dir>`"
+                .to_string(),
         });
     }
 
@@ -442,6 +443,7 @@ async fn run(
     let commit = remote.sha;
     let work_events = events.clone();
     let work_cancel = cancel.clone();
+    let installed_commit = commit.clone();
     let result = blocking(move || {
         let result = staging.extract_and_install(&commit, limits.max_unpacked, &work_cancel, &work_events);
         staging.cleanup();
@@ -451,6 +453,29 @@ async fn run(
     // The install may have changed the rules or the database even when a
     // later stage failed: the next scan builds a fresh engine.
     sdk.invalidate_engine();
+
+    // Persist durable stage-2 UpdatePipelineReceipt and ReloadLedger ONLY after
+    // atomic installation succeeds (failed/refused/cancelled updates must leave
+    // the data directory completely untouched) (R4-10).
+    if result.is_ok() {
+        let receipt_dir = sdk.inner.paths.data_dir.as_path().to_path_buf();
+        let prev_after = local;
+        let _ = blocking(move || {
+            let now = chrono::Utc::now();
+            let ledger_path = receipt_dir.join("reload-ledger.json");
+            let receipt_path = receipt_dir.join("update-receipt.json");
+            let mut ledger = prx_sd_updater::ReloadLedger::load(&ledger_path).unwrap_or_default();
+            let update_id = format!("sdk-upd-{}", now.timestamp());
+            ledger.record_desired(&installed_commit);
+            ledger.record_installed_with_id(&update_id, &installed_commit);
+            let _ = ledger.save_atomic(&ledger_path);
+            let receipt =
+                prx_sd_updater::UpdatePipelineReceipt::installed_atomically(&installed_commit, prev_after, now);
+            let _ = receipt.save_atomic(&receipt_path);
+            Ok(())
+        })
+        .await;
+    }
     result
 }
 

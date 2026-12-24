@@ -56,6 +56,32 @@ pub struct ConsumerAck {
     /// Generation against which `consecutive_failures` applies (R3-05).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_generation: Option<String>,
+    /// Monotonic reload attempt identifier for this consumer (R4-04 / H5-04).
+    #[serde(default)]
+    pub active_attempt_id: u64,
+    /// Generation bound to `active_attempt_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_attempt_generation: Option<String>,
+    /// Update identifier correlated with the latest acknowledgement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_id: Option<String>,
+}
+
+/// Append-only audit entry for a consumer reload acknowledgement or late arrival (R4-04 / H5-04).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadAttemptEvent {
+    pub consumer: ConsumerKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_id: Option<String>,
+    pub generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<u64>,
+    pub succeeded: bool,
+    pub applied_to_current: bool,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub timestamp: DateTime<Utc>,
 }
 
 impl ConsumerAck {
@@ -71,6 +97,9 @@ impl ConsumerAck {
             last_error: None,
             prior_error: None,
             failed_generation: None,
+            active_attempt_id: 0,
+            active_attempt_generation: None,
+            update_id: None,
         }
     }
 }
@@ -78,15 +107,25 @@ impl ConsumerAck {
 /// Coordinates desired, installed, and per-consumer loaded generations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReloadLedger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_update_id: Option<String>,
     pub desired_generation: Option<String>,
     pub installed_generation: Option<String>,
     pub consumers: BTreeMap<ConsumerKind, ConsumerAck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reload_history: Vec<ReloadAttemptEvent>,
 }
 
 impl ReloadLedger {
     /// Record the latest remote/desired generation observed by an update check.
     pub fn record_desired(&mut self, generation: impl Into<String>) {
         self.desired_generation = Some(generation.into());
+    }
+
+    /// Record a generation successfully committed to disk with an explicit `update_id`.
+    pub fn record_installed_with_id(&mut self, update_id: impl Into<String>, generation: impl Into<String>) {
+        self.current_update_id = Some(update_id.into());
+        self.record_installed(generation);
     }
 
     /// Record a generation successfully committed to disk.
@@ -108,8 +147,24 @@ impl ReloadLedger {
                 }
                 ack.consecutive_failures = 0;
                 ack.failed_generation = None;
+                ack.active_attempt_generation = None;
             }
         }
+    }
+
+    /// Begin a tracked reload attempt for `consumer` against the currently
+    /// installed generation, returning `(generation, attempt_id)` to bind both
+    /// success and failure acknowledgements (R4-04 / H5-04).
+    pub fn begin_reload_attempt(&mut self, consumer: ConsumerKind, now: DateTime<Utc>) -> Option<(String, u64)> {
+        let installed = self.installed_generation.clone()?;
+        let entry = self
+            .consumers
+            .entry(consumer)
+            .or_insert_with(|| ConsumerAck::new(consumer));
+        entry.active_attempt_id = entry.active_attempt_id.saturating_add(1);
+        entry.active_attempt_generation = Some(installed.clone());
+        entry.last_attempt_at = Some(now);
+        Some((installed, entry.active_attempt_id))
     }
 
     /// Detect an external install (e.g. `sd update` run while `sd daemon` is
@@ -156,45 +211,192 @@ impl ReloadLedger {
     /// are ignored so delayed messages never regress convergence state (R3-04).
     pub fn ack_loaded(&mut self, consumer: ConsumerKind, generation: impl Into<String>, now: DateTime<Utc>) {
         let gen_id = generation.into();
+        let _ = self.ack_loaded_for(consumer, &gen_id, None, None, now);
+    }
+
+    /// Record a generation- and attempt-bound successful reload for `consumer` (R4-04 / H5-04).
+    ///
+    /// Returns `true` if this acknowledgement updated the consumer's current state,
+    /// or `false` if it was recorded as historical-only because it belonged to a
+    /// stale generation, stale attempt, or earlier timestamp.
+    pub fn ack_loaded_for(
+        &mut self,
+        consumer: ConsumerKind,
+        generation: &str,
+        attempt_id: Option<u64>,
+        update_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> bool {
         let installed = self.installed_generation.clone();
         let entry = self
             .consumers
             .entry(consumer)
             .or_insert_with(|| ConsumerAck::new(consumer));
-        if let Some(prev_at) = entry.last_attempt_at
-            && now < prev_at
-        {
-            return;
-        }
-        if installed.is_some()
+        let stale_time = entry.last_attempt_at.is_some_and(|prev_at| now < prev_at);
+        let stale_attempt = attempt_id.is_some_and(|aid| aid < entry.active_attempt_id);
+        let stale_gen_after_current = installed.is_some()
             && entry.loaded_generation == installed
-            && entry.loaded_generation.as_deref() != Some(gen_id.as_str())
-        {
-            return;
+            && entry.loaded_generation.as_deref() != Some(generation);
+        let stale_gen_vs_installed =
+            attempt_id.is_some() && installed.as_deref().is_some_and(|inst| inst != generation);
+        if stale_time || stale_attempt || stale_gen_after_current || stale_gen_vs_installed {
+            self.reload_history.push(ReloadAttemptEvent {
+                consumer,
+                update_id: update_id.map(str::to_string),
+                generation: generation.to_string(),
+                attempt_id,
+                succeeded: true,
+                applied_to_current: false,
+                outcome: "stale_loaded_ignored".to_string(),
+                error: None,
+                timestamp: now,
+            });
+            return false;
         }
-        entry.loaded_generation = Some(gen_id);
+        entry.loaded_generation = Some(generation.to_string());
         entry.last_attempt_at = Some(now);
         entry.consecutive_failures = 0;
         entry.next_retry_at = None;
         entry.last_error = None;
         entry.failed_generation = None;
+        if let Some(aid) = attempt_id {
+            entry.active_attempt_id = entry.active_attempt_id.max(aid);
+            entry.active_attempt_generation = Some(generation.to_string());
+        }
+        if let Some(uid) = update_id {
+            entry.update_id = Some(uid.to_string());
+        }
+        self.reload_history.push(ReloadAttemptEvent {
+            consumer,
+            update_id: update_id.map(str::to_string),
+            generation: generation.to_string(),
+            attempt_id,
+            succeeded: true,
+            applied_to_current: true,
+            outcome: "loaded".to_string(),
+            error: None,
+            timestamp: now,
+        });
+        true
     }
 
     /// Record a failed reload for `consumer` at `now`, keeping its previously
     /// loaded snapshot intact and scheduling an exponential backoff retry.
     pub fn ack_failed(&mut self, consumer: ConsumerKind, error: impl Into<String>, now: DateTime<Utc>) {
+        let installed = self
+            .installed_generation
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        let _ = self.ack_failed_for(consumer, &installed, None, None, error, now);
+    }
+
+    /// Record a generation- and attempt-bound reload failure for `consumer` (R4-04 / H5-04).
+    ///
+    /// A delayed failure targeting an older generation (e.g. `g3` arriving after
+    /// `g4` is installed) or a superseded attempt id is preserved in
+    /// `reload_history` without mutating the active generation's failure count,
+    /// backoff clock, or `overall_state()`.
+    pub fn ack_failed_for(
+        &mut self,
+        consumer: ConsumerKind,
+        generation: &str,
+        attempt_id: Option<u64>,
+        update_id: Option<&str>,
+        error: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let err_msg = error.into();
         let installed = self.installed_generation.clone();
         let entry = self
             .consumers
             .entry(consumer)
             .or_insert_with(|| ConsumerAck::new(consumer));
+
+        let stale_gen = installed.as_deref().is_some_and(|inst| inst != generation);
+        let stale_attempt = attempt_id.is_some_and(|aid| aid < entry.active_attempt_id);
+        let stale_time = entry.last_attempt_at.is_some_and(|prev_at| now < prev_at);
+        let already_loaded_installed =
+            installed.as_deref() == Some(generation) && entry.loaded_generation.as_deref() == Some(generation);
+
+        if stale_gen || stale_attempt || stale_time || already_loaded_installed {
+            if stale_gen {
+                entry.prior_error = Some(err_msg.clone());
+            }
+            let outcome = if stale_gen {
+                "stale_generation_failure_ignored"
+            } else if stale_attempt {
+                "stale_attempt_failure_ignored"
+            } else {
+                "stale_failure_ignored"
+            };
+            self.reload_history.push(ReloadAttemptEvent {
+                consumer,
+                update_id: update_id.map(str::to_string),
+                generation: generation.to_string(),
+                attempt_id,
+                succeeded: false,
+                applied_to_current: false,
+                outcome: outcome.to_string(),
+                error: Some(err_msg),
+                timestamp: now,
+            });
+            return false;
+        }
+
         entry.last_attempt_at = Some(now);
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         let shift = entry.consecutive_failures.saturating_sub(1).min(10);
         let secs = BASE_BACKOFF_SECS.saturating_mul(1_i64 << shift).min(MAX_BACKOFF_SECS);
         entry.next_retry_at = Some(now + Duration::seconds(secs));
-        entry.last_error = Some(error.into());
-        entry.failed_generation = installed;
+        entry.last_error = Some(err_msg.clone());
+        entry.failed_generation = Some(generation.to_string());
+        if let Some(aid) = attempt_id {
+            entry.active_attempt_id = entry.active_attempt_id.max(aid);
+            entry.active_attempt_generation = Some(generation.to_string());
+        }
+        if let Some(uid) = update_id {
+            entry.update_id = Some(uid.to_string());
+        }
+        self.reload_history.push(ReloadAttemptEvent {
+            consumer,
+            update_id: update_id.map(str::to_string),
+            generation: generation.to_string(),
+            attempt_id,
+            succeeded: false,
+            applied_to_current: true,
+            outcome: "reload_failed".to_string(),
+            error: Some(err_msg),
+            timestamp: now,
+        });
+        true
+    }
+
+    /// Atomically persist this ledger to `path`.
+    pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let payload =
+            serde_json::to_vec_pretty(self).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp_name = format!(
+            ".{}.tmp-{}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("ledger"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        {
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(&payload)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    /// Load a persisted ledger from `path`.
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        serde_json::from_slice(&bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
     /// Compute the aggregate convergence state across all registered consumers.
@@ -510,5 +712,88 @@ mod tests {
             Some("g3")
         );
         assert!(UpdatePipelineReceipt::from_engine_loaded("g3", Some("g2".into()), &ledger, t1).is_some());
+    }
+
+    #[test]
+    fn r4_04_h5_04_late_prior_generation_failure_never_mutates_active_generation() {
+        let t0 = Utc::now();
+        let t1 = t0 + Duration::seconds(10);
+        let t2 = t0 + Duration::seconds(20);
+        let t3 = t0 + Duration::seconds(30);
+
+        let mut ledger = ReloadLedger::default();
+        ledger.register_consumer(ConsumerKind::Daemon, Some("g2".into()));
+        ledger.register_consumer(ConsumerKind::Monitor, Some("g2".into()));
+        ledger.record_desired("g3");
+        ledger.record_installed_with_id("upd-3", "g3");
+        let (gen3, attempt3) = ledger
+            .begin_reload_attempt(ConsumerKind::Daemon, t0)
+            .expect("g3 attempt");
+        assert_eq!(gen3, "g3");
+
+        // Before Daemon reports g3 failure, g4 is installed on disk.
+        ledger.record_desired("g4");
+        ledger.record_installed_with_id("upd-4", "g4");
+        assert_eq!(ledger.overall_state(), ReloadState::PendingReload);
+        assert!(ledger.needs_reload(ConsumerKind::Daemon, t1));
+
+        // H5-04: delayed g3 failure arrives at t1 (after g4 install).
+        // It MUST be recorded in history only and MUST NOT mutate g4 retry clock or state.
+        let applied = ledger.ack_failed_for(
+            ConsumerKind::Daemon,
+            "g3",
+            Some(attempt3),
+            Some("upd-3"),
+            "g3 mmap failed",
+            t1,
+        );
+        assert!(!applied);
+        assert_eq!(ledger.overall_state(), ReloadState::PendingReload);
+        assert!(ledger.needs_reload(ConsumerKind::Daemon, t1));
+        let daemon_ack = ledger.consumers.get(&ConsumerKind::Daemon).expect("daemon ack");
+        assert_eq!(daemon_ack.consecutive_failures, 0);
+        assert!(daemon_ack.next_retry_at.is_none());
+        assert_eq!(daemon_ack.prior_error.as_deref(), Some("g3 mmap failed"));
+        assert!(
+            ledger
+                .reload_history
+                .iter()
+                .any(|e| e.generation == "g3" && !e.succeeded && !e.applied_to_current)
+        );
+
+        // Now begin g4 attempt #1 and #2; a late failure from attempt #1 MUST NOT override attempt #2.
+        let (gen4, a1) = ledger.begin_reload_attempt(ConsumerKind::Daemon, t2).expect("g4 a1");
+        assert_eq!(gen4, "g4");
+        let (_, a2) = ledger
+            .begin_reload_attempt(ConsumerKind::Daemon, t2 + Duration::seconds(1))
+            .expect("g4 a2");
+        assert!(a2 > a1);
+        assert!(!ledger.ack_failed_for(
+            ConsumerKind::Daemon,
+            "g4",
+            Some(a1),
+            Some("upd-4"),
+            "stale attempt 1",
+            t3,
+        ));
+        assert_eq!(
+            ledger
+                .consumers
+                .get(&ConsumerKind::Daemon)
+                .expect("daemon")
+                .consecutive_failures,
+            0
+        );
+        // Active attempt a2 succeeds -> Daemon loaded g4; Monitor loads g4 -> Current.
+        assert!(ledger.ack_loaded_for(ConsumerKind::Daemon, "g4", Some(a2), Some("upd-4"), t3));
+        assert!(ledger.ack_loaded_for(ConsumerKind::Monitor, "g4", None, Some("upd-4"), t3));
+        assert_eq!(ledger.overall_state(), ReloadState::Current);
+
+        // Persistence round-trip preserves full history and attempt bindings.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("reload-ledger.json");
+        ledger.save_atomic(&path).expect("save");
+        let reloaded = ReloadLedger::load(&path).expect("load");
+        assert_eq!(reloaded, ledger);
     }
 }

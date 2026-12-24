@@ -5,13 +5,28 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
 
-/// Sanitize a path for safe inclusion in shell commands and config files.
-/// Rejects paths containing shell metacharacters, newlines, or null bytes.
-fn sanitize_path(path: &str) -> Result<&str> {
-    let forbidden = [
-        ';', '&', '|', '`', '$', '(', ')', '{', '}', '<', '>', '!', '\n', '\r', '\0', '\'', '"', '\\',
+/// Legacy Windows Task Scheduler name used prior to Sylvode SD branding (R4-07).
+#[cfg(target_os = "windows")]
+const LEGACY_WINDOWS_TASK_NAME: &str = "PRX-SD Scheduled Scan";
+/// Current Windows Task Scheduler name.
+#[cfg(target_os = "windows")]
+const CURRENT_WINDOWS_TASK_NAME: &str = "Sylvode SD Scheduled Scan";
+
+/// Platform-aware path validation for scheduled scans (R4-11).
+///
+/// - On Windows (`is_windows = true`), accepts native drive-rooted absolute paths
+///   such as `C:\Data`, `D:\Docs`, paths with spaces, and non-ASCII directory names,
+///   while rejecting shell metacharacters, control bytes, and `..` traversal segments.
+/// - On Unix (`is_windows = false`), requires a `/`-rooted absolute path and rejects
+///   backslashes, shell metacharacters, control bytes, and `..` traversal segments.
+fn sanitize_path_for_os(path: &str, is_windows: bool) -> Result<&str> {
+    if path.is_empty() {
+        bail!("scan path cannot be empty");
+    }
+    let common_forbidden = [
+        ';', '&', '|', '`', '$', '(', ')', '{', '}', '<', '>', '!', '\n', '\r', '\0', '\'', '"',
     ];
-    for ch in forbidden {
+    for ch in common_forbidden {
         if path.contains(ch) {
             let display = match ch {
                 '\n' => "\\n".to_string(),
@@ -19,17 +34,46 @@ fn sanitize_path(path: &str) -> Result<&str> {
                 '\0' => "\\0".to_string(),
                 other => other.to_string(),
             };
-            bail!("scan path contains forbidden character '{display}'. Use a simple absolute path like /home.");
+            bail!("scan path contains forbidden character '{display}'. Use a clean absolute path.");
         }
     }
-    if path.is_empty() {
-        bail!("scan path cannot be empty");
-    }
-    // Must be an absolute path
-    if !path.starts_with('/') && !path.starts_with("C:\\") && !path.starts_with("D:\\") {
-        bail!("scan path must be an absolute path");
+
+    if is_windows {
+        let bytes = path.as_bytes();
+        let has_drive_root = bytes.len() >= 3
+            && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(1) == Some(&b':')
+            && matches!(bytes.get(2), Some(b'\\' | b'/'));
+        if !has_drive_root {
+            bail!("Windows scan path must be a drive-rooted absolute path like C:\\Data");
+        }
+        if path.split(['\\', '/']).any(|seg| seg == "..") {
+            bail!("scan path must not contain parent-directory '..' traversal segments");
+        }
+    } else {
+        if path.contains('\\') {
+            bail!("scan path contains forbidden character '\\'. Use a simple absolute path like /home.");
+        }
+        if !path.starts_with('/') {
+            bail!("scan path must be an absolute path");
+        }
+        if path.split('/').any(|seg| seg == "..") {
+            bail!("scan path must not contain parent-directory '..' traversal segments");
+        }
     }
     Ok(path)
+}
+
+/// Sanitize a path for safe inclusion in shell commands and config files on the current OS.
+fn sanitize_path(path: &str) -> Result<&str> {
+    sanitize_path_for_os(path, cfg!(target_os = "windows"))
+}
+
+/// Check whether a Windows Task Scheduler command line belongs to Sylvode SD / PRX-SD (R4-07).
+#[allow(dead_code)]
+fn is_owned_windows_task_command(command_line: &str) -> bool {
+    let lower = command_line.to_ascii_lowercase();
+    (lower.contains("sd.exe") || lower.contains("prx-sd") || lower.contains("\\sd\"")) && lower.contains(" scan ")
 }
 
 /// Which scheduler backend to use.
@@ -434,43 +478,83 @@ fn show_launchd_status() -> Result<()> {
 // ─── Windows Task Scheduler ────────────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
+fn query_windows_task(name: &str) -> Result<Option<String>> {
+    let output = std::process::Command::new("schtasks")
+        .args(["/Query", "/TN", name, "/V", "/FO", "LIST"])
+        .output()
+        .with_context(|| format!("failed to query Windows task '{name}'"))?;
+    if output.status.success() {
+        Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn install_task_scheduler(scan_path: &str, frequency: &str, data_dir: &Path) -> Result<()> {
     let scan_path = sanitize_path(scan_path)?;
     let (_, _) = parse_frequency(frequency)?;
     let sd_bin = sd_binary_path();
     let data_dir_str = data_dir.to_string_lossy();
 
-    let schtasks_freq = match frequency.to_lowercase().as_str() {
-        "hourly" | "1h" => "HOURLY",
-        "4h" => "HOURLY /MO 4",
-        "12h" => "HOURLY /MO 12",
-        "daily" | "24h" => "DAILY",
-        "weekly" | "7d" => "WEEKLY",
-        _ => "DAILY",
+    let (schtasks_freq, modifier) = match frequency.to_lowercase().as_str() {
+        "hourly" | "1h" => ("HOURLY", None),
+        "4h" => ("HOURLY", Some("4")),
+        "12h" => ("HOURLY", Some("12")),
+        "daily" | "24h" => ("DAILY", None),
+        "weekly" | "7d" => ("WEEKLY", None),
+        _ => ("DAILY", None),
     };
 
+    let task_cmd =
+        format!("\"{sd_bin}\" --data-dir \"{data_dir_str}\" --log-level warn scan \"{scan_path}\" --recursive");
+    let mut args = vec!["/Create", "/F", "/TN", CURRENT_WINDOWS_TASK_NAME, "/SC", schtasks_freq];
+    if let Some(mo) = modifier {
+        args.push("/MO");
+        args.push(mo);
+    }
+    args.extend(["/TR", &task_cmd, "/RL", "HIGHEST"]);
+
     let status = std::process::Command::new("schtasks")
-        .args([
-            "/Create",
-            "/F",
-            "/TN",
-            "Sylvode SD Scheduled Scan",
-            "/SC",
-            schtasks_freq,
-            "/TR",
-            &format!("\"{sd_bin}\" --data-dir \"{data_dir_str}\" --log-level warn scan \"{scan_path}\" --recursive"),
-            "/RL",
-            "HIGHEST",
-        ])
+        .args(&args)
         .status()
         .context("failed to run schtasks")?;
 
     if !status.success() {
-        bail!("schtasks /Create failed");
+        bail!("schtasks /Create failed with status {status}");
+    }
+
+    // Read back the newly created task before removing any product-owned legacy task (R4-07).
+    if query_windows_task(CURRENT_WINDOWS_TASK_NAME)?.is_none() {
+        bail!("created task '{CURRENT_WINDOWS_TASK_NAME}' could not be read back; leaving legacy task untouched");
+    }
+    if let Some(legacy_info) = query_windows_task(LEGACY_WINDOWS_TASK_NAME)? {
+        if is_owned_windows_task_command(&legacy_info) {
+            let del = std::process::Command::new("schtasks")
+                .args(["/Delete", "/F", "/TN", LEGACY_WINDOWS_TASK_NAME])
+                .status()
+                .context("failed to remove legacy Windows scheduled task")?;
+            if del.success() {
+                println!(
+                    "  Migrated legacy task '{}' -> '{}'",
+                    LEGACY_WINDOWS_TASK_NAME, CURRENT_WINDOWS_TASK_NAME
+                );
+            } else {
+                eprintln!(
+                    "  warning: failed to remove legacy task '{}' (status {del}); both tasks may exist",
+                    LEGACY_WINDOWS_TASK_NAME
+                );
+            }
+        } else {
+            eprintln!(
+                "  warning: legacy task '{}' appears user-modified or foreign; preserved untouched",
+                LEGACY_WINDOWS_TASK_NAME
+            );
+        }
     }
 
     println!("{} Windows scheduled task created", "success:".green().bold());
-    println!("  Task name: Sylvode SD Scheduled Scan");
+    println!("  Task name: {CURRENT_WINDOWS_TASK_NAME}");
     println!("  Frequency: {frequency}");
     println!("  Scan path: {scan_path}");
     Ok(())
@@ -478,27 +562,62 @@ fn install_task_scheduler(scan_path: &str, frequency: &str, data_dir: &Path) -> 
 
 #[cfg(target_os = "windows")]
 fn remove_task_scheduler() -> Result<()> {
-    let _ = std::process::Command::new("schtasks")
-        .args(["/Delete", "/F", "/TN", "Sylvode SD Scheduled Scan"])
-        .status();
-    println!("{} Windows scheduled task removed", "success:".green().bold());
+    let mut removed = Vec::new();
+    let mut failures = Vec::new();
+    for name in [CURRENT_WINDOWS_TASK_NAME, LEGACY_WINDOWS_TASK_NAME] {
+        if let Some(info) = query_windows_task(name)? {
+            if name == LEGACY_WINDOWS_TASK_NAME && !is_owned_windows_task_command(&info) {
+                eprintln!("  warning: skipping legacy task '{name}' because it does not appear owned by Sylvode SD");
+                continue;
+            }
+            let status = std::process::Command::new("schtasks")
+                .args(["/Delete", "/F", "/TN", name])
+                .status()
+                .with_context(|| format!("failed to run schtasks /Delete for '{name}'"))?;
+            if !status.success() {
+                failures.push(format!("{name}: schtasks /Delete exited {status}"));
+                continue;
+            }
+            if query_windows_task(name)?.is_some() {
+                failures.push(format!("{name}: task still present after delete"));
+                continue;
+            }
+            removed.push(name);
+        }
+    }
+    if !failures.is_empty() {
+        bail!("failed to remove Windows scheduled task(s): {}", failures.join("; "));
+    }
+    if removed.is_empty() {
+        println!("{}", "No scheduled scan configured (task not found)".yellow());
+    } else {
+        println!(
+            "{} Windows scheduled task removed: {}",
+            "success:".green().bold(),
+            removed.join(", ")
+        );
+    }
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
 fn show_task_scheduler_status() -> Result<()> {
-    let output = std::process::Command::new("schtasks")
-        .args(["/Query", "/TN", "Sylvode SD Scheduled Scan", "/V", "/FO", "LIST"])
-        .output();
-
-    match output {
-        Ok(o) if o.status.success() => {
-            println!("{}", "Scheduled scan (Task Scheduler):".cyan().bold());
-            println!("{}", String::from_utf8_lossy(&o.stdout));
+    let mut found_any = false;
+    for (label, name) in [
+        ("Scheduled scan (Task Scheduler)", CURRENT_WINDOWS_TASK_NAME),
+        (
+            "Legacy scheduled scan (Task Scheduler — run `sd schedule add` to migrate)",
+            LEGACY_WINDOWS_TASK_NAME,
+        ),
+    ] {
+        if let Some(stdout) = query_windows_task(name)? {
+            found_any = true;
+            println!("{}:", label.cyan().bold());
+            println!("{stdout}");
         }
-        _ => {
-            println!("{}", "No scheduled scan configured (task not found)".yellow());
-        }
+    }
+    if !found_any {
+        println!("{}", "No scheduled scan configured (task not found)".yellow());
     }
     Ok(())
 }
@@ -544,5 +663,33 @@ pub fn run_status() -> Result<()> {
         Backend::Launchd => show_launchd_status(),
         #[cfg(target_os = "windows")]
         Backend::TaskScheduler => show_task_scheduler_status(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r4_11_os_native_schedule_paths() {
+        // Windows native drive paths with spaces & non-ASCII succeed when is_windows=true.
+        assert!(sanitize_path_for_os(r"C:\Data", true).is_ok());
+        assert!(sanitize_path_for_os(r"D:\Docs", true).is_ok());
+        assert!(sanitize_path_for_os(r"E:\Team Folder\资料", true).is_ok());
+        assert!(sanitize_path_for_os(r"C:\Data\..\Windows", true).is_err());
+        assert!(sanitize_path_for_os(r"C:\Data;whoami", true).is_err());
+        assert!(sanitize_path_for_os("relative\\dir", true).is_err());
+
+        // Unix paths succeed on Unix and reject backslashes & traversal.
+        assert!(sanitize_path_for_os("/home/demo", false).is_ok());
+        assert!(sanitize_path_for_os("/home/demo/my docs", false).is_ok());
+        assert!(sanitize_path_for_os(r"C:\Data", false).is_err());
+        assert!(sanitize_path_for_os("/home/../etc", false).is_err());
+
+        // Ownership detection for legacy Windows tasks (R4-07).
+        assert!(is_owned_windows_task_command(
+            r#""C:\Program Files\Sylvode SD\sd.exe" --data-dir "C:\data" scan "C:\Data" --recursive"#
+        ));
+        assert!(!is_owned_windows_task_command(r"powershell.exe -File C:\custom.ps1"));
     }
 }

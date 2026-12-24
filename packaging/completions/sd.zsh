@@ -17,6 +17,9 @@ _sd() {
         'recover:Recover files from version stores'
         'shell-hook:Emit or run download-to-shell warning hook'
         'agent:Show protection notices for the current desktop user'
+        'doctor:Show read-only runtime health and configuration adoption'
+        'changes:Inspect, approve, or revoke Agent & Skill changes'
+        'history:Inspect or export read-only operation history'
     )
 
     local -a global_opts

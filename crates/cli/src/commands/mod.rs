@@ -2,11 +2,14 @@ pub mod adblock;
 #[cfg(unix)]
 pub mod agent;
 pub mod b0;
+pub mod changes;
 pub mod community;
 pub mod config;
 pub mod daemon;
 pub mod dns_proxy;
+pub mod doctor;
 pub mod email_alert;
+pub mod history;
 pub mod import;
 pub mod import_clamav;
 pub mod info;

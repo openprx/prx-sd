@@ -112,8 +112,8 @@ pub enum Reply {
     EngineInfoLoaded(Result<Box<EngineInfo>, SdkError>),
     /// `settings`.
     SettingsLoaded(Result<Box<Settings>, SdkError>),
-    /// `save_settings`: the settings after the change.
-    SettingsSaved(Result<Box<Settings>, SdkError>),
+    /// `save_settings_with_receipt`: full adoption receipt preserving disk save vs engine adoption (R5-01 / W5-01).
+    SettingsSaved(Result<Box<prx_sd_sdk::SettingsApplyReceipt>, SdkError>),
     /// `adblock_status` and `adblock_log`, each with its own result.
     AdblockLoaded {
         status: Result<Box<AdblockStatus>, SdkError>,

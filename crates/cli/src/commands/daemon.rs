@@ -807,11 +807,70 @@ pub async fn run(
                 if update.is_some() {
                     tracing::info!("reloading engine signatures after update");
                     guard.hold(realtime::RELOAD_HOLD);
+                    let now = chrono::Utc::now();
+                    let ledger_path = action_dir.join("reload-ledger.json");
+                    let receipt_path = action_dir.join("update-receipt.json");
+                    let mut ledger = if action_dir.as_os_str().is_empty() {
+                        prx_sd_updater::ReloadLedger::default()
+                    } else {
+                        prx_sd_updater::ReloadLedger::load(&ledger_path).unwrap_or_default()
+                    };
+                    let disk_gen = if action_dir.as_os_str().is_empty() {
+                        None
+                    } else {
+                        std::fs::read_to_string(action_dir.join("signatures").join("commit_sha"))
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    };
+                    if let Some(ref gen_id) = disk_gen {
+                        let _ = ledger.detect_external_install(gen_id);
+                    }
+                    ledger.register_consumer(prx_sd_updater::ConsumerKind::Daemon, None);
+                    let attempt = ledger.begin_reload_attempt(prx_sd_updater::ConsumerKind::Daemon, now);
+                    let update_id = ledger.current_update_id.clone();
+
                     if let Err(e) = engine.reload_signatures() {
                         tracing::error!(error = %e, "failed to reload signatures");
+                        if let Some((ref gen_id, attempt_id)) = attempt {
+                            let _ = ledger.ack_failed_for(
+                                prx_sd_updater::ConsumerKind::Daemon,
+                                gen_id,
+                                Some(attempt_id),
+                                update_id.as_deref(),
+                                e.to_string(),
+                                chrono::Utc::now(),
+                            );
+                        } else {
+                            ledger.ack_failed(prx_sd_updater::ConsumerKind::Daemon, e.to_string(), chrono::Utc::now());
+                        }
+                        if !action_dir.as_os_str().is_empty() {
+                            let _ = ledger.save_atomic(&ledger_path);
+                        }
                     } else {
                         warn_hash_db(&engine, false);
                         super::write_yara_summary(&engine);
+                        let done_at = chrono::Utc::now();
+                        if let Some((ref gen_id, attempt_id)) = attempt {
+                            let _ = ledger.ack_loaded_for(
+                                prx_sd_updater::ConsumerKind::Daemon,
+                                gen_id,
+                                Some(attempt_id),
+                                update_id.as_deref(),
+                                done_at,
+                            );
+                            if !action_dir.as_os_str().is_empty() {
+                                let _ = ledger.save_atomic(&ledger_path);
+                                if let Some(loaded_receipt) = prx_sd_updater::UpdatePipelineReceipt::from_engine_loaded(
+                                    gen_id,
+                                    None,
+                                    &ledger,
+                                    done_at,
+                                ) {
+                                    let _ = loaded_receipt.save_atomic(&receipt_path);
+                                }
+                            }
+                        }
                     }
                 } else {
                     // The update task ended (it only ends by panicking).

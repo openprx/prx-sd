@@ -1047,6 +1047,44 @@ Supported file managers:
 - **Linux:** Nautilus (GNOME Files), Dolphin (KDE), Nemo (Cinnamon)
 - **macOS:** Finder Quick Action
 
+When upgrading from legacy `PRX-SD` installations, `sd install-integration` verifies the new Sylvode SD entry before removing product-owned legacy Nautilus/Finder entries; user-modified or foreign files are preserved untouched.
+
+### `sd doctor`
+
+Show a read-only runtime health snapshot separating saved configuration, per-field engine adoption, data-directory trust, service verification, and signature reload confirmation (never writes to disk and never prints secret values).
+
+```bash
+sd doctor --json
+```
+
+### `sd changes`
+
+Inspect, approve, or revoke Agent and Skill changes recorded by the local Change Center.
+
+```bash
+sd changes list --pending --json
+sd changes show <CHANGE_ID> --json
+sd changes approve <CHANGE_ID> --expected-digest <SHA256>
+sd changes revoke <APPROVAL_OR_CHANGE_ID>
+```
+
+### `sd model compare`
+
+Compare an SD `sd.model-report/1` static report against a runtime `sd.model-load-plan/1` manifest before loading or hot-swapping weights.
+
+```bash
+sd model compare report.json load-plan.json --json
+```
+
+### `sd history`
+
+Inspect or export read-only operation timelines (quarantine receipts, Change Center records, and reload ledger events) without executing any state-changing action.
+
+```bash
+sd history show <ID> --json
+sd history export <ID> --redacted
+```
+
 ### `sd self-update`
 
 Check GitHub Releases for a newer `sd`.

@@ -58,5 +58,59 @@ pub fn run_scan(path: &Path, json_output: bool, profile_raw: &str, verify_conten
     if !report.extra_files.is_empty() {
         println!("  Extra files:    {}", report.extra_files.join(", "));
     }
+    if !report.unscanned_subdirs.is_empty() {
+        println!(
+            "  Unscanned subdirs ({}): {}",
+            report.unscanned_subdirs.len(),
+            report.unscanned_subdirs.join(", ")
+        );
+    }
+    if !report.undeclared_tensors.is_empty() {
+        println!(
+            "  Undeclared tensors ({}): {}",
+            report.undeclared_tensors.len(),
+            report.undeclared_tensors.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Run `sd model compare <REPORT> <PLAN> [--json]` (UX03 / M5-01..M5-05).
+pub fn run_compare(report_path: &Path, plan_path: &Path, json_output: bool) -> Result<()> {
+    let report_raw = std::fs::read_to_string(report_path)
+        .map_err(|e| anyhow::anyhow!("failed to read model report {}: {e}", report_path.display()))?;
+    let report: prx_sd_models::report::ModelReport =
+        serde_json::from_str(&report_raw).map_err(|e| anyhow::anyhow!("failed to parse model report JSON: {e}"))?;
+
+    let plan_raw = std::fs::read_to_string(plan_path)
+        .map_err(|e| anyhow::anyhow!("failed to read load plan {}: {e}", plan_path.display()))?;
+    let plan: prx_sd_models::report::ModelLoadPlan =
+        serde_json::from_str(&plan_raw).map_err(|e| anyhow::anyhow!("failed to parse load plan JSON: {e}"))?;
+
+    let cmp = prx_sd_models::report::compare_load_plan(&report, &plan);
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&cmp)?);
+        return Ok(());
+    }
+    println!("{}", "Model Load-Plan Comparison (UX03)".cyan().bold());
+    println!("  Plan ID:          {}", cmp.plan_id);
+    println!("  Decision:         {} ({})", cmp.decision, cmp.reason);
+    println!("  Scanned objects:  {}", cmp.scanned_objects.len());
+    println!("  Planned objects:  {}", cmp.planned_objects.len());
+    if !cmp.missing_from_scan.is_empty() {
+        println!("  Not checked by SD: {}", cmp.missing_from_scan.join(", "));
+    }
+    if !cmp.missing_from_plan.is_empty() {
+        println!("  Not in load plan:  {}", cmp.missing_from_plan.join(", "));
+    }
+    if !cmp.digest_mismatches.is_empty() {
+        println!("  Digest mismatches: {}", cmp.digest_mismatches.join(", "));
+    }
+    if !cmp.structure_warnings.is_empty() {
+        println!("  Structure warnings ({}):", cmp.structure_warnings.len());
+        for w in &cmp.structure_warnings {
+            println!("    - {w}");
+        }
+    }
     Ok(())
 }

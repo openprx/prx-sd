@@ -1795,30 +1795,55 @@ pub mod tests {
         pump(&mut app, &mut run).await;
         assert!(matches!(&app.scan.phase, Phase::Finished(s) if s.scanned == 6 && s.malicious == 1));
         assert_eq!(app.scan.rows.len(), 1);
+        let dir_trusted = sdk.health_snapshot().await.unwrap().data_dir_trusted;
         let shown = render_text(&app, 120, 40);
-        assert!(
-            shown.contains("EICAR-Test-File") && shown.contains("MALICIOUS"),
-            "{shown}"
-        );
+        if dir_trusted {
+            assert!(
+                shown.contains("EICAR-Test-File") && shown.contains("MALICIOUS"),
+                "{shown}"
+            );
 
-        // `Q`, then `y`.
-        app.handle_key(ch('Q'), &catalog);
-        assert!(target.join("eicar.com").exists(), "nothing happens before the answer");
-        app.handle_key(ch('y'), &catalog);
-        let Some(Request::Call(call)) = app.take_requests().into_iter().next() else {
-            panic!("no call");
-        };
-        assert!(call.changes_state());
-        let reply = source.call(call).await;
-        app.handle_message(Message::Reply(reply));
-        assert_eq!(
-            app.scan.rows.first().and_then(|r| r.disposition.clone()),
-            Some(Disposition::Quarantined)
-        );
-        assert!(!target.join("eicar.com").exists());
-        let entries = sdk.quarantine_list().await.unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries.first().map(|e| e.threat_name.as_str()), Some("EICAR-Test-File"));
+            // `Q`, then `y`: trusted directory allows quarantine, receipt, and vault entry.
+            app.handle_key(ch('Q'), &catalog);
+            assert!(target.join("eicar.com").exists(), "nothing happens before the answer");
+            app.handle_key(ch('y'), &catalog);
+            let Some(Request::Call(call)) = app.take_requests().into_iter().next() else {
+                panic!("no call");
+            };
+            assert!(call.changes_state());
+            let reply = source.call(call).await;
+            app.handle_message(Message::Reply(reply));
+            assert_eq!(
+                app.scan.rows.first().and_then(|r| r.disposition.clone()),
+                Some(Disposition::Quarantined)
+            );
+            assert!(!target.join("eicar.com").exists());
+            let entries = sdk.quarantine_list().await.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries.first().map(|e| e.threat_name.as_str()), Some("EICAR-Test-File"));
+        } else {
+            // W5-02 restricted mount: built-in rule detects EICAR (`EICAR.Test.File`)
+            // in report-only mode and quarantine refuses without touching the original file.
+            assert!(
+                shown.contains("EICAR.Test.File") && shown.contains("MALICIOUS"),
+                "{shown}"
+            );
+            app.handle_key(ch('Q'), &catalog);
+            assert!(target.join("eicar.com").exists(), "nothing happens before confirmation");
+            app.handle_key(ch('y'), &catalog);
+            if let Some(Request::Call(call)) = app.take_requests().into_iter().next() {
+                let reply = source.call(call).await;
+                app.handle_message(Message::Reply(reply));
+            }
+            assert!(
+                target.join("eicar.com").exists(),
+                "restricted untrusted mount must never mutate or remove target file"
+            );
+            assert_ne!(
+                app.scan.rows.first().and_then(|r| r.disposition.clone()),
+                Some(Disposition::Quarantined)
+            );
+        }
     }
 
     /// Audit F-1: under the poll gate (`--read-only`, or a data directory the

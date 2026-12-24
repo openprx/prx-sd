@@ -22,6 +22,9 @@ complete -c sd -n __fish_use_subcommand -a model -d 'Inspect AI model files and 
 complete -c sd -n __fish_use_subcommand -a recover -d 'Recover files from version stores'
 complete -c sd -n __fish_use_subcommand -a shell-hook -d 'Emit or run download-to-shell warning hook'
 complete -c sd -n __fish_use_subcommand -a agent -d 'Show protection notices for the current user'
+complete -c sd -n __fish_use_subcommand -a doctor -d 'Show read-only runtime health and configuration adoption'
+complete -c sd -n __fish_use_subcommand -a changes -d 'Inspect, approve, or revoke Agent & Skill changes'
+complete -c sd -n __fish_use_subcommand -a history -d 'Inspect or export read-only operation history'
 
 # scan
 complete -c sd -n '__fish_seen_subcommand_from scan' -rF -d 'Path to scan'
@@ -60,10 +63,25 @@ complete -c sd -n '__fish_seen_subcommand_from config; and __fish_seen_subcomman
 complete -c sd -n '__fish_seen_subcommand_from import' -rF -d 'Blocklist file'
 
 # model
-complete -c sd -n '__fish_seen_subcommand_from model; and not __fish_seen_subcommand_from scan' -a scan -d 'Scan an AI model file or repository'
+complete -c sd -n '__fish_seen_subcommand_from model; and not __fish_seen_subcommand_from scan compare' -a scan -d 'Scan an AI model file or repository'
+complete -c sd -n '__fish_seen_subcommand_from model; and not __fish_seen_subcommand_from scan compare' -a compare -d 'Compare a model report against a runtime load plan'
 complete -c sd -n '__fish_seen_subcommand_from model; and __fish_seen_subcommand_from scan' -l json -d 'Output sd.model-report/1 JSON'
 complete -c sd -n '__fish_seen_subcommand_from model; and __fish_seen_subcommand_from scan' -l profile -d 'Scan budget profile' -xa 'quick standard deep'
 complete -c sd -n '__fish_seen_subcommand_from model; and __fish_seen_subcommand_from scan' -l verify-content -d 'Verify full-file digests'
+complete -c sd -n '__fish_seen_subcommand_from model; and __fish_seen_subcommand_from compare' -l json -d 'Output comparison JSON'
+
+# doctor
+complete -c sd -n '__fish_seen_subcommand_from doctor' -l json -d 'Output health snapshot JSON'
+
+# changes
+complete -c sd -n '__fish_seen_subcommand_from changes; and not __fish_seen_subcommand_from list show approve revoke' -a 'list show approve revoke' -d 'Change Center action'
+complete -c sd -n '__fish_seen_subcommand_from changes; and __fish_seen_subcommand_from list' -l pending -d 'Show pending items only'
+complete -c sd -n '__fish_seen_subcommand_from changes' -l json -d 'Output JSON'
+
+# history
+complete -c sd -n '__fish_seen_subcommand_from history; and not __fish_seen_subcommand_from show export' -a 'show export' -d 'History action'
+complete -c sd -n '__fish_seen_subcommand_from history; and __fish_seen_subcommand_from show' -l json -d 'Output JSON'
+complete -c sd -n '__fish_seen_subcommand_from history; and __fish_seen_subcommand_from export' -l redacted -d 'Redact paths and tokens'
 
 # recover
 complete -c sd -n '__fish_seen_subcommand_from recover' -l list -d 'List recoverable trees'

@@ -968,7 +968,11 @@ async fn update_server_url_set_returns_not_supported() {
     match result {
         Err(e @ SdkError::NotSupported { .. }) => {
             assert_eq!(e.code(), ErrorCode::NotSupported);
-            assert_eq!(e.to_dto().hint.as_deref(), Some("run `sd update`"));
+            let hint = e.to_dto().hint.unwrap_or_default();
+            assert!(
+                hint.contains("update_server_url") && hint.contains("--from-dir"),
+                "hint must not misdirect to `sd update` without clearing custom URL: {hint}"
+            );
         }
         other => panic!("expected NotSupported, got {other:?}"),
     }

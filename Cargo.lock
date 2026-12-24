@@ -5042,6 +5042,7 @@ dependencies = [
  "prx-sd-sdk",
  "prx-sd-signatures",
  "prx-sd-trust",
+ "prx-sd-updater",
  "reqwest",
  "serde",
  "serde_json",

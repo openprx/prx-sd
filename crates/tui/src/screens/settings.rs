@@ -17,7 +17,9 @@
 //! background), which saves `tui.json` and waits for the atomic write helper
 //! of `prx-sd-safefs` (batch 1e-4).
 
-use prx_sd_sdk::{ConfigLayout, SdkError, SecretUpdate, Settings, SettingsPatch};
+use prx_sd_sdk::{
+    ConfigLayout, SdkError, SecretUpdate, Settings, SettingsApplyReceipt, SettingsApplyState, SettingsPatch,
+};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 
@@ -506,6 +508,8 @@ pub struct SettingsScreen {
     /// A save is in flight.
     pub(crate) saving: bool,
     pub(crate) draft: Option<Draft>,
+    /// Last full apply receipt returned by `save_settings_with_receipt` (R5-01 / W5-01).
+    pub(crate) last_receipt: Option<Box<SettingsApplyReceipt>>,
     /// Index into [`Field::ALL`].
     pub(crate) selected: usize,
     /// The selected row's input has the keyboard.
@@ -519,6 +523,7 @@ impl SettingsScreen {
             pending: false,
             saving: false,
             draft: None,
+            last_receipt: None,
             selected: 0,
             editing: false,
         }
@@ -755,15 +760,25 @@ impl App {
         Effect::Redraw
     }
 
-    /// The result of saving.
-    pub(crate) fn handle_settings_saved(&mut self, result: Result<Box<Settings>, SdkError>) -> Effect {
+    /// The result of saving (R5-01 / W5-01: refreshes the saved baseline whenever
+    /// disk persistence succeeded, clearing `dirty` even when the running engine
+    /// did not adopt disk config, while surfacing the exact adoption status).
+    pub(crate) fn handle_settings_saved(&mut self, result: Result<Box<SettingsApplyReceipt>, SdkError>) -> Effect {
         self.settings.saving = false;
         match result {
-            Ok(settings) => {
-                tracing::info!("settings saved");
+            Ok(receipt) => {
+                tracing::info!(apply_state = ?receipt.apply_state, "settings saved");
+                let settings = Box::new(receipt.settings.clone());
                 self.settings.draft = Some(Draft::from_settings(&settings));
                 self.settings.load = Load::Loaded(settings);
-                self.push_status(StatusKind::Info, vec![msg::settings_saved()]);
+                let kind = match receipt.apply_state {
+                    SettingsApplyState::SavedPendingLiveReload | SettingsApplyState::SavedNotAdoptedByEngine => {
+                        StatusKind::Warning
+                    }
+                    _ => StatusKind::Info,
+                };
+                self.push_status(kind, vec![msg::settings_saved()]);
+                self.settings.last_receipt = Some(receipt);
             }
             Err(err) => {
                 tracing::warn!(error = %err, "saving the settings failed");
@@ -1159,12 +1174,9 @@ pub mod tests {
         discard.handle_key(press(KeyCode::Esc), &catalog);
         states.push(discard);
         let mut locked = loaded;
-        locked.handle_message(Message::Reply(Reply::SettingsSaved(Ok(Box::new(settings(
-            "flat",
-            false,
-            None,
-            &["/a:b"],
-        ))))));
+        locked.handle_message(Message::Reply(Reply::SettingsSaved(Ok(Box::new(
+            SettingsApplyReceipt::adopted_for_settings(settings("flat", false, None, &["/a:b"])),
+        )))));
         states.push(locked);
         states
     }
@@ -1508,7 +1520,9 @@ pub mod tests {
         ));
         saved.scan_threads = 8;
         saved.scan_archives = false;
-        app.handle_message(Message::Reply(Reply::SettingsSaved(Ok(saved))));
+        app.handle_message(Message::Reply(Reply::SettingsSaved(Ok(Box::new(
+            SettingsApplyReceipt::adopted_for_settings(*saved),
+        )))));
         assert!(!app.settings.saving && !app.settings.dirty());
         assert_eq!(app.current_status().map(|s| s.kind), Some(StatusKind::Info));
         // A failed save keeps the edits and says why.
@@ -1665,12 +1679,9 @@ pub mod tests {
             seen.push(format!("{:?}", Call::SaveSettings(patch)));
             capture(&mut seen, &staged);
             // Saved: "set", the staged key is gone from the state.
-            staged.handle_message(Message::Reply(Reply::SettingsSaved(Ok(Box::new(settings(
-                "flat",
-                true,
-                None,
-                &["/proc"],
-            ))))));
+            staged.handle_message(Message::Reply(Reply::SettingsSaved(Ok(Box::new(
+                SettingsApplyReceipt::adopted_for_settings(settings("flat", true, None, &["/proc"])),
+            )))));
             capture(&mut seen, &staged);
             assert_eq!(staged.settings.draft.as_ref().unwrap().key, KeyDraft::Unchanged);
             assert!(render_text(&staged, 100, 30).contains("set"));
@@ -1887,7 +1898,17 @@ pub mod tests {
         let reply = source.call(call).await;
         app.handle_message(Message::Reply(reply));
         assert!(!app.settings.dirty());
-        assert_eq!(app.current_status().map(|s| s.kind), Some(StatusKind::Info));
+        let expected_status = if app
+            .settings
+            .last_receipt
+            .as_ref()
+            .is_some_and(|r| r.apply_state == SettingsApplyState::SavedAndAppliedToLocalEngine)
+        {
+            StatusKind::Info
+        } else {
+            StatusKind::Warning
+        };
+        assert_eq!(app.current_status().map(|s| s.kind), Some(expected_status));
         let shown = render_text(&app, 120, 40);
         assert!(!shown.contains(TEST_KEY), "{shown}");
 

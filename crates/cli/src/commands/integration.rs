@@ -52,6 +52,10 @@ fn install_linux() -> Result<()> {
     } else {
         eprintln!("  Installed Nautilus (GNOME Files) integration");
         installed_any = true;
+        // R4-07: read back new script before removing product-owned legacy entry.
+        if nautilus_dir.join("Scan with Sylvode SD").is_file() {
+            cleanup_owned_legacy_file(&nautilus_dir.join("Scan with PRX-SD"), &["sd scan", "prx-sd"]);
+        }
     }
 
     // Dolphin (KDE)
@@ -109,6 +113,12 @@ fn install_macos() -> Result<()> {
         include_str!("../../../../packaging/filemanager/macos/Scan with Sylvode SD.workflow/Contents/document.wflow");
     std::fs::write(workflow_dir.join("document.wflow"), document_wflow).context("failed to write document.wflow")?;
 
+    // R4-07: verify the new Quick Action exists before removing a product-owned legacy bundle.
+    if workflow_dir.join("Info.plist").is_file() && workflow_dir.join("document.wflow").is_file() {
+        let legacy_bundle = services_dir.join("Scan with PRX-SD.workflow");
+        cleanup_owned_legacy_workflow(&legacy_bundle);
+    }
+
     eprintln!("  Installed Finder Quick Action: \"Scan with Sylvode SD\"");
     eprintln!();
     eprintln!("The action is now available in Finder's right-click menu under Quick Actions.");
@@ -136,4 +146,68 @@ fn install_file(dir: &Path, filename: &str, content: &str, executable: bool) -> 
     }
 
     Ok(())
+}
+
+/// Remove a legacy integration file only if it exists and carries a known product marker (R4-07).
+#[allow(dead_code)]
+fn cleanup_owned_legacy_file(legacy_path: &Path, markers: &[&str]) -> bool {
+    let Ok(content) = std::fs::read_to_string(legacy_path) else {
+        return false;
+    };
+    if markers.iter().any(|m| content.contains(m)) {
+        if std::fs::remove_file(legacy_path).is_ok() {
+            eprintln!("  Migrated and removed legacy menu entry: {}", legacy_path.display());
+            return true;
+        }
+    } else {
+        eprintln!(
+            "  warning: legacy file '{}' appears user-modified or foreign; preserved untouched",
+            legacy_path.display()
+        );
+    }
+    false
+}
+
+/// Remove a legacy macOS Quick Action bundle only if its `document.wflow` belongs to this product (R4-07).
+#[allow(dead_code)]
+fn cleanup_owned_legacy_workflow(legacy_bundle: &Path) -> bool {
+    let wflow = legacy_bundle.join("Contents/document.wflow");
+    let Ok(content) = std::fs::read_to_string(&wflow) else {
+        return false;
+    };
+    if content.contains("sd scan") || content.contains("prx-sd") {
+        if std::fs::remove_dir_all(legacy_bundle).is_ok() {
+            eprintln!(
+                "  Migrated and removed legacy Finder Quick Action: {}",
+                legacy_bundle.display()
+            );
+            return true;
+        }
+    } else {
+        eprintln!(
+            "  warning: legacy workflow '{}' appears user-modified or foreign; preserved untouched",
+            legacy_bundle.display()
+        );
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn r4_07_legacy_menu_cleanup_removes_owned_and_preserves_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let owned = dir.path().join("Scan with PRX-SD");
+        std::fs::write(&owned, "#!/bin/sh\nsd scan \"$@\"\n").unwrap();
+        assert!(cleanup_owned_legacy_file(&owned, &["sd scan", "prx-sd"]));
+        assert!(!owned.exists());
+
+        let foreign = dir.path().join("Scan with PRX-SD");
+        std::fs::write(&foreign, "#!/bin/sh\necho custom user script\n").unwrap();
+        assert!(!cleanup_owned_legacy_file(&foreign, &["sd scan", "prx-sd"]));
+        assert!(foreign.exists());
+    }
 }
