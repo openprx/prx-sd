@@ -98,6 +98,10 @@ pub enum FleetError {
     DeviceRevoked(String),
     PolicyNotFound(u64),
     BatchNotFound(String),
+    BatchIdConflict {
+        batch_id: String,
+        detail: String,
+    },
     InvalidPolicy(String),
     BackupCorrupted(String),
 }
@@ -124,6 +128,9 @@ impl std::fmt::Display for FleetError {
             Self::DeviceRevoked(id) => write!(f, "device is revoked: {id}"),
             Self::PolicyNotFound(v) => write!(f, "policy version not found: {v}"),
             Self::BatchNotFound(id) => write!(f, "rollout batch not found: {id}"),
+            Self::BatchIdConflict { batch_id, detail } => {
+                write!(f, "rollout batch id conflict for '{batch_id}': {detail}")
+            }
             Self::InvalidPolicy(msg) => write!(f, "invalid policy: {msg}"),
             Self::BackupCorrupted(msg) => write!(f, "backup integrity check failed: {msg}"),
         }
@@ -138,6 +145,79 @@ impl std::error::Error for FleetError {}
 pub enum DeviceStatus {
     Active,
     Revoked,
+}
+
+/// Pending explicit rollback assignment awaiting endpoint confirmation (R4-03).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRollbackAssignment {
+    pub batch_id: String,
+    pub assignment_id: String,
+    pub target_version: u64,
+    pub policy_epoch: u64,
+    pub dispatched_at_unix: u64,
+}
+
+/// Reason a device was skipped during rollout expansion or rollback (R4-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceSkipReason {
+    Superseded,
+    OwnershipMismatch,
+    AlreadyTerminal,
+}
+
+/// Per-device skip record attached to a rollout or rollback operation (R4-03).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedDevice {
+    pub device_id: String,
+    pub reason: DeviceSkipReason,
+    pub current_batch_id: Option<String>,
+    pub current_epoch: u64,
+}
+
+/// Snapshot of an eligible group device's ownership when a batch is created (R4-03).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineOwnership {
+    pub active_batch_id: Option<String>,
+    pub policy_epoch: u64,
+}
+
+/// Immutable creation fingerprint for idempotent batch creation (R4-02).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchCreationRequest {
+    pub target_group: String,
+    pub policy_version: u64,
+    pub rollback_version: Option<u64>,
+    pub max_failure_ratio_bps: u32,
+    pub initial_canary_devices: BTreeSet<String>,
+}
+
+/// Outcome classification for an append-only ack timeline record (J5-02 / J5-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AckTimelineOutcome {
+    Confirmed,
+    HistoricalIgnored,
+    DuplicateIgnored,
+    Rejected,
+}
+
+/// Immutable timeline entry recording every device ack attempt without losing history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AckTimelineEntry {
+    pub service_seq: u64,
+    pub tenant_id: String,
+    pub device_id: String,
+    pub batch_id: String,
+    pub assignment_id: Option<String>,
+    pub policy_version: u64,
+    pub policy_epoch: u64,
+    pub seq: u64,
+    pub state: AckState,
+    pub outcome: AckTimelineOutcome,
+    pub projection_written: bool,
+    pub received_at_unix: u64,
+    pub detail: Option<String>,
 }
 
 /// Endpoint identity and group membership record (C05).
@@ -157,7 +237,11 @@ pub struct DeviceRecord {
     #[serde(default)]
     pub active_batch_id: Option<String>,
     #[serde(default)]
+    pub active_assignment_id: Option<String>,
+    #[serde(default)]
     pub policy_epoch: u64,
+    #[serde(default)]
+    pub pending_rollback: Option<PendingRollbackAssignment>,
 }
 
 /// Structured policy payload restricted to validated engine settings (C06).
@@ -248,6 +332,21 @@ pub struct RolloutBatch {
     pub canary_devices: BTreeSet<String>,
     pub target_devices: BTreeSet<String>,
     pub created_at_unix: u64,
+    #[serde(default)]
+    pub created_order: u64,
+    #[serde(default)]
+    pub creation_request: Option<BatchCreationRequest>,
+    #[serde(default)]
+    pub creation_fingerprint_sha256: Option<String>,
+    /// Per-device policy epoch assigned when the device entered this batch.
+    #[serde(default)]
+    pub assigned_epochs: BTreeMap<String, u64>,
+    /// Eligible non-canary group members' baseline ownership snapshotted at batch creation.
+    #[serde(default)]
+    pub eligible_baselines: BTreeMap<String, BaselineOwnership>,
+    /// Devices explicitly skipped during expansion or rollback (e.g. superseded by a newer batch).
+    #[serde(default)]
+    pub skipped_devices: Vec<SkippedDevice>,
 }
 
 /// Outcome of computing an endpoint's effective policy during offline operation.
@@ -345,6 +444,8 @@ pub struct FleetBackup {
 pub struct FleetRegistry {
     next_device_seq: u64,
     next_audit_seq: u64,
+    next_batch_seq: u64,
+    next_service_seq: u64,
     devices: BTreeMap<(String, String), DeviceRecord>,
     policies: BTreeMap<(String, u64), PolicyRevision>,
     batches: BTreeMap<(String, String), RolloutBatch>,
@@ -352,18 +453,25 @@ pub struct FleetRegistry {
     /// Deduplicated by `(tenant_id, device_id, event_id)`.
     events: BTreeMap<(String, String, String), FleetEvent>,
     audit_log: Vec<AuditEntry>,
+    ack_history: Vec<AckTimelineEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FleetSnapshot {
     next_device_seq: u64,
     next_audit_seq: u64,
+    #[serde(default)]
+    next_batch_seq: u64,
+    #[serde(default)]
+    next_service_seq: u64,
     devices: Vec<DeviceRecord>,
     policies: Vec<PolicyRevision>,
     batches: Vec<RolloutBatch>,
     acks: Vec<DevicePolicyAck>,
     events: Vec<FleetEvent>,
     audit_log: Vec<AuditEntry>,
+    #[serde(default)]
+    ack_history: Vec<AckTimelineEntry>,
 }
 
 impl FleetRegistry {
@@ -467,7 +575,9 @@ impl FleetRegistry {
             effective_policy_version: None,
             target_policy_version: None,
             active_batch_id: None,
+            active_assignment_id: None,
             policy_epoch: 0,
+            pending_rollback: None,
         };
         self.devices
             .insert((tenant_id.to_string(), device_id.clone()), rec.clone());
@@ -644,7 +754,71 @@ impl FleetRegistry {
         Ok(rev)
     }
 
-    /// Start a canary rollout batch for an existing policy revision (C06).
+    fn batch_creation_fingerprint(tenant_id: &str, batch_id: &str, req: &BatchCreationRequest) -> String {
+        let mut payload = format!(
+            "v1|{tenant_id}|{batch_id}|{}|{}|{}|{}|",
+            req.target_group,
+            req.policy_version,
+            req.rollback_version
+                .map_or_else(|| "none".to_string(), |v| v.to_string()),
+            req.max_failure_ratio_bps,
+        );
+        for dev in &req.initial_canary_devices {
+            payload.push_str(dev);
+            payload.push(',');
+        }
+        sha256_hex(payload.as_bytes())
+    }
+
+    fn effective_creation_request(batch: &RolloutBatch) -> BatchCreationRequest {
+        batch.creation_request.clone().unwrap_or_else(|| BatchCreationRequest {
+            target_group: batch.target_group.clone(),
+            policy_version: batch.policy_version,
+            rollback_version: batch.rollback_version,
+            max_failure_ratio_bps: batch.max_failure_ratio_bps,
+            initial_canary_devices: batch.canary_devices.clone(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_ack_history(
+        &mut self,
+        tenant_id: &str,
+        device_id: &str,
+        batch_id: &str,
+        assignment_id: Option<String>,
+        policy_version: u64,
+        policy_epoch: u64,
+        seq: u64,
+        state: AckState,
+        outcome: AckTimelineOutcome,
+        projection_written: bool,
+        received_at_unix: u64,
+        detail: Option<String>,
+    ) {
+        self.next_service_seq = self.next_service_seq.saturating_add(1);
+        self.ack_history.push(AckTimelineEntry {
+            service_seq: self.next_service_seq,
+            tenant_id: tenant_id.to_string(),
+            device_id: device_id.to_string(),
+            batch_id: batch_id.to_string(),
+            assignment_id,
+            policy_version,
+            policy_epoch,
+            seq,
+            state,
+            outcome,
+            projection_written,
+            received_at_unix,
+            detail,
+        });
+    }
+
+    /// Start a canary rollout batch for an existing policy revision (C06 / R4-02).
+    ///
+    /// Creation is idempotent per `(tenant_id, batch_id)`: an identical canonical
+    /// request replays the stored batch without mutating devices, epochs, or acks,
+    /// while a conflicting request for an existing `batch_id` is rejected atomically.
     #[allow(clippy::too_many_arguments)]
     pub fn start_canary_rollout(
         &mut self,
@@ -668,6 +842,8 @@ impl FleetRegistry {
             .get(&(tenant_id.to_string(), policy_version))
             .cloned()
             .ok_or(FleetError::PolicyNotFound(policy_version))?;
+
+        // Validate every requested device before checking or mutating any state.
         let mut canary_set = BTreeSet::new();
         for dev_id in canary_devices {
             let dev = self.verify_reconnect(tenant_id, dev_id)?;
@@ -675,11 +851,73 @@ impl FleetRegistry {
                 canary_set.insert(dev_id.clone());
             }
         }
+
+        let creation_request = BatchCreationRequest {
+            target_group: rev.target_group.clone(),
+            policy_version,
+            rollback_version: rev.rollback_version,
+            max_failure_ratio_bps,
+            initial_canary_devices: canary_set.clone(),
+        };
+        let fingerprint = Self::batch_creation_fingerprint(tenant_id, batch_id, &creation_request);
+
+        // R4-02: check immutable creation record BEFORE writing any device.
+        let batch_key = (tenant_id.to_string(), batch_id.to_string());
+        if let Some(existing) = self.batches.get(&batch_key).cloned() {
+            let stored_req = Self::effective_creation_request(&existing);
+            let stored_fp = existing
+                .creation_fingerprint_sha256
+                .clone()
+                .unwrap_or_else(|| Self::batch_creation_fingerprint(tenant_id, batch_id, &stored_req));
+            if stored_req == creation_request && stored_fp == fingerprint {
+                return Ok(existing);
+            }
+            self.record_audit(
+                actor,
+                tenant_id,
+                "start_canary_rollout",
+                AuditOutcome::Denied,
+                format!("batch id conflict on {batch_id}: creation parameters differ from immutable record"),
+                now_unix,
+            );
+            return Err(FleetError::BatchIdConflict {
+                batch_id: batch_id.to_string(),
+                detail: "existing batch_id has different immutable creation parameters".to_string(),
+            });
+        }
+
+        // Snapshot eligible non-canary group members' baseline ownership at creation
+        // time so subsequent expansion skips devices superseded by successor batches.
+        let mut eligible_baselines = BTreeMap::new();
+        let target_group = rev.target_group.as_str();
+        for ((t, dev_id), dev) in &self.devices {
+            if t == tenant_id
+                && dev.group_id == target_group
+                && dev.status == DeviceStatus::Active
+                && !canary_set.contains(dev_id)
+            {
+                eligible_baselines.insert(
+                    dev_id.clone(),
+                    BaselineOwnership {
+                        active_batch_id: dev.active_batch_id.clone(),
+                        policy_epoch: dev.policy_epoch,
+                    },
+                );
+            }
+        }
+
+        self.next_batch_seq = self.next_batch_seq.saturating_add(1);
+        let created_order = self.next_batch_seq;
+        let mut assigned_epochs = BTreeMap::new();
+
         for dev_id in &canary_set {
             if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), dev_id.clone())) {
                 dev.target_policy_version = Some(policy_version);
                 dev.active_batch_id = Some(batch_id.to_string());
                 dev.policy_epoch = dev.policy_epoch.saturating_add(1);
+                dev.active_assignment_id = Some(format!("asgn-{tenant_id}-{batch_id}-e{}", dev.policy_epoch));
+                dev.pending_rollback = None;
+                assigned_epochs.insert(dev_id.clone(), dev.policy_epoch);
             }
             self.acks.insert(
                 (tenant_id.to_string(), batch_id.to_string(), dev_id.clone()),
@@ -706,9 +944,14 @@ impl FleetRegistry {
             canary_devices: canary_set.clone(),
             target_devices: canary_set,
             created_at_unix: now_unix,
+            created_order,
+            creation_request: Some(creation_request),
+            creation_fingerprint_sha256: Some(fingerprint),
+            assigned_epochs,
+            eligible_baselines,
+            skipped_devices: Vec::new(),
         };
-        self.batches
-            .insert((tenant_id.to_string(), batch_id.to_string()), batch.clone());
+        self.batches.insert(batch_key, batch.clone());
         self.record_audit(
             actor,
             tenant_id,
@@ -720,7 +963,39 @@ impl FleetRegistry {
         Ok(batch)
     }
 
-    /// Expand a healthy canary batch to all active devices in the target group (C06).
+    fn is_superseded_for_expansion(&self, tenant_id: &str, batch: &RolloutBatch, dev: &DeviceRecord) -> bool {
+        if let Some(baseline) = batch.eligible_baselines.get(&dev.device_id) {
+            if dev.active_batch_id != baseline.active_batch_id || dev.policy_epoch != baseline.policy_epoch {
+                return true;
+            }
+        } else if let Some(active_id) = dev.active_batch_id.as_deref()
+            && active_id != batch.batch_id
+        {
+            // Device was enrolled after batch creation or restored without baselines:
+            // treat any successor batch (or any other active batch when created_order > 0)
+            // as superseding.
+            let active_order = self
+                .batches
+                .get(&(tenant_id.to_string(), active_id.to_string()))
+                .map_or(u64::MAX, |b| b.created_order);
+            if active_order >= batch.created_order {
+                return true;
+            }
+        }
+        if let Some(active_id) = dev.active_batch_id.as_deref()
+            && active_id != batch.batch_id
+            && let Some(active_batch) = self.batches.get(&(tenant_id.to_string(), active_id.to_string()))
+            && active_batch.created_order > batch.created_order
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Expand a healthy canary batch to all eligible active devices in the target group (C06 / R4-03).
+    ///
+    /// Devices that already transitioned to a successor rollout batch are skipped
+    /// and recorded under `skipped_devices` with `DeviceSkipReason::Superseded`.
     pub fn expand_rollout(
         &mut self,
         actor: &FleetActor,
@@ -760,20 +1035,41 @@ impl FleetRegistry {
             RolloutStage::Canary | RolloutStage::Expanded => {}
         }
         let target_group = batch.target_group.as_str();
-        let group_devices: Vec<String> = self
+        let group_devices: Vec<DeviceRecord> = self
             .devices
             .iter()
             .filter(|((t, _), d)| t == tenant_id && d.group_id == target_group && d.status == DeviceStatus::Active)
-            .map(|((_, id), _)| id.clone())
+            .map(|(_, d)| d.clone())
             .collect();
 
         let mut updated_batch = batch;
-        for dev_id in group_devices {
+        let mut eligible_new = Vec::new();
+        let mut skipped_now = Vec::new();
+        for dev in group_devices {
+            if updated_batch.target_devices.contains(&dev.device_id) {
+                continue;
+            }
+            if self.is_superseded_for_expansion(tenant_id, &updated_batch, &dev) {
+                skipped_now.push(SkippedDevice {
+                    device_id: dev.device_id,
+                    reason: DeviceSkipReason::Superseded,
+                    current_batch_id: dev.active_batch_id,
+                    current_epoch: dev.policy_epoch,
+                });
+                continue;
+            }
+            eligible_new.push(dev.device_id);
+        }
+
+        for dev_id in eligible_new {
             if updated_batch.target_devices.insert(dev_id.clone()) {
                 if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), dev_id.clone())) {
                     dev.target_policy_version = Some(updated_batch.policy_version);
                     dev.active_batch_id = Some(batch_id.to_string());
                     dev.policy_epoch = dev.policy_epoch.saturating_add(1);
+                    dev.active_assignment_id = Some(format!("asgn-{tenant_id}-{batch_id}-e{}", dev.policy_epoch));
+                    dev.pending_rollback = None;
+                    updated_batch.assigned_epochs.insert(dev_id.clone(), dev.policy_epoch);
                 }
                 self.acks.insert(
                     (tenant_id.to_string(), batch_id.to_string(), dev_id.clone()),
@@ -790,9 +1086,19 @@ impl FleetRegistry {
                 );
             }
         }
+        for skip in skipped_now {
+            if !updated_batch
+                .skipped_devices
+                .iter()
+                .any(|s| s.device_id == skip.device_id && s.reason == skip.reason)
+            {
+                updated_batch.skipped_devices.push(skip);
+            }
+        }
+
         // Recompute completion immediately on expand (R2-06): if every target
-        // device in the group already confirmed Applied for this batch, finish
-        // directly in Completed instead of stalling in Expanded.
+        // device in this batch already confirmed Applied, finish directly in
+        // Completed instead of stalling in Expanded.
         let all_applied = !updated_batch.target_devices.is_empty()
             && updated_batch.target_devices.iter().all(|dev_id| {
                 self.acks
@@ -811,16 +1117,21 @@ impl FleetRegistry {
             "expand_rollout",
             AuditOutcome::Allowed,
             format!(
-                "expanded batch {batch_id} to {} active devices",
-                updated_batch.target_devices.len()
+                "expanded batch {batch_id} to {} active devices (skipped={})",
+                updated_batch.target_devices.len(),
+                updated_batch.skipped_devices.len(),
             ),
             now_unix,
         );
         Ok(updated_batch)
     }
 
-    /// Record a per-device policy acknowledgement. Stale versions or stale
-    /// sequence numbers are ignored so old receipts never overwrite newer state.
+    /// Record a per-device policy acknowledgement (C06 / R4-03 / J5-02 / J5-03).
+    ///
+    /// Stale versions, superseded batches, or duplicate/out-of-order sequence
+    /// numbers are preserved in the append-only ack history without mutating
+    /// current device projections. Explicit rollback assignments allow confirming
+    /// the declared rollback policy version while preserving normal downgrade protection.
     #[allow(clippy::too_many_arguments)]
     pub fn record_device_ack(
         &mut self,
@@ -833,54 +1144,181 @@ impl FleetRegistry {
         detail: Option<String>,
         now_unix: u64,
     ) -> Result<bool, FleetError> {
-        let _ = self.verify_reconnect(tenant_id, device_id)?;
+        let dev_snapshot = self.verify_reconnect(tenant_id, device_id)?.clone();
         let batch_key = (tenant_id.to_string(), batch_id.to_string());
         let Some(batch_snapshot) = self.batches.get(&batch_key).cloned() else {
             return Err(FleetError::BatchNotFound(batch_id.to_string()));
         };
+
+        let matching_pending_rollback = dev_snapshot
+            .pending_rollback
+            .as_ref()
+            .filter(|rb| rb.batch_id == batch_id && rb.target_version == policy_version)
+            .cloned();
+
         if !batch_snapshot.target_devices.contains(device_id) {
+            self.push_ack_history(
+                tenant_id,
+                device_id,
+                batch_id,
+                dev_snapshot.active_assignment_id.clone(),
+                policy_version,
+                dev_snapshot.policy_epoch,
+                seq,
+                state,
+                AckTimelineOutcome::Rejected,
+                false,
+                now_unix,
+                Some("device is not a target of batch".to_string()),
+            );
             return Ok(false);
         }
-        // A rolled-back batch never accepts late Applied/Received receipts for
-        // its superseded policy version (R2-01 / L1).
-        if batch_snapshot.stage == RolloutStage::RolledBack && state != AckState::RolledBack {
+
+        // A rolled-back batch only accepts confirmation for its explicit pending
+        // rollback assignment (never late forward Applied/Received receipts).
+        let is_valid_rollback_confirmation =
+            matching_pending_rollback.is_some() && matches!(state, AckState::RolledBack | AckState::Applied);
+        if batch_snapshot.stage == RolloutStage::RolledBack && !is_valid_rollback_confirmation {
+            self.push_ack_history(
+                tenant_id,
+                device_id,
+                batch_id,
+                dev_snapshot.active_assignment_id.clone(),
+                policy_version,
+                dev_snapshot.policy_epoch,
+                seq,
+                state,
+                AckTimelineOutcome::HistoricalIgnored,
+                false,
+                now_unix,
+                Some("batch is rolled back; forward or mismatched receipt ignored".to_string()),
+            );
             return Ok(false);
         }
+
         let ack_key = (tenant_id.to_string(), batch_id.to_string(), device_id.to_string());
         if let Some(existing) = self.acks.get(&ack_key) {
-            if existing.state == AckState::RolledBack && state != AckState::RolledBack {
+            if existing.state == AckState::RolledBack {
+                self.push_ack_history(
+                    tenant_id,
+                    device_id,
+                    batch_id,
+                    dev_snapshot.active_assignment_id.clone(),
+                    policy_version,
+                    dev_snapshot.policy_epoch,
+                    seq,
+                    state,
+                    AckTimelineOutcome::HistoricalIgnored,
+                    false,
+                    now_unix,
+                    Some("rollback already confirmed".to_string()),
+                );
                 return Ok(false);
             }
-            if policy_version < existing.policy_version
+            if (!is_valid_rollback_confirmation && policy_version < existing.policy_version)
                 || (policy_version == existing.policy_version && seq <= existing.seq)
+                || (is_valid_rollback_confirmation && seq <= existing.seq)
             {
+                let outcome = if policy_version == existing.policy_version && seq == existing.seq {
+                    AckTimelineOutcome::DuplicateIgnored
+                } else {
+                    AckTimelineOutcome::HistoricalIgnored
+                };
+                self.push_ack_history(
+                    tenant_id,
+                    device_id,
+                    batch_id,
+                    dev_snapshot.active_assignment_id.clone(),
+                    policy_version,
+                    dev_snapshot.policy_epoch,
+                    seq,
+                    state,
+                    outcome,
+                    false,
+                    now_unix,
+                    Some("stale or duplicate ack sequence".to_string()),
+                );
                 return Ok(false);
             }
         }
 
+        // Ownership & target version checks (R3-02 / R4-03).
+        if dev_snapshot.active_batch_id.as_deref() != Some(batch_id) {
+            self.push_ack_history(
+                tenant_id,
+                device_id,
+                batch_id,
+                dev_snapshot.active_assignment_id.clone(),
+                policy_version,
+                dev_snapshot.policy_epoch,
+                seq,
+                state,
+                AckTimelineOutcome::HistoricalIgnored,
+                false,
+                now_unix,
+                Some("receipt belongs to non-active batch".to_string()),
+            );
+            return Ok(false);
+        }
+        if let Some(target) = dev_snapshot.target_policy_version
+            && policy_version != target
+            && matches!(state, AckState::Applied | AckState::RolledBack)
+        {
+            self.push_ack_history(
+                tenant_id,
+                device_id,
+                batch_id,
+                dev_snapshot.active_assignment_id.clone(),
+                policy_version,
+                dev_snapshot.policy_epoch,
+                seq,
+                state,
+                AckTimelineOutcome::HistoricalIgnored,
+                false,
+                now_unix,
+                Some("policy version does not match current target".to_string()),
+            );
+            return Ok(false);
+        }
+        if !is_valid_rollback_confirmation
+            && let Some(eff) = dev_snapshot.effective_policy_version
+            && policy_version < eff
+        {
+            self.push_ack_history(
+                tenant_id,
+                device_id,
+                batch_id,
+                dev_snapshot.active_assignment_id.clone(),
+                policy_version,
+                dev_snapshot.policy_epoch,
+                seq,
+                state,
+                AckTimelineOutcome::Rejected,
+                false,
+                now_unix,
+                Some("downgrade rejected outside explicit rollback assignment".to_string()),
+            );
+            return Ok(false);
+        }
+
+        let effective_state = if is_valid_rollback_confirmation {
+            AckState::RolledBack
+        } else {
+            state
+        };
+
+        let assignment_id = matching_pending_rollback
+            .as_ref()
+            .map(|rb| rb.assignment_id.clone())
+            .or_else(|| dev_snapshot.active_assignment_id.clone());
+
         if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), device_id.to_string())) {
-            // Receipts from an earlier superseded rollout batch (even for the
-            // same policy version) must not confirm a newer rollout batch
-            // assignment (R3-02).
-            if state != AckState::RolledBack && dev.active_batch_id.as_deref().is_some_and(|active| active != batch_id)
-            {
-                return Ok(false);
-            }
-            // Stale receipts targeting a policy version that is no longer the
-            // device's current assigned target never mutate effective policy.
-            if let Some(target) = dev.target_policy_version
-                && policy_version != target
-                && matches!(state, AckState::Applied | AckState::RolledBack)
-            {
-                return Ok(false);
-            }
-            if let Some(eff) = dev.effective_policy_version
-                && policy_version < eff
-                && state != AckState::RolledBack
-            {
-                return Ok(false);
-            }
-            if state == AckState::Applied || state == AckState::RolledBack {
+            if is_valid_rollback_confirmation {
+                dev.effective_policy_version = Some(policy_version);
+                dev.pending_rollback = None;
+                dev.active_batch_id = None;
+                dev.active_assignment_id = None;
+            } else if effective_state == AckState::Applied {
                 dev.effective_policy_version = Some(policy_version);
             }
         }
@@ -893,14 +1331,30 @@ impl FleetRegistry {
                 batch_id: batch_id.to_string(),
                 policy_version,
                 seq,
-                state,
+                state: effective_state,
                 updated_at_unix: now_unix,
-                detail,
+                detail: detail.clone(),
             },
         );
+        self.push_ack_history(
+            tenant_id,
+            device_id,
+            batch_id,
+            assignment_id,
+            policy_version,
+            dev_snapshot.policy_epoch,
+            seq,
+            effective_state,
+            AckTimelineOutcome::Confirmed,
+            true,
+            now_unix,
+            detail,
+        );
 
-        // Evaluate auto-pause failure threshold on this batch.
-        if let Some(batch) = self.batches.get_mut(&batch_key) {
+        // Evaluate auto-pause failure threshold on non-rolled-back batches.
+        if let Some(batch) = self.batches.get_mut(&batch_key)
+            && batch.stage != RolloutStage::RolledBack
+        {
             let total = batch.target_devices.len();
             let failures = batch
                 .target_devices
@@ -929,7 +1383,15 @@ impl FleetRegistry {
         Ok(true)
     }
 
-    /// Roll back a rollout batch to its declared rollback policy version (C06).
+    /// Roll back a rollout batch to its declared rollback policy version (C06 / R4-03).
+    ///
+    /// - Re-running rollback on an already `RolledBack` batch is an idempotent
+    ///   terminal readback with zero device/epoch/ack mutations.
+    /// - Devices that already moved to a successor batch are skipped with
+    ///   `DeviceSkipReason::Superseded` and remain untouched.
+    /// - Devices still owned by this batch receive a new rollback assignment
+    ///   (`target_policy_version = rollback_ver`, `policy_epoch += 1`, pending ack)
+    ///   while preserving `effective_policy_version` until the endpoint confirms.
     pub fn rollback_batch(
         &mut self,
         actor: &FleetActor,
@@ -945,23 +1407,69 @@ impl FleetRegistry {
             now_unix,
         )?;
         let key = (tenant_id.to_string(), batch_id.to_string());
-        let batch = self
+        let existing = self
             .batches
-            .get_mut(&key)
+            .get(&key)
+            .cloned()
             .ok_or_else(|| FleetError::BatchNotFound(batch_id.to_string()))?;
-        let rollback_ver = batch
+
+        // F5-05: closed/terminal rollback retry produces zero mutations.
+        if existing.stage == RolloutStage::RolledBack {
+            return Ok(existing);
+        }
+
+        let rollback_ver = existing
             .rollback_version
             .ok_or_else(|| FleetError::InvalidPolicy(format!("batch {batch_id} has no rollback_version")))?;
-        batch.stage = RolloutStage::RolledBack;
-        let targets: Vec<String> = batch.target_devices.iter().cloned().collect();
-        let updated = batch.clone();
+
+        let mut updated = existing;
+        updated.stage = RolloutStage::RolledBack;
+        let targets: Vec<String> = updated.target_devices.iter().cloned().collect();
+        let mut rolled_count = 0usize;
+        let mut skipped_count = 0usize;
+
         for dev_id in targets {
-            if let Some(dev) = self.devices.get_mut(&(tenant_id.to_string(), dev_id.clone())) {
-                dev.target_policy_version = Some(rollback_ver);
-                dev.effective_policy_version = Some(rollback_ver);
-                dev.active_batch_id = None;
-                dev.policy_epoch = dev.policy_epoch.saturating_add(1);
+            let dev_key = (tenant_id.to_string(), dev_id.clone());
+            let Some(dev) = self.devices.get_mut(&dev_key) else {
+                continue;
+            };
+            let expected_epoch = updated.assigned_epochs.get(&dev_id).copied();
+            let owned_by_batch = dev.active_batch_id.as_deref() == Some(batch_id)
+                && expected_epoch.is_none_or(|ep| dev.policy_epoch == ep);
+            if !owned_by_batch {
+                skipped_count = skipped_count.saturating_add(1);
+                let skip = SkippedDevice {
+                    device_id: dev_id,
+                    reason: DeviceSkipReason::Superseded,
+                    current_batch_id: dev.active_batch_id.clone(),
+                    current_epoch: dev.policy_epoch,
+                };
+                if !updated
+                    .skipped_devices
+                    .iter()
+                    .any(|s| s.device_id == skip.device_id && s.reason == skip.reason)
+                {
+                    updated.skipped_devices.push(skip);
+                }
+                continue;
             }
+
+            rolled_count = rolled_count.saturating_add(1);
+            dev.policy_epoch = dev.policy_epoch.saturating_add(1);
+            let rb_assignment_id = format!("rb-{tenant_id}-{batch_id}-e{}", dev.policy_epoch);
+            dev.target_policy_version = Some(rollback_ver);
+            // F5-04: preserve last confirmed `effective_policy_version` until device
+            // confirms this explicit rollback assignment.
+            dev.active_batch_id = Some(batch_id.to_string());
+            dev.active_assignment_id = Some(rb_assignment_id.clone());
+            dev.pending_rollback = Some(PendingRollbackAssignment {
+                batch_id: batch_id.to_string(),
+                assignment_id: rb_assignment_id,
+                target_version: rollback_ver,
+                policy_epoch: dev.policy_epoch,
+                dispatched_at_unix: now_unix,
+            });
+
             let ack_key = (tenant_id.to_string(), batch_id.to_string(), dev_id.clone());
             let next_seq = self.acks.get(&ack_key).map_or(1, |a| a.seq.saturating_add(1));
             self.acks.insert(
@@ -972,18 +1480,22 @@ impl FleetRegistry {
                     batch_id: batch_id.to_string(),
                     policy_version: rollback_ver,
                     seq: next_seq,
-                    state: AckState::RolledBack,
+                    state: AckState::Dispatched,
                     updated_at_unix: now_unix,
-                    detail: Some("rolled back by operator".to_string()),
+                    detail: Some("rollback dispatched; pending device ack".to_string()),
                 },
             );
         }
+
+        self.batches.insert(key, updated.clone());
         self.record_audit(
             actor,
             tenant_id,
             "rollback_batch",
             AuditOutcome::Allowed,
-            format!("rolled back batch {batch_id} to policy v{rollback_ver}"),
+            format!(
+                "rolled back batch {batch_id} to policy v{rollback_ver} (dispatched={rolled_count}, skipped={skipped_count})"
+            ),
             now_unix,
         );
         Ok(updated)
@@ -1160,12 +1672,15 @@ impl FleetRegistry {
         let snapshot = FleetSnapshot {
             next_device_seq: self.next_device_seq,
             next_audit_seq: self.next_audit_seq,
+            next_batch_seq: self.next_batch_seq,
+            next_service_seq: self.next_service_seq,
             devices: self.devices.values().cloned().collect(),
             policies: self.policies.values().cloned().collect(),
             batches: self.batches.values().cloned().collect(),
             acks: self.acks.values().cloned().collect(),
             events: self.events.values().cloned().collect(),
             audit_log: self.audit_log.clone(),
+            ack_history: self.ack_history.clone(),
         };
         let state_json = serde_json::to_string(&snapshot).map_err(|e| FleetError::BackupCorrupted(e.to_string()))?;
         let payload_sha256 = sha256_hex(state_json.as_bytes());
@@ -1198,12 +1713,15 @@ impl FleetRegistry {
         let mut reg = Self {
             next_device_seq: snapshot.next_device_seq,
             next_audit_seq: snapshot.next_audit_seq,
+            next_batch_seq: snapshot.next_batch_seq,
+            next_service_seq: snapshot.next_service_seq,
             devices: BTreeMap::new(),
             policies: BTreeMap::new(),
             batches: BTreeMap::new(),
             acks: BTreeMap::new(),
             events: BTreeMap::new(),
             audit_log: snapshot.audit_log,
+            ack_history: snapshot.ack_history,
         };
         for d in snapshot.devices {
             reg.devices.insert((d.tenant_id.clone(), d.device_id.clone()), d);
@@ -1235,6 +1753,55 @@ impl FleetRegistry {
     #[must_use]
     pub fn audit_log(&self) -> &[AuditEntry] {
         &self.audit_log
+    }
+
+    /// Read-only tenant-isolated operation history for a rollout batch or device (UX04 / J5-01..J5-03).
+    ///
+    /// Performs zero state mutations; cross-tenant callers receive `CrossTenantDenied`
+    /// with no foreign data exposed.
+    pub fn operation_history(
+        &self,
+        actor: &FleetActor,
+        tenant_id: &str,
+        operation_id: &str,
+        after_service_seq: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<Vec<AckTimelineEntry>, FleetError> {
+        if actor.tenant_id != tenant_id {
+            return Err(FleetError::CrossTenantDenied {
+                actor_tenant: actor.tenant_id.clone(),
+                target_tenant: tenant_id.to_string(),
+            });
+        }
+        if !actor.role.allows(FleetPermission::ReadDevices) {
+            return Err(FleetError::PermissionDenied {
+                actor_id: actor.actor_id.clone(),
+                role: actor.role,
+                permission: FleetPermission::ReadDevices,
+            });
+        }
+        let cursor = after_service_seq.unwrap_or(0);
+        let mut rows: Vec<AckTimelineEntry> = self
+            .ack_history
+            .iter()
+            .filter(|e| {
+                e.tenant_id == tenant_id
+                    && e.service_seq > cursor
+                    && (e.batch_id == operation_id || e.device_id == operation_id)
+            })
+            .cloned()
+            .collect();
+        rows.sort_by_key(|e| e.service_seq);
+        if let Some(max) = limit {
+            rows.truncate(max);
+        }
+        Ok(rows)
+    }
+
+    /// Read-only view of all recorded ack timeline entries for a tenant.
+    #[must_use]
+    pub fn ack_history_for_tenant(&self, tenant_id: &str) -> Vec<&AckTimelineEntry> {
+        self.ack_history.iter().filter(|e| e.tenant_id == tenant_id).collect()
     }
 }
 
@@ -1389,11 +1956,26 @@ mod tests {
             RolloutStage::PausedOnFailureThreshold
         );
 
-        // Rollback restores v1 across targets.
+        // Rollback dispatches v1 target while preserving last confirmed v2 until device ack (F5-04).
         let rolled = reg.rollback_batch(&a_admin, "tenant-a", "b1", 42).expect("rollback");
         assert_eq!(rolled.stage, RolloutStage::RolledBack);
+        assert_eq!(
+            reg.verify_reconnect("tenant-a", &d1.device_id)
+                .expect("d1")
+                .target_policy_version,
+            Some(1)
+        );
         assert!(matches!(
             reg.effective_policy_for_device("tenant-a", &d1.device_id, 45),
+            EffectivePolicyOutcome::Active(rev) if rev.version == 2
+        ));
+        // Once d1 confirms the explicit rollback assignment, effective policy moves to v1.
+        assert!(
+            reg.record_device_ack("tenant-a", &d1.device_id, "b1", 1, 4, AckState::RolledBack, None, 46)
+                .expect("confirm rollback")
+        );
+        assert!(matches!(
+            reg.effective_policy_for_device("tenant-a", &d1.device_id, 47),
             EffectivePolicyOutcome::Active(rev) if rev.version == 1
         ));
     }
@@ -1696,6 +2278,19 @@ mod tests {
         );
         reg.rollback_batch(&admin, "demo", "b2", 10).expect("rb b2");
         assert_eq!(reg.batch("demo", "b2").expect("b2").stage, RolloutStage::RolledBack);
+        // F5-04: effective policy stays at v2 until device explicitly confirms rollback to v1.
+        assert_eq!(
+            reg.verify_reconnect("demo", &d1).expect("d1").effective_policy_version,
+            Some(2)
+        );
+        assert!(
+            reg.record_device_ack("demo", &d1, "b2", 1, 4, AckState::RolledBack, None, 10)
+                .expect("confirm rb b2")
+        );
+        assert_eq!(
+            reg.verify_reconnect("demo", &d1).expect("d1").effective_policy_version,
+            Some(1)
+        );
         assert_eq!(
             reg.verify_reconnect("demo", &d2).expect("d2").target_policy_version,
             Some(1)
@@ -1731,6 +2326,180 @@ mod tests {
         assert_eq!(
             reg.verify_reconnect("demo", &d1).expect("d1").effective_policy_version,
             Some(2)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn r4_02_r4_03_f5_j5_idempotent_creation_overlapping_rollback_expand_and_history() {
+        for restore in [false, true] {
+            let mut reg = FleetRegistry::new();
+            let a = admin("demo");
+            let b_admin = admin("other-tenant");
+            let dev_a = reg.enroll_device(&a, "demo", "pilot", "A", 1).expect("A").device_id;
+            let dev_b = reg.enroll_device(&a, "demo", "pilot", "B", 1).expect("B").device_id;
+            let dev_c = reg.enroll_device(&a, "demo", "pilot", "C", 1).expect("C").device_id;
+            let all = [dev_a.clone(), dev_b.clone(), dev_c.clone()];
+            for v in 1..=3 {
+                let prev = (v > 1).then_some(v - 1);
+                reg.create_policy_revision(&a, "demo", v, "pilot", prev, prev, 1000, sample_policy(v * 1024), v + 1)
+                    .expect("policy");
+            }
+            reg.start_canary_rollout(&a, "demo", "base", 1, &all, 1000, 5)
+                .expect("base");
+            for d in &all {
+                assert!(
+                    reg.record_device_ack("demo", d, "base", 1, 2, AckState::Applied, None, 6)
+                        .expect("base ack")
+                );
+            }
+            reg.start_canary_rollout(&a, "demo", "old", 2, &[dev_a.clone(), dev_b.clone()], 1000, 7)
+                .expect("old");
+            for d in [&dev_a, &dev_b] {
+                assert!(
+                    reg.record_device_ack("demo", d, "old", 2, 2, AckState::Applied, None, 8)
+                        .expect("old ack")
+                );
+            }
+            if restore {
+                let bk = reg.export_backup(&a, "demo", 9).expect("backup");
+                reg = FleetRegistry::restore_backup(&bk).expect("restore");
+            }
+
+            // F5-01: identical start replay returns stored batch with zero mutation.
+            let epoch_before = reg.verify_reconnect("demo", &dev_a).expect("A").policy_epoch;
+            let replay = reg
+                .start_canary_rollout(&a, "demo", "old", 2, &[dev_b.clone(), dev_a.clone()], 1000, 10)
+                .expect("idempotent replay");
+            assert_eq!(replay.target_devices.len(), 2);
+            assert_eq!(
+                reg.verify_reconnect("demo", &dev_a).expect("A").policy_epoch,
+                epoch_before
+            );
+            assert!(
+                !reg.record_device_ack("demo", &dev_a, "old", 2, 2, AckState::Applied, None, 11)
+                    .expect("dup #2 rejected")
+            );
+
+            // F5-02: shrunk member set with same batch_id returns BatchIdConflict atomically.
+            let err = reg
+                .start_canary_rollout(&a, "demo", "old", 2, std::slice::from_ref(&dev_a), 1000, 12)
+                .expect_err("conflict");
+            assert!(matches!(err, FleetError::BatchIdConflict { .. }));
+            assert!(reg.batch("demo", "old").expect("old").target_devices.contains(&dev_b));
+
+            // Move A to successor batch `new` v3, then roll back `old`.
+            reg.start_canary_rollout(&a, "demo", "new", 3, std::slice::from_ref(&dev_a), 1000, 13)
+                .expect("new");
+            assert!(
+                reg.record_device_ack("demo", &dev_a, "new", 3, 2, AckState::Applied, None, 14)
+                    .expect("A v3")
+            );
+            let a_before = reg.verify_reconnect("demo", &dev_a).expect("A").clone();
+            let b_before = reg.verify_reconnect("demo", &dev_b).expect("B").clone();
+            let c_before = reg.verify_reconnect("demo", &dev_c).expect("C").clone();
+
+            let rb = reg.rollback_batch(&a, "demo", "old", 15).expect("rb old");
+            // F5-03: A stays on new 3/3 and is recorded as skipped (superseded).
+            assert_eq!(reg.verify_reconnect("demo", &dev_a).expect("A"), &a_before);
+            assert!(
+                rb.skipped_devices
+                    .iter()
+                    .any(|s| s.device_id == dev_a && s.reason == DeviceSkipReason::Superseded)
+            );
+            // F5-04: B gets target=1, epoch+1, keeps last confirmed effective=2 until device ack; C untouched.
+            let b_after = reg.verify_reconnect("demo", &dev_b).expect("B");
+            assert_eq!(b_after.target_policy_version, Some(1));
+            assert_eq!(b_after.effective_policy_version, Some(2));
+            assert_eq!(b_after.policy_epoch, b_before.policy_epoch + 1);
+            assert_eq!(reg.verify_reconnect("demo", &dev_c).expect("C"), &c_before);
+
+            // F5-05: retrying rollback on terminal batch is a zero-mutation no-op.
+            let b_mid = b_after.clone();
+            let _ = reg.rollback_batch(&a, "demo", "old", 16).expect("rb retry");
+            assert_eq!(reg.verify_reconnect("demo", &dev_b).expect("B"), &b_mid);
+            assert_eq!(reg.verify_reconnect("demo", &dev_a).expect("A"), &a_before);
+
+            // B confirms explicit rollback assignment -> effective transitions 2 -> 1.
+            assert!(
+                reg.record_device_ack("demo", &dev_b, "old", 1, 4, AckState::RolledBack, None, 17)
+                    .expect("B confirm rb")
+            );
+            assert_eq!(
+                reg.verify_reconnect("demo", &dev_b)
+                    .expect("B")
+                    .effective_policy_version,
+                Some(1)
+            );
+            // A can still confirm seq #3 on successor batch `new`.
+            assert!(
+                reg.record_device_ack("demo", &dev_a, "new", 3, 3, AckState::Applied, None, 18)
+                    .expect("A new #3")
+            );
+
+            // J5-01: cross-tenant operation_history denied with zero mutation.
+            assert!(matches!(
+                reg.operation_history(&b_admin, "demo", "old", None, None),
+                Err(FleetError::CrossTenantDenied { .. })
+            ));
+            // J5-02 / J5-03: timeline preserves historical ignored acks and confirmed acks separately.
+            let hist = reg.operation_history(&a, "demo", "old", None, None).expect("history");
+            assert!(hist.iter().any(|e| !e.projection_written));
+            assert!(
+                hist.iter()
+                    .any(|e| e.projection_written && e.state == AckState::RolledBack)
+            );
+        }
+
+        // F5-06: expanding `old` skips C after C moved to successor batch `new`.
+        let mut reg = FleetRegistry::new();
+        let a = admin("demo");
+        let dev_a = reg.enroll_device(&a, "demo", "pilot", "A", 1).expect("A").device_id;
+        let dev_b = reg.enroll_device(&a, "demo", "pilot", "B", 1).expect("B").device_id;
+        let dev_c = reg.enroll_device(&a, "demo", "pilot", "C", 1).expect("C").device_id;
+        let all = [dev_a.clone(), dev_b.clone(), dev_c.clone()];
+        for v in 1..=3 {
+            let prev = (v > 1).then_some(v - 1);
+            reg.create_policy_revision(&a, "demo", v, "pilot", prev, prev, 1000, sample_policy(v * 1024), v + 1)
+                .expect("policy");
+        }
+        reg.start_canary_rollout(&a, "demo", "base", 1, &all, 1000, 5)
+            .expect("base");
+        for d in &all {
+            assert!(
+                reg.record_device_ack("demo", d, "base", 1, 2, AckState::Applied, None, 6)
+                    .expect("base ack")
+            );
+        }
+        reg.start_canary_rollout(&a, "demo", "old", 2, &[dev_a.clone(), dev_b.clone()], 1000, 7)
+            .expect("old");
+        for d in [&dev_a, &dev_b] {
+            assert!(
+                reg.record_device_ack("demo", d, "old", 2, 2, AckState::Applied, None, 8)
+                    .expect("old ack")
+            );
+        }
+        reg.start_canary_rollout(&a, "demo", "new", 3, std::slice::from_ref(&dev_c), 1000, 9)
+            .expect("new");
+        assert!(
+            reg.record_device_ack("demo", &dev_c, "new", 3, 2, AckState::Applied, None, 10)
+                .expect("C v3")
+        );
+        let c_before = reg.verify_reconnect("demo", &dev_c).expect("C").clone();
+        let exp = reg.expand_rollout(&a, "demo", "old", 11).expect("expand old");
+        assert!(
+            exp.skipped_devices
+                .iter()
+                .any(|s| s.device_id == dev_c && s.reason == DeviceSkipReason::Superseded)
+        );
+        assert_eq!(reg.verify_reconnect("demo", &dev_c).expect("C"), &c_before);
+        assert!(
+            reg.record_device_ack("demo", &dev_c, "new", 3, 3, AckState::Applied, None, 12)
+                .expect("C new #3")
+        );
+        assert!(
+            !reg.record_device_ack("demo", &dev_c, "old", 2, 2, AckState::Applied, None, 13)
+                .expect("C old #2 rejected")
         );
     }
 }

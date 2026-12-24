@@ -119,6 +119,7 @@ fn dispatch_rpc(reg: &mut FleetRegistry, req: FleetRpc) -> (u16, serde_json::Val
             | FleetError::PermissionDenied { .. }
             | FleetError::DeviceRevoked(_) => 403,
             FleetError::DeviceNotFound(_) | FleetError::PolicyNotFound(_) | FleetError::BatchNotFound(_) => 404,
+            FleetError::BatchIdConflict { .. } => 409,
             FleetError::InvalidPolicy(_) | FleetError::BackupCorrupted(_) => 400,
         };
         (code, serde_json::json!({"error": e.to_string()}))
