@@ -93,7 +93,7 @@ jobs:
             shasum -a 256 ${{ matrix.artifact }} > ${{ matrix.artifact }}.sha256
           fi
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -207,7 +207,7 @@ jobs:
           dpkg-deb --build "$DEB_DIR" target/debian/
 
       - name: Upload DEB
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prx-sd_${{ steps.version.outputs.version }}_${{ matrix.arch }}.deb
           path: target/debian/prx-sd_${{ steps.version.outputs.version }}_${{ matrix.arch }}.deb
@@ -304,7 +304,7 @@ jobs:
             --target "${RPM_ARCH}"
 
       - name: Upload RPM
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prx-sd-${{ steps.version.outputs.version }}-1.${{ matrix.rpm_arch }}.rpm
           path: target/rpm/${{ matrix.rpm_arch }}/prx-sd-${{ steps.version.outputs.version }}-1.${{ matrix.rpm_arch }}.rpm
@@ -364,7 +364,7 @@ jobs:
 
       - name: Upload AppImage
         if: matrix.appimage
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Sylvode-SD-${{ steps.version.outputs.version }}-x86_64.AppImage
           path: target/appimage/Sylvode-SD-${{ steps.version.outputs.version }}-x86_64.AppImage
@@ -454,7 +454,7 @@ jobs:
             -ov -format UDZO \
             "target/macos/Sylvode-SD-${VERSION}-universal.dmg"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Sylvode-SD-${{ steps.version.outputs.version }}-universal.dmg
           path: target/macos/Sylvode-SD-${{ steps.version.outputs.version }}-universal.dmg
@@ -507,7 +507,7 @@ jobs:
             packaging/windows/prx-sd.wxs \
             -o "target/windows/Sylvode-SD-${VERSION}.msi"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Sylvode-SD-${{ steps.version.outputs.version }}.msi
           path: target/windows/Sylvode-SD-${{ steps.version.outputs.version }}.msi
@@ -555,7 +555,7 @@ jobs:
           EOF
           find artifacts/ -type f 2>/dev/null | sort > diagnostics/artifacts-found.txt || true
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-diagnostics
           path: diagnostics/
