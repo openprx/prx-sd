@@ -756,7 +756,7 @@ pub mod tests {
     fn sanitize_unicode_tables_version_is_pinned() {
         assert_eq!(crate::sanitize_tables::UNICODE_VERSION, (18, 0, 0));
         assert_eq!(unicode_width::UNICODE_VERSION, crate::sanitize_tables::UNICODE_VERSION);
-        assert_eq!(unicode_segmentation::UNICODE_VERSION, (17, 0, 0));
+        assert_eq!(unicode_segmentation::UNICODE_VERSION, (18, 0, 0));
         // Sorted and disjoint, so the binary search is valid.
         for pair in FORBIDDEN.windows(2) {
             let (a, b) = (pair.first().unwrap(), pair.get(1).unwrap());

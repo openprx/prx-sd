@@ -513,6 +513,8 @@ impl Server {
     /// of [`TLS`] (issued by its test CA, which only the `test-hooks` build
     /// can add as a root).
     pub fn start_tls() -> Self {
+        // Test-only loopback TLS server reusing the existing `ring` crypto crate.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certs = vec![CertificateDer::from(TLS.server_der.clone())];
         let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TLS.server_pkcs8.clone()));
